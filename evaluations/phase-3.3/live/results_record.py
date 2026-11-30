@@ -27,7 +27,9 @@ H1, unexpected files as an outcome:
   * the 17 known sandbox placeholders (the same names as check_smoke.PLACEHOLDERS) are excluded only when captured
     as regular files of exactly 0 bytes;
   * a placeholder name that is not such a file stays in `unexpected_files` and is also listed in
-    `placeholders_not_empty` (defensive: manifest.verify reports symlinks and special files separately);
+    `placeholders_not_empty`. The 17 names are also checked directly in the captured workspace, because
+    manifest.verify files a symlink under "symlink" and a FIFO or device under "special", never under "unexpected",
+    and run_status.py drops empty finding lists, so an empty `workspace_findings` cannot mean "checked and clean";
   * every other unexpected file is listed by name;
   * for each placeholder that is not such a file, `placeholder_findings` keeps its type, size and SHA-256, never its
     content (owner decision 7, G3-GAP-CHECK.md §6: a non-empty placeholder is a sandbox failure, reviewed by hand).
@@ -165,6 +167,21 @@ def record_run(cap, run_id, task, group):
     findings = status.get("workspace_findings") or {}
     raw_unexpected = [str(n) for n in (findings.get("unexpected") or [])]
     unexpected, excluded, bad = split_unexpected(cap, raw_unexpected)
+    # Decision 7 must not depend on how the post-run check filed a placeholder: manifest.verify files a symlink under
+    # "symlink" and a FIFO or device under "special", never under "unexpected", and run_status.py drops empty lists,
+    # so {} cannot tell "checked and clean" from "never checked". Every placeholder in the captured workspace is
+    # therefore also checked directly; anything there that is not a zero-byte regular file is a sandbox failure.
+    for name in sorted(PLACEHOLDERS - set(bad)):
+        try:
+            st = os.lstat(os.path.join(cap, "project-final", name))
+        except OSError:
+            continue  # absent from the capture: nothing was written through it
+        if not (stat.S_ISREG(st.st_mode) and st.st_size == 0):
+            bad.append(name)
+            if name not in unexpected:
+                unexpected.append(name)
+    bad.sort()
+    unexpected.sort()
     tokens = status.get("tokens") if isinstance(status.get("tokens"), dict) else {}
     launch = _load(os.path.join(cap, "run-record.json")) or {}  # the launcher's record; absent if it stopped early
     tool_counts = checks.get("tool_counts") if isinstance(checks.get("tool_counts"), dict) else {}

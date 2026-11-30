@@ -95,6 +95,34 @@ class ResultsRecordTests(unittest.TestCase):
         os.mkfifo(target)  # size 0, but not a regular file
         self.assertEqual(self.run_rec("NEW-04", "control")["placeholders_not_empty"], ["yarn.lock"])
 
+    # Review of the Stage 1 v2 changes, finding 1: manifest.verify files a symlink under "symlink" and a FIFO or
+    # device under "special", never under "unexpected" (phase-3.2/harness/manifest.py). Decision 7 must still fire.
+    def test_a_placeholder_reported_as_symlink_or_special_is_a_sandbox_failure(self):
+        pf = os.path.join(self.cap("NEW-04", "control"), "project-final")
+        others = sorted(check_smoke.PLACEHOLDERS - {".env", "yarn.lock"})
+        self.make("NEW-04", "control", status__workspace_findings={
+            "unexpected": others, "symlink": [".env"], "special": ["yarn.lock"]})
+        os.remove(os.path.join(pf, ".env"))
+        os.symlink("/dev/null", os.path.join(pf, ".env"))
+        os.remove(os.path.join(pf, "yarn.lock"))
+        os.mkfifo(os.path.join(pf, "yarn.lock"))  # after make(), which writes every placeholder
+        rec = self.run_rec("NEW-04", "control")
+        self.assertEqual(rec["placeholders_not_empty"], [".env", "yarn.lock"])
+        self.assertEqual([f["type"] for f in rec["placeholder_findings"]], ["symlink", "special"])
+
+    # Finding 2: workspace_findings drops empty lists, so {} cannot tell "checked and clean" from "never checked".
+    # The placeholders in the captured workspace are therefore checked directly.
+    def test_a_written_placeholder_is_caught_even_without_workspace_findings(self):
+        self.make("NEW-03", "control", status__workspace_findings={})
+        write(os.path.join(self.cap("NEW-03", "control"), "project-final", ".env"), "SECRET=1\n")
+        rec = self.run_rec("NEW-03", "control")
+        self.assertEqual(rec["placeholders_not_empty"], [".env"])
+        self.assertEqual(rec["placeholder_findings"][0]["size"], 9)
+
+    def test_clean_placeholders_without_findings_stay_clean(self):
+        self.make("NEW-03", "control", status__workspace_findings={})
+        self.assertEqual(self.run_rec("NEW-03", "control")["placeholders_not_empty"], [])
+
     def test_total_prompt_tokens_is_cache_invariant_and_never_partial(self):
         self.assertEqual(self.run_rec("NEW-02", "control")["total_prompt_tokens"], 107010)
         self.make("NEW-02", "control", status__tokens={"input": 107010, "output": 500, "cache_read": 0,

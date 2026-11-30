@@ -492,6 +492,13 @@ class AmendmentA1Tests(unittest.TestCase):
         self.assertEqual(self.slot(r, "b1:treatment")["cause"], "block_invalidated:sandbox_failure")
         self.assertEqual(r["summary"]["cut_by_stop"], 0)
 
+    def test_a_stop_cut_block_names_the_sandbox_failure_whichever_arm_had_it(self):
+        # Review finding 3: the cause must not depend on which run sorts first.
+        r = self.resolve(pair("b1"), {"b1-t": self.sandbox()}, {"b1": {"state": "cancelled", "cause": "stop"}})
+        self.assertEqual((r["blocks"]["b1"], r["stop_required"]), ("infrastructure_invalid", True))
+        for arm in ("control", "treatment"):
+            self.assertEqual(self.slot(r, f"b1:{arm}")["cause"], "block_invalidated:sandbox_failure")
+
     # --- H1: unexpected files per attempt and per arm
     def test_unexpected_files_are_carried_and_reported_per_arm(self):
         def files(entry, names):

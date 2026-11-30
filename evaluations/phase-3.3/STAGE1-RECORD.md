@@ -158,6 +158,8 @@ Every v1 field keeps its name and meaning.
 
 **A1.3 A non-empty placeholder is a sandbox failure.** Owner decision 7, verbatim: "A non-empty placeholder means a sandbox failure: the block becomes infrastructure-invalid, and an automatic STOP holds until the case is reviewed."
 - **The attempt:** a recorded attempt whose `placeholders_not_empty` is not an empty list is infrastructure, with cause `sandbox_failure`.
+- **How a placeholder is found:** `results_record.py` checks the 17 names directly in the captured workspace, not only through the post-run findings. Those findings file a symlink under `symlink` and a FIFO or device under `special`, never under `unexpected`, and an empty findings object cannot tell "checked" from "not checked". Found by the independent review of this amendment (finding 1, and finding 2).
+- **The block's cause:** when a block cut by STOP contains a sandbox failure, every slot's cause is `block_invalidated:sandbox_failure`, whichever run had it (review finding 3).
   - An absent or malformed field counts the same way (fail closed).
   - By rule §3.1 its whole block attempt is infrastructure-invalid, even when STOP cut the block.
 - **The STOP:** the record carries `stop_required` and `stop` (`required`, `reason`, `run_ids`, `cases`).

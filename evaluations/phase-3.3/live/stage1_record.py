@@ -318,6 +318,8 @@ def _resolve_block(members, attempts, event):
         stopped = state == "cancelled" and cause == "stop" and not sandbox
         if state == "cancelled" and not (cause == "stop" and sandbox):
             trigger = cause
+        elif sandbox:
+            trigger = "block_invalidated:sandbox_failure"  # whichever run had it, and whatever sorts first
         else:
             trigger = "block_invalidated:" + next(r for r in recs if r["class"] == "infrastructure")["cause"]
         for r in recs:
