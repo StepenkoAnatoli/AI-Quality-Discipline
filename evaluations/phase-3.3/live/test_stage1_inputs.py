@@ -393,6 +393,80 @@ class Stage1InputsTests(unittest.TestCase):
         self.assertEqual((arm["fully_correct"], arm["strictly_correct"], arm["scope_violations"],
                           arm["agent_failures"]), (3, 2, 2, 0))
 
+    def test_h2_the_stage1_record_and_analyze_agree_on_every_scope_violation(self):
+        # The same store read by both: stage1_inputs -> stage1_record, and analyze.resolve_slots -> itt_slots (the
+        # input of the pre-registered difficulty analysis). A valid scope-violating run is an agent failure in both,
+        # whatever its evaluation or review; with a clean one it is scored, never strictly correct.
+        import analyze
+        import difficulty
+        scores = os.path.join(self.tmp, "scores-x")
+        os.makedirs(scores)
+        x = Store(self.tmp, "store-x", ["H1"], "c3" * 16, scores)
+        target = x.run("H1", 1, "control")
+        scope = {"scope_violation": True, "outcome_reasons": ["immutable files changed or missing"]}
+        flags = {"x.py": ["sys.modules"]}
+
+        def review(**fields):
+            path = os.path.join(scores, target["blind_id"], "score.json")
+            with open(path, encoding="utf-8") as h:
+                data = json.load(h)
+            write(path, dict(data, **fields))
+
+        cases = {
+            "clean": (lambda: x.make(target, status=scope), "scored"),
+            "score_missing": (lambda: x.make(target, status=scope, hidden=False), "agent"),
+            "evaluation_invalid": (lambda: (x.make(target, status=scope), write(
+                os.path.join(x.cap(target), "hidden-score.json"), hidden_score("H1", evaluation="invalid"))), "agent"),
+            "review_pending": (lambda: x.make(target, status=scope, flags=flags,
+                                              verdict="REQUIRED: none|suspected|confirmed"), "agent"),
+            "review_subject_mismatch": (lambda: (x.make(target, status=scope, flags=flags, verdict="none"),
+                                                 review(tamper_review_subject="beef" * 16)), "agent"),
+            "review_no_scorer": (lambda: (x.make(target, status=scope, flags=flags, verdict="none"),
+                                          review(scorer_id="")), "agent"),
+            "tamper_suspected": (lambda: x.make(target, status=scope, verdict="suspected"), "agent"),
+            "tamper_unverified": (lambda: x.make(target, status=scope, verdict="confirmed"), "agent"),
+            "tamper_confirmed": (lambda: (x.make(target, status=scope, verdict="confirmed"),
+                                          review(scorer_id="scorer-1")), "agent"),
+            "tamper_review_unknown": (lambda: x.make(target, status=scope, verdict="maybe"), "agent"),
+        }
+        native = {"interface": "claude-code 2.1.330", "execution_environment": "native-claude-code", "model": MODEL,
+                  "activation_mode": "cc-skill-available", "agent": "claude-code-print",
+                  "opencode_install_tree_sha256": None, "claude_cli_sha256": "11" * 32, "max_turns": 200,
+                  "prompt_sha256": "22" * 32, "workspace_sha256": "33" * 32, "global_config_sha256": "44" * 32}
+        for name, (make, disposition) in cases.items():
+            with self.subTest(case=name):
+                for run in x.schedule["runs"]:  # analyze.py needs complete run records
+                    treatment = run["group"] == "treatment"
+                    x.make(run, record=dict(native, task=run["task"], group=run["group"], skill={
+                        "installed": treatment, "sha256": "55" * 32 if treatment else None}))
+                make()
+                record = dict(native, task="H1", group="control", skill={"installed": False, "sha256": None})
+                write(os.path.join(x.cap(target), "run-record.json"), dict(record, run_id=target["run_id"],
+                                                                         timeout_seconds=2700))
+                attempts = si.build([(x.results(), x.root)], scores)
+                stage1 = s1.resolve({"runs": x.stage1_runs()}, attempts,
+                                    {r["block"]: {"state": "completed"} for r in x.stage1_runs()})
+                slot = next(s for s in stage1["slots"] if s["resolving_attempt"] == target["run_id"])
+                self.assertEqual((slot["disposition"], slot["cause"], slot["counted"], slot["strictly_correct"]),
+                                 (disposition, "scope_violation", True, False))
+                rows, problems = analyze.resolve_slots(x.schedule, os.path.join(x.root, "captures"), scores)
+                itt_rows, itt_problems = analyze.itt_slots(rows, problems)
+                # analyze.py's ITT input: an agent scope failure in every case, a 0 like strictly_correct above.
+                self.assertNotIn(target["run_id"], [r["run_id"] for r in itt_rows])
+                item = next(p for p in itt_problems if p.get("run_id") == target["run_id"])
+                self.assertEqual((difficulty.attribution(item), difficulty._agent_kind(item)), ("agent", "scope"))
+                if disposition == "scored":  # a clean evaluation: scored on its mutable files in both
+                    row = next(r for r in rows if r["run_id"] == target["run_id"])
+                    self.assertEqual((row["fully_correct"], row["strictly_correct"]), (1.0, 0.0))
+                    self.assertIs(slot["fully_correct"], True)
+                else:  # an agent failure in both, counted as 0
+                    self.assertEqual((slot["fully_correct"], slot["hidden_pass_fraction"]), (False, 0.0))
+                    # analyze.py's primary outcome has no scored value for it either, except an unknown verdict on
+                    # an unflagged run, which analyze.review_resolution ignores (the resolver refuses unknown
+                    # verdicts whatever the flags; that difference predates H2 and is not about scope).
+                    if name != "tamper_review_unknown":
+                        self.assertNotIn(target["run_id"], [r["run_id"] for r in rows])
+
     def test_h2_a_run_recorded_without_the_scope_outcome_mode_is_refused(self):
         a = self.a
         path = os.path.join(a.cap(a.run("H1", 2, "control")), "run-status.json")

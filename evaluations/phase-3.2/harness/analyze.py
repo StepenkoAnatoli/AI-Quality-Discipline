@@ -91,9 +91,8 @@ fully_correct is the scored one. The report then also has:
                                 both views).
 In `difficulty` a scope-violating run counts as a failure of its arm whatever
 its evaluation or tamper review, as it did before H2, when such a run was never
-evaluated. The Stage 1 resolver differs there: it leaves a valid scope-violating
-run whose evaluation is invalid, missing or under review, or whose verdict is
-"suspected" or unverified, unattributed (STAGE1-RECORD.md section 8).
+evaluated. The Stage 1 resolver applies the same rule (STAGE1-RECORD.md section
+8, A2.7): such a run is an agent failure with cause scope_violation there too.
 """
 import argparse
 import itertools

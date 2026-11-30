@@ -48,6 +48,9 @@ carries each run's `validity_mode`. Under "aqd-phase-3.3-scope-outcome-v1" (run_
 violation alone is a valid run, so an invalid run whose only reason is the scope reason contradicts its mode and is
 unattributed (`record_malformed`), as is an unknown mode, and a valid run whose `scope_violation` is not a boolean.
 The v1 rule for that invalid form (an agent failure) applies only to records without a mode, made before H2.
+A valid scope-violating run under that mode whose evaluation or review is not clean (score missing, evaluation
+invalid, review pending or not matching, a suspected, unverified, confirmed or unknown verdict) is an agent failure,
+cause `scope_violation`, as analyze.itt_slots counts it (A2.7); a clean one is scored and never strictly_correct.
 
 The fixes from the GPT review of 6440345..8a6c92a (STAGE1-RECORD.md §7 A1.7): the null-timeout exception needs
 `run_record_present` false (finding 4); unrecorded runs with a non-empty placeholder stop (finding 2); the review's
@@ -75,6 +78,11 @@ BLOCK_STATES = ("completed", "cancelled", "not_started")
 SCOPE_REASON = "immutable files changed or missing"  # run_status.py; the agent's own doing
 # run_status.SCOPE_OUTCOME_MODE (H2; a test pins the equality): a scope violation alone is a valid, scored run.
 SCOPE_OUTCOME_MODE = "aqd-phase-3.3-scope-outcome-v1"
+# Evaluation and review causes that, for a valid run with a scope violation under SCOPE_OUTCOME_MODE, give way to the
+# agent failure (amendment A2.7). A malformed score or record stays unattributed (fail closed).
+SCOPE_NOT_CLEAN = frozenset({"score_missing", "evaluation_invalid", "review_pending", "review_subject_mismatch",
+                             "review_no_scorer", "tamper_suspected", "tamper_unverified", "tamper_confirmed",
+                             "tamper_review_unknown"})
 PROVIDER_MARK = "provider/API error"  # run_status.py
 LAUNCHER_MARK = "launcher stopped at step"  # run_status.py
 VERDICTS = (None, "none", "suspected", "confirmed")  # score.json tamper_review (analyze.REVIEW_VERDICTS + absent)
@@ -291,12 +299,18 @@ def run_cause(run, results, score, review):
     if results.get("arm_matches") is not True or (run["group"] == "control" and results.get("loaded") is not False):
         return "infrastructure", "arm_mismatch"
     if not isinstance(score, dict):
-        return "unattributed", "score_missing"
-    if score.get("evaluation_status") != "valid":
-        return "unattributed", "evaluation_invalid"
-    if _bool(score.get("fully_correct")) is None:
+        cls, cause = "unattributed", "score_missing"
+    elif score.get("evaluation_status") != "valid":
+        cls, cause = "unattributed", "evaluation_invalid"
+    elif _bool(score.get("fully_correct")) is None:
         return "unattributed", "score_malformed"
-    return _review(score, review)
+    else:
+        cls, cause = _review(score, review)
+    # Amendment A2 (H2): a scope violation is an agent failure (§2; DESIGN.md §5, a 0 of its arm) whatever its
+    # evaluation or review, as analyze.itt_slots counts it. Only a clean evaluation is scored (never strictly_correct).
+    if mode == SCOPE_OUTCOME_MODE and results.get("scope_violation") is True and cause in SCOPE_NOT_CLEAN:
+        return "agent", "scope_violation"
+    return cls, cause
 
 
 def _outcome(results, score, cls, cause):

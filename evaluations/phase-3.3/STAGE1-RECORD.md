@@ -355,8 +355,13 @@ Anything else is refused and no results record is written. This catches corrupti
 - under that mode, an invalid run whose only reason is the scope reason. The mode makes such a run valid, so the record contradicts itself. The v1 rule in §2 (an agent failure) still applies to records without a mode, made before H2;
 - a valid run whose `scope_violation` is not a boolean.
 
+Under the mode, a valid run with `scope_violation` true resolves in one of three ways (A2.7):
+- **Its evaluation and review are clean:** it is `scored`, and never `strictly_correct`.
+- **They are not clean:** the causes `score_missing`, `evaluation_invalid`, `review_pending`, `review_subject_mismatch`, `review_no_scorer`, `tamper_suspected`, `tamper_unverified`, a verified `tamper_confirmed`, or `tamper_review_unknown`. It is then `agent` with cause `scope_violation` (`fully_correct`, `strictly_correct` and `hidden_pass_fraction` are false, false and 0).
+- **Its score is malformed** (`score_malformed`): it stays unattributed, failing closed.
+
 **What does not change:**
-- A valid run with `scope_violation` true is `scored`. It counts in `fully_correct` at its scored outcome, never in `strictly_correct`. Its cause is `scope_violation` when its code is fully correct, as §2 and `_outcome` already had it.
+- A valid run with `scope_violation` true and a clean evaluation and review is `scored` (otherwise an agent failure, A2.7). It counts in `fully_correct` at its scored outcome, never in `strictly_correct`. Its cause is `scope_violation` when its code is fully correct, as §2 and `_outcome` already had it.
 - **The stop rule and the calibration feedback disagree about one case** (review of 8d6a2ab, finding 3). Neither metric is changed here.
   - **The case:** a hard control run that is valid, has a scope violation, and whose code is fully correct.
   - **The stop rule** (§4; `stage1_record.summarize`, `hard_control_stop_rule`) counts `fully_correct` successes of the hard control slots. It counts that run as a **success**. Before H2 such a run was an agent failure, so it counted as a failure. This follows from the §2 wording fixed before any run.
@@ -370,10 +375,7 @@ Anything else is refused and no results record is written. This catches corrupti
 - The difficulty analysis still counts a valid scope-violating slot as a failure of its arm (intention to treat). `decision_if_scope_violations_were_nonvalid`, `agent_failures` and `itt_dependent` therefore mean what `DESIGN.md` §5 says. Its `fully_correct` per tier and discovery level is the `strictly_correct` one.
 - `difficulty_as_scored` reports the scored `fully_correct` per tier and discovery level. Its label and the inference of every entry are `descriptive`, and its interpretation says it is not a test (A2.6, finding 2). It carries the same scope sensitivity.
 - **In the difficulty analysis, a scope violation counts as a failure of its arm whatever its evaluation or tamper review** (A2.6, finding 1). That covers an invalid, missing or pending evaluation, a "suspected" verdict, and a "confirmed" one, verified or not. Before H2 such a run was never evaluated or reviewed, so the same agent behaviour gives the same report as before H2.
-- **This resolver differs in some of these cases, and is left unchanged.** It classifies a valid run first by its evaluation and review (`run_cause`), so a valid scope-violating run comes out as follows:
-  - with `score_missing`, `evaluation_invalid`, `review_pending`, `review_subject_mismatch`, `review_no_scorer`, `tamper_suspected` or `tamper_unverified`, it is unattributed and not counted;
-  - with a verified `tamper_confirmed`, it is an agent failure with cause `tamper_confirmed`, not `scope_violation`;
-  - so in those cases the Stage 1 record and `analyze.py` do not give the same disposition. `analyze.py` does not yet read slots through this resolver (§6).
+- **This resolver applies the same rule** (A2.7). A valid scope-violating run under the mode whose evaluation or review is not clean is an agent failure with cause `scope_violation`, the disposition `analyze.itt_slots` gives it.
 
 **A2.6 Fixes from the independent review of 8d6a2ab (2026-11-30).** No Stage 1 run exists, so no outcome is known. Each fix has a regression test that failed on 8d6a2ab.
 1. **Intention to treat, whatever the evaluation** (`analyze.itt_slots`). At 8d6a2ab only a valid row with a scope violation was turned into an agent failure. A scope-violating run whose evaluation was invalid, missing or pending, or whose tamper verdict was "suspected" or an unverified "confirmed", became a non-valid slot. That slot was imputed both 0 and 1, where before H2 it was a failure (0). Now every slot whose resolving attempt is a valid run with a scope violation takes the pre-H2 shape, including one with a verified "confirmed" verdict. Before H2 that run was never reviewed and was a scope failure, so it stays a scope failure here, not a tamper failure. Test: `test_a_scope_violation_is_a_failure_of_its_arm_whatever_its_evaluation_or_review`, the reviewer's case (four hard tasks, one control scope run each), which gives exactly the pre-H2 report for each status. The same is shown through `analyze.main` for an invalid evaluation and a "suspected" verdict.
@@ -384,6 +386,28 @@ Anything else is refused and no results record is written. This catches corrupti
    - **Not changed:** `score_run.py`. Its SHA-256 is bound by the private manifest and the draft freeze record.
    - **Follow-up, not done:** harden the scorer itself (realpath containment of every path `build_tree` reads, parents included). That needs a new scorer version, a new private manifest entry and a new freeze-record hash.
    - **Still exposed, and not made worse by H2:** a valid run without a scope violation whose mutable file sits under a symlinked directory. That case, and Phase 3.2, are as they were.
+
+**A2.7 The resolver applies §2's rule whatever the evaluation (2026-11-30, the orchestrator's decision).** This implements text that is already ratified; it adds no new rule:
+- §2 of v1: "a scope violation is an agent failure";
+- `DESIGN.md` §5: a slot whose run broke the file rule counts as a failure (0) of its arm.
+
+**Before:** at 8a7907c, `run_cause` classified a valid run by its evaluation and review first. So a valid scope-violating run with an unclean evaluation or review was unattributed. With a verified confirmed verdict it was an agent failure, but with cause `tamper_confirmed`. `analyze.itt_slots` counted all of these as agent scope failures.
+
+**Now:** `run_cause` gives `agent` / `scope_violation` for the causes in `SCOPE_NOT_CLEAN` when the run is valid, under the mode, with `scope_violation` true.
+
+**Unchanged:**
+- a clean evaluation is still scored, never `strictly_correct`;
+- the scope reason together with another reason stays unattributed;
+- a malformed score stays unattributed;
+- an arm mismatch stays infrastructure;
+- the stop-rule metric, which is still the owner's decision.
+
+**Tests,** each failing on 8a7907c:
+- `live/test_stage1_record.py`, `test_h2_a_scope_violation_is_an_agent_failure_whatever_its_evaluation_or_review`, one subtest per cause. Each first checks that the same entry without a scope violation resolves to that cause.
+- `live/test_stage1_inputs.py`, `test_h2_the_stage1_record_and_analyze_agree_on_every_scope_violation`. One real store is read both ways: `stage1_inputs.py` → `stage1_record.py`, and `analyze.resolve_slots` → `itt_slots`. There is one subtest per cause, plus the clean case.
+  - **Every case:** the Stage 1 slot and the ITT input of `analyze.py` agree. The resolver gives an agent failure, or a scored slot that is not strictly correct, and `analyze.py` gives an agent scope failure.
+  - **The clean case:** both also score the run on its mutable files.
+  - **One difference in `analyze.py`'s primary outcome, which predates H2 and is not about scope.** An unknown verdict on an unflagged run is ignored by `analyze.review_resolution` (the run stays a scored row). The resolver refuses an unknown verdict whatever the flags.
 
 **Tests,** each failing on `edda9dd`:
 - `live/test_results_record.py`, 2 cases: the valid form, read from its mode; a contradicting run-status.json, refused;

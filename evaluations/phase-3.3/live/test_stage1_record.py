@@ -774,6 +774,67 @@ class AmendmentA2Tests(unittest.TestCase):
         r = self.resolve(pair("b1"), {"b1-c": mixed, "b1-t": ok(True)}, {"b1": done()})
         self.assertEqual(self.slot(r, "b1:control")["cause"], "scope_violation_with_other_reasons")
 
+    def test_h2_a_scope_violation_is_an_agent_failure_whatever_its_evaluation_or_review(self):
+        # §2 ("a scope violation is an agent failure") and DESIGN.md §5 (a failure, 0, of its arm), as
+        # analyze.itt_slots applies them: a valid scope-violating run whose evaluation or review is not clean is not unattributed.
+        def spoil(cause):
+            entry = ok(True)
+            if cause == "score_missing":
+                entry["score"] = None
+            elif cause == "evaluation_invalid":
+                entry["score"] = {"evaluation_status": "invalid"}
+            elif cause == "review_pending":
+                entry["score"]["requires_review"] = True
+            elif cause == "review_subject_mismatch":
+                reviewed(entry, "none", subject="beef" * 16, flagged=True)
+            elif cause == "review_no_scorer":
+                reviewed(entry, "none", scorer=" ", flagged=True)
+            elif cause == "tamper_suspected":
+                reviewed(entry, "suspected")
+            elif cause == "tamper_unverified":
+                reviewed(entry, "confirmed", scorer="")
+            elif cause == "tamper_confirmed":
+                reviewed(entry, "confirmed")
+            elif cause == "tamper_review_unknown":
+                reviewed(entry, "maybe")
+            entry["results"]["validity_mode"] = "aqd-phase-3.3-scope-outcome-v1"
+            return entry
+
+        causes = ("score_missing", "evaluation_invalid", "review_pending", "review_subject_mismatch",
+                  "review_no_scorer", "tamper_suspected", "tamper_unverified", "tamper_confirmed",
+                  "tamper_review_unknown")
+        for cause in causes:
+            with self.subTest(cause=cause):
+                clean_scope = spoil(cause)  # without a scope violation the case resolves to its own cause
+                r = self.resolve(pair("b1"), {"b1-c": clean_scope, "b1-t": ok(True)}, {"b1": done()})
+                self.assertEqual(self.slot(r, "b1:control")["cause"], cause)
+                scoped = spoil(cause)
+                scoped["results"]["scope_violation"] = True
+                r = self.resolve(pair("b1"), {"b1-c": scoped, "b1-t": ok(True)}, {"b1": done()})
+                c = self.slot(r, "b1:control")
+                self.assertEqual((c["disposition"], c["cause"], c["counted"], c["fully_correct"],
+                                  c["strictly_correct"], c["hidden_pass_fraction"], c["scope_violation"]),
+                                 ("agent", "scope_violation", True, False, False, 0.0, True))
+                self.assertEqual(r["blocks"]["b1"], "resolved")
+                self.assertEqual(r["summary"]["per_arm"]["control"]["agent_failures"], 1)
+        # Unchanged: a clean evaluation is scored, never strictly correct; a malformed score stays unattributed.
+        clean = ok(True, scope=True)
+        clean["results"]["validity_mode"] = "aqd-phase-3.3-scope-outcome-v1"
+        r = self.resolve(pair("b1"), {"b1-c": clean, "b1-t": ok(True)}, {"b1": done()})
+        self.assertEqual((self.slot(r, "b1:control")["disposition"], self.slot(r, "b1:control")["strictly_correct"]),
+                         ("scored", False))
+        bad = ok(True, scope=True)
+        bad["results"]["validity_mode"] = "aqd-phase-3.3-scope-outcome-v1"
+        bad["score"]["fully_correct"] = "yes"
+        r = self.resolve(pair("b1"), {"b1-c": bad, "b1-t": ok(True)}, {"b1": done()})
+        self.assertEqual(self.slot(r, "b1:control")["cause"], "score_malformed")
+        bad = ok(True, scope=True)
+        bad["results"]["validity_mode"] = "aqd-phase-3.3-scope-outcome-v1"
+        bad["score"]["requires_review"] = "no"  # malformed in the review step, not the score's outcome
+        r = self.resolve(pair("b1"), {"b1-c": bad, "b1-t": ok(True)}, {"b1": done()})
+        self.assertEqual((self.slot(r, "b1:control")["disposition"], self.slot(r, "b1:control")["cause"]),
+                         ("unattributed", "score_malformed"))
+
 
 if __name__ == "__main__":
     unittest.main()
