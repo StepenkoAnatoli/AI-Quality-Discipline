@@ -481,15 +481,20 @@ class ResultsRecordTests(unittest.TestCase):
     # STORE/evidence-manifest.json after extraction) records a symlink it did not follow, with or without
     # run-status.json.
     def manifest(self, files):
-        # Consistent with pack_evidence.pack's invariants: files sorted, the fixed top-level files required (and, in
-        # this fixture, missing), problems for every entry with a problem other than an unfollowed symlink.
+        # A probe manifest consistent with pack_evidence.pack: files sorted, required = pack_evidence.required() for
+        # the run, missing = the required paths not listed, problems for every entry with a problem (required: any;
+        # other: anything but an unfollowed symlink).
+        import pack_evidence
         files = sorted(files, key=lambda e: e["path"])
-        top = list(rr.MANIFEST_REQUIRED_TOP)
+        run = RUNS[("NEW-03", "control")]
+        required = pack_evidence.required([run])
+        paths = {e["path"] for e in files}
         write(os.path.join(self.store, "evidence-manifest.json"), json.dumps(
-            {"schema": 2, "status": "incomplete", "files": files, "missing": top, "required": top,
-             "problems": [{"path": e["path"], "problem": e["problem"]} for e in files
-                          if e["problem"] not in (None, "symlink (not followed)")],
-             "token_shaped_files": 0, "created_utc": "2026-12-01T10:00:00Z", "run_id": None}))
+            {"schema": 2, "status": "incomplete", "files": files, "required": required,
+             "missing": [r for r in required if r not in paths],
+             "problems": [{"path": e["path"], "problem": e["problem"]} for e in files if e["problem"] is not None
+                          and (e["path"] in required or e["problem"] != "symlink (not followed)")],
+             "token_shaped_files": 0, "created_utc": "2026-12-01T10:00:00Z", "run_id": run}))
 
     def test_a_placeholder_the_evidence_manifest_did_not_archive_is_a_sandbox_failure(self):
         run, other = RUNS[("NEW-03", "control")], RUNS[("NEW-02", "control")]
@@ -611,7 +616,6 @@ class ResultsRecordTests(unittest.TestCase):
     def test_the_evidence_manifest_must_keep_pack_evidences_invariants(self):
         # GPT review of b8e3a8e: right types, impossible values. The reader mirrors pack_evidence.pack's invariants.
         import pack_evidence
-        self.assertEqual(rr.MANIFEST_REQUIRED_TOP, pack_evidence.REQUIRED_TOP)
         operator = os.path.join(self.store, "operator")
         shutil.copytree(os.path.join(self.store, "captures"), os.path.join(operator, "captures"))
         _, base = pack_evidence.pack(operator, sorted(RUNS.values()), os.path.join(self.store, "c.tar.gz"), "smoke")
@@ -635,6 +639,35 @@ class ResultsRecordTests(unittest.TestCase):
                dict(base, files=base["files"] + base["files"][-1:]),  # a path twice
                dict(base, status="no-evidence")]  # no-evidence while listing evidence
         for i, manifest in enumerate(bad):
+            write(os.path.join(self.store, "evidence-manifest.json"), json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "evidence-manifest.json", msg=i):
+                self.build()
+
+    def test_the_manifest_reader_recomputes_required_and_problems_from_the_packager(self):
+        # Final GPT review of PR #21: required must be exactly pack_evidence.required() for the manifest's mode and
+        # runs, and every problem the packager derives from an entry must be in problems.
+        import pack_evidence
+        operator = os.path.join(self.store, "operator")
+        for rel in pack_evidence.REQUIRED_TOP + ("smoke-verdict.json",):
+            write(os.path.join(operator, rel), "{}" if rel.endswith(".json") else "x")  # the packager parses JSON
+        runs = sorted(RUNS.values())[:2]
+        for r in runs:
+            for rel in pack_evidence.REQUIRED_CAPTURE:
+                if rel != "live-probe.json":
+                    write(os.path.join(operator, "captures", r, rel), "{}")
+        _, complete = pack_evidence.pack(operator, runs, os.path.join(self.store, "c.tar.gz"), "smoke")
+        self.assertEqual(complete["status"], "complete")
+        write(os.path.join(self.store, "evidence-manifest.json"), json.dumps(complete))
+        self.build()  # a real complete smoke manifest passes
+        top = list(pack_evidence.REQUIRED_TOP)
+        truncated = dict(complete, required=top,
+                         files=[e for e in complete["files"] if e["path"] in top])  # GPT: smoke, only the top files
+        _, absent = pack_evidence.pack(os.path.join(self.store, "none"), runs[0], os.path.join(self.store, "n.tgz"))
+        unreported = json.loads(json.dumps(complete))
+        entry = next(e for e in unreported["files"] if e["path"] == top[0])
+        entry.pop("size"); entry.pop("sha256"); entry["problem"] = "unreadable"  # GPT: a problem not in problems
+        for i, manifest in enumerate([truncated, dict(absent, required=[]), unreported,
+                                      dict(complete, run_ids=list(reversed(runs)))]):
             write(os.path.join(self.store, "evidence-manifest.json"), json.dumps(manifest))
             with self.assertRaisesRegex(ValueError, "evidence-manifest.json", msg=i):
                 self.build()

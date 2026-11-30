@@ -96,6 +96,9 @@ import re
 import stat
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I keeps this directory off the path
+import pack_evidence  # noqa: E402  (the evidence manifest is checked against its writer, not a copy of it)
+
 SCHEMA = "aqd-phase-3.3-run-results-v2"
 PLACEHOLDERS = frozenset((
     ".env", ".env.development", ".env.development.local", ".env.local", ".env.production", ".env.production.local",
@@ -208,8 +211,6 @@ def _finding_names(findings, kind):
     return [str(n) for n in value] if isinstance(value, list) else []
 
 
-MANIFEST_REQUIRED_TOP = ("preflight.log", "launcher.log", "sealed/schedule.json", "sealed/cc-run-approved.json",
-                         "sealed/preflight-cc.json")  # pack_evidence.REQUIRED_TOP (a test pins them equal)
 MANIFEST = "evidence-manifest.json"  # pack_evidence.py writes it at the archive root: STORE/ after extraction
 MANIFEST_KINDS = {"symlink (not followed)": "symlink", "not a regular file": "special"}  # pack_evidence.py problems
 
@@ -267,17 +268,34 @@ def manifest_shape_error(data):
     paths = [e["path"] for e in data["files"]]
     if paths != sorted(set(paths)):
         return "files are not sorted by path, or a path appears twice"
+    # required is recomputed with the packager's own function for this manifest's mode and runs (final GPT review of
+    # PR #21): a probe names its run in run_id; smoke and pilot name theirs in run_ids.
+    kind = data.get("kind", "probe")
+    runs = data["run_ids"] if "kind" in data else [data["run_id"]]
+    if kind == "probe" and not isinstance(data["run_id"], str) or kind != "probe" and data["run_id"] is not None \
+            or not runs or len(runs) != len(set(runs)):
+        return "run_id or run_ids does not fit the manifest's kind"
+    if data["required"] != pack_evidence.required(runs, kind):
+        return "required is not what pack_evidence.required() gives for this manifest's kind and runs"
     if data["status"] == "no-evidence":
         if paths or data["missing"] or data["problems"] or data["token_shaped_files"]:
             return "a no-evidence manifest lists evidence"
         return None
     required, missing = data["required"], data["missing"]
-    if not all(isinstance(r, str) for r in required + missing) \
-            or tuple(required[:len(MANIFEST_REQUIRED_TOP)]) != MANIFEST_REQUIRED_TOP:
-        return "required does not start with the fixed top-level files"
+    if not all(isinstance(r, str) for r in required + missing):
+        return "required or missing holds a non-string"
     archived = set(paths)
     if missing != [r for r in required if r not in archived]:  # exactly how pack_evidence.pack builds it
         return "missing is not exactly the required paths that were not archived, in order"
+    # Every problem the packager derives from an entry must be in problems: any problem of a required file, and any
+    # problem other than an unfollowed symlink of another file. problems may hold more (walk errors and malformed
+    # required files, which the entries do not show), so this is containment, not equality.
+    reported = {(p.get("path"), p.get("problem")) for p in data["problems"] if isinstance(p, dict)}
+    req = set(required)
+    for e in data["files"]:
+        if e["problem"] is not None and (e["path"] in req or e["problem"] != pack_evidence.SYMLINK) \
+                and (e["path"], e["problem"]) not in reported:
+            return f"the problem of {e['path']} is not in problems"
     if data["token_shaped_files"] != sum(1 for e in data["files"] if e.get("token_shaped")):
         return "token_shaped_files does not match the entries"
     expected = "exposure-suspected" if data["token_shaped_files"] else \
