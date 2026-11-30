@@ -43,6 +43,12 @@ Amendment A1 (2026-11-30, contract v2; STAGE1-RECORD.md §7):
   * each attempt carries its dispatch's schedule and encrypted-bundle SHA-256, runner image and stop_file (H6), and
     the record lists the dispatches.
 
+Amendment A2 (2026-11-30, contract v3; STAGE1-RECORD.md §8), harness item H2: the results record (schema v3)
+carries each run's `validity_mode`. Under "aqd-phase-3.3-scope-outcome-v1" (run_status.SCOPE_OUTCOME_MODE) a scope
+violation alone is a valid run, so an invalid run whose only reason is the scope reason contradicts its mode and is
+unattributed (`record_malformed`), as is an unknown mode, and a valid run whose `scope_violation` is not a boolean.
+The v1 rule for that invalid form (an agent failure) applies only to records without a mode, made before H2.
+
 The fixes from the GPT review of 6440345..8a6c92a (STAGE1-RECORD.md §7 A1.7): the null-timeout exception needs
 `run_record_present` false (finding 4); unrecorded runs with a non-empty placeholder stop (finding 2); the review's
 fields are checked (finding 5); stop_file is carried (finding 6). From the GPT review of PR #21 (§7 A1.8): only the
@@ -59,7 +65,7 @@ import re
 import sys
 
 SCHEMA = "aqd-phase-3.3-stage1-record-v2"
-CONTRACT = "STAGE1-RECORD.md v2"
+CONTRACT = "STAGE1-RECORD.md v3"
 GROUPS = ("control", "treatment")
 KINDS = ("paired", "calibration")
 TIERS = ("easy", "medium", "hard")
@@ -67,6 +73,8 @@ TIERS = ("easy", "medium", "hard")
 BLOCK_INFRA_CAUSES = frozenset({"usage_limit", "rate_limit", "service_outage", "sandbox_failure", "operator_cancel"})
 BLOCK_STATES = ("completed", "cancelled", "not_started")
 SCOPE_REASON = "immutable files changed or missing"  # run_status.py; the agent's own doing
+# run_status.SCOPE_OUTCOME_MODE (H2; a test pins the equality): a scope violation alone is a valid, scored run.
+SCOPE_OUTCOME_MODE = "aqd-phase-3.3-scope-outcome-v1"
 PROVIDER_MARK = "provider/API error"  # run_status.py
 LAUNCHER_MARK = "launcher stopped at step"  # run_status.py
 VERDICTS = (None, "none", "suspected", "confirmed")  # score.json tamper_review (analyze.REVIEW_VERDICTS + absent)
@@ -263,8 +271,15 @@ def run_cause(run, results, score, review):
     reasons = results.get("invalid_reasons")
     if valid is None or not isinstance(reasons, list) or not all(isinstance(x, str) for x in reasons):
         return "unattributed", "record_malformed"
+    # Amendment A2 (H2): the record's validity mode, never inferred. Under SCOPE_OUTCOME_MODE a scope violation alone
+    # is a valid run, so the invalid form below contradicts the mode; a valid run must say whether it violated scope.
+    mode = results.get("validity_mode")
+    if mode not in (None, SCOPE_OUTCOME_MODE) or (valid and not isinstance(results.get("scope_violation"), bool)):
+        return "unattributed", "record_malformed"
     if valid is False:
         if reasons and set(reasons) == {SCOPE_REASON}:
+            if mode == SCOPE_OUTCOME_MODE:
+                return "unattributed", "record_malformed"
             return "agent", "scope_violation"
         if SCOPE_REASON in reasons:
             return "unattributed", "scope_violation_with_other_reasons"

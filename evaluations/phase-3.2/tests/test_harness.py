@@ -35,6 +35,9 @@ import score_run  # noqa: E402
 
 CLAUDE = "anthropic/claude-sonnet-5-5"
 GROK = "xai/grok-test#high"
+# H2 (run_status.py): written out, so the tests read the harness strings rather than share them.
+H2_MODE = "aqd-phase-3.3-scope-outcome-v1"
+SCOPE_REASON = "immutable files changed or missing"
 
 SKILL_MD = open(os.path.join(REPO, "skills", "code-discipline", "SKILL.md"), encoding="utf-8").read()
 SKILL_BODY = aqd_common.skill_body(SKILL_MD)
@@ -721,6 +724,83 @@ class RunStatusTests(TempDirTest):
         self.assertFalse(status["valid"])
         self.assertIn("no export analysed", status["invalid_reasons"])
 
+    def test_h2_leaves_the_phase_32_record_byte_identical(self):
+        # H2 (validity modes) must not touch a Phase 3.2 (OpenCode) record: a scope violation still invalidates the
+        # run, and run-status.json is written byte for byte as before (keys, order, values; no validity_mode).
+        self.complete_run()
+        self.write("verify-post.json", {"integrity_ok": False, "findings": {"immutable_modified": ["TASK.md"],
+                                                                            "unexpected": []}})
+        expected = {"schema_version": 1, "valid": False, "invalid_reasons": ["immutable files changed or missing"],
+                    "timed_out": False, "activation": "CONFIRMED", "model_ok": None, "reasoning_tokens_observed": None,
+                    "duration_seconds": 100, "tool_calls": 3, "tokens": {},
+                    "workspace_findings": {"immutable_modified": ["TASK.md"]}, "session_id": "ses_1",
+                    "api_export": None}
+        status = run_status.build_status(self.tmp, "treatment", 0, 100, 0, 0, "done")
+        self.assertEqual(list(status.items()), list(expected.items()))
+        with redirect_stdout(io.StringIO()):
+            code = run_status.main(["--capture", self.tmp, "--group", "treatment", "--started", "0", "--ended", "100",
+                                    "--api-exit", "0", "--driver-exit", "0", "--step", "done"])
+        self.assertEqual(code, 1)
+        with open(os.path.join(self.tmp, "run-status.json"), encoding="utf-8") as h:
+            self.assertEqual(h.read(), json.dumps(expected, indent=2) + "\n")
+
+
+class ScoreAllGateTests(TempDirTest):
+    """H2: score-all.sh scores every run whose run-status.json says valid, so a native run that is valid with a scope
+    violation is scored (on the pristine project plus its mutable files: score_run.build_tree), and one that is
+    invalid is not. The gate is run as written in score-all.sh, with lib.sh's json_get."""
+
+    def gate_lines(self):
+        with open(os.path.join(HARNESS, "score-all.sh"), encoding="utf-8") as h:
+            loop = h.read().split("while IFS= read -r RUN_ID; do", 1)[1].split("\ndone", 1)[0]
+        return [line.strip() for line in loop.splitlines() if "run-status.json" in line]
+
+    def selected(self, status):
+        bash = find_bash()
+        if bash is None:
+            self.skipTest("bash not available")
+        cap = os.path.join(self.tmp, "cap")
+        os.makedirs(cap, exist_ok=True)
+        with open(os.path.join(cap, "run-status.json"), "w", encoding="utf-8") as h:
+            json.dump(status, h)
+        lib = os.path.join(HARNESS, "lib.sh").replace("\\", "/")
+        body = "\n".join(self.gate_lines())
+        script = f'source "{lib}"; log() {{ :; }}; CAP="{cap}"; RUN_ID=r-0; for _ in 1; do\n{body}\necho SCORED\ndone'
+        env = dict(os.environ, AQD_OPERATOR=self.tmp.replace("\\", "/"))
+        proc = subprocess.run([bash, "-c", script], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        return "SCORED" in proc.stdout
+
+    def test_the_gate_reads_only_the_valid_flag(self):
+        lines = self.gate_lines()
+        self.assertEqual(len(lines), 2, lines)
+        self.assertIn('json_get "$CAP/run-status.json" valid)" == "True"', lines[1])
+
+    def test_a_valid_native_run_with_a_scope_violation_is_scored(self):
+        cc = os.path.join(self.tmp, "cc")
+        os.makedirs(os.path.join(cc, "driver"))
+        record = RunStatusTests.record(RunStatusTests, interface="claude-code 2.1.330",
+                                       execution_environment="native-claude-code")
+        files = {"driver/driver-result.json": {"status": "idle"},
+                 "export-checks.json": {"valid": True, "tool_counts": {}, "tokens": {},
+                                        "model_ref": RunStatusTests.MODEL},
+                 "verify-post.json": {"integrity_ok": False, "findings": {"immutable_missing": ["TASK.md"]}},
+                 "run-record.json": record}
+        for rel, data in files.items():
+            with open(os.path.join(cc, rel), "w", encoding="utf-8") as h:
+                json.dump(data, h)
+        with open(os.path.join(cc, "home-config-listing.txt"), "w", encoding="utf-8") as h:
+            h.write("\n".join(run_status.expected_home_listing("treatment", "claude-code")) + "\n")
+        scoped = run_status.build_status(cc, "treatment", 0, 10, 0, 0, "done", "claude-code")
+        self.assertEqual((scoped["valid"], scoped["scope_violation"]), (True, True), scoped["invalid_reasons"])
+        self.assertTrue(self.selected(scoped))
+        both = run_status.build_status(cc, "treatment", 0, 10, 1, 0, "done", "claude-code")  # api_checks exit 1
+        self.assertEqual((both["valid"], both["scope_violation"]), (False, True))
+        self.assertFalse(self.selected(both))
+        legacy = run_status.build_status(cc, "treatment", 0, 10, 0, 0, "done")  # Phase 3.2: never scored
+        self.assertFalse(self.selected(legacy))
+
 
 class AnalyzeTests(TempDirTest):
     def setUp(self):
@@ -1054,6 +1134,105 @@ class AnalyzeTests(TempDirTest):
         self.assertAlmostEqual(result["p_two_sided"], 2 / 8000)
         diffs, overall = analyze.effect(by_task)
         self.assertEqual(overall, 1.0)
+
+
+def h2_status(scope=False, other=()):
+    """run-status.json as run_status.py writes it under the H2 scope-outcome mode (the fields analyze.py reads)."""
+    reason = SCOPE_REASON
+    invalid = ([reason] if scope else []) + list(other) if other else []
+    return {"valid": not other, "invalid_reasons": invalid, "validity_mode": H2_MODE,
+            "scope_violation": scope, "outcome_reasons": [reason] if scope and not other else []}
+
+
+class AnalyzeScopeOutcomeTests(TempDirTest):
+    """H2 (Phase 3.3 DESIGN.md section 5, item 1): a valid run with a scope violation is a scored slot, and
+    strictly_correct is reported next to fully_correct. Phase 3.2 records are analysed exactly as before."""
+
+    def setUp(self):
+        super().setUp()
+        self.helper = AnalyzeTests("setUp")
+        self.helper.sched = self.sched = schedule.make_schedule("ef" * 16, [CLAUDE], ["NEW-02"], 2)
+        self.helper.caps = self.caps = os.path.join(self.tmp, "caps")
+        self.helper.scores = self.scores = os.path.join(self.tmp, "scores")
+        self.runs = sorted(self.sched["runs"], key=lambda r: (r["group"], r["repetition"]))
+        for run in self.runs:
+            self.helper.put(run)
+            self.status(run, h2_status())
+
+    def status(self, run, status):
+        with open(os.path.join(self.caps, run["run_id"], "run-status.json"), "w", encoding="utf-8") as h:
+            json.dump(status, h)
+
+    def report(self):
+        return analyze.analyse(*analyze.resolve_slots(self.sched, self.caps, self.scores))
+
+    def test_a_valid_scope_violation_is_a_scored_slot_and_never_strictly_correct(self):
+        treated = self.runs[2]
+        self.assertEqual(treated["group"], "treatment")
+        self.status(treated, h2_status(scope=True))
+        rows, problems = analyze.resolve_slots(self.sched, self.caps, self.scores)
+        self.assertEqual(problems, [])
+        report = analyze.analyse(rows, problems)
+        self.assertEqual((report["status"], report["validity_mode"]), ("COMPLETE", H2_MODE))
+        self.assertEqual(report["slot_accounting"]["by_status"]["valid"], 4)
+        fully = report["primary"]["fully_correct"][CLAUDE]["by_task"]["NEW-02"]
+        strict = report["primary"]["strictly_correct"][CLAUDE]["by_task"]["NEW-02"]
+        self.assertEqual(sorted(fully["treatment"]["values"]), [1.0, 1.0])  # scored on its mutable files
+        self.assertEqual(sorted(strict["treatment"]["values"]), [0.0, 1.0])  # never strictly correct
+        self.assertEqual(strict["control"]["values"], [1.0, 1.0])
+        self.assertEqual(report["primary"]["strictly_correct"][CLAUDE]["difference_by_task"], {"NEW-02": -0.5})
+        self.assertEqual(report["scope_violations"]["valid_slots_with_scope_violation"],
+                         {CLAUDE: {"control": 0, "treatment": 1}})
+        row = next(r for r in rows if r["run_id"] == treated["run_id"])
+        self.assertEqual((row["scope_violation"], row["fully_correct"], row["strictly_correct"]), (True, 1.0, 0.0))
+        # A scope violation never makes a wrong answer "strictly correct" either.
+        self.helper.put(treated, fraction=0.5)
+        self.status(treated, h2_status(scope=True))
+        strict = self.report()["primary"]["strictly_correct"][CLAUDE]["by_task"]["NEW-02"]["treatment"]["values"]
+        self.assertEqual(sorted(strict), [0.0, 1.0])
+
+    def test_a_scope_violation_with_another_reason_stays_an_invalid_slot(self):
+        self.status(self.runs[0], h2_status(scope=True, other=["api_checks exit 1"]))
+        rows, problems = analyze.resolve_slots(self.sched, self.caps, self.scores)
+        self.assertEqual([p["status"] for p in problems], ["invalid"])
+        self.assertEqual(problems[0]["attempts"][-1]["scope_violation"], True)
+        self.assertEqual(problems[0]["validity_mode"], H2_MODE)
+        self.assertEqual(analyze.analyse(rows, problems)["status"], "INCOMPLETE")
+
+    def test_records_of_different_validity_modes_are_never_pooled(self):
+        with open(os.path.join(self.caps, self.runs[3]["run_id"], "run-status.json"), "w", encoding="utf-8") as h:
+            json.dump({"valid": True, "invalid_reasons": []}, h)  # a Phase 3.2 record among H2 records
+        with self.assertRaisesRegex(analyze.AnalysisError, "mixed"):
+            analyze.resolve_slots(self.sched, self.caps, self.scores)
+
+    def test_a_record_that_contradicts_its_mode_is_an_error(self):
+        reason = SCOPE_REASON
+        for status in (dict(h2_status(), invalid_reasons=[reason]),  # valid, yet the scope reason invalidates
+                       dict(h2_status(scope=True), scope_violation="yes"),
+                       dict(h2_status(), validity_mode="aqd-phase-3.3-scope-outcome-v0"),
+                       {"valid": False, "invalid_reasons": [reason], "scope_violation": True}):  # no mode
+            with self.subTest(status=status):
+                self.status(self.runs[1], status)
+                with self.assertRaises(analyze.AnalysisError):
+                    analyze.resolve_slots(self.sched, self.caps, self.scores)
+
+    def test_phase_32_reports_gain_no_field(self):
+        # Pin: Phase 3.2 records (no validity_mode), including a run invalid for a scope violation, give the report
+        # they gave before H2: the same keys, no strictly_correct, the same attempt entries.
+        for run in self.runs:
+            self.helper.put(run)
+        self.status(self.runs[2], {"valid": False, "invalid_reasons": [SCOPE_REASON]})
+        rows, problems = analyze.resolve_slots(self.sched, self.caps, self.scores)
+        report = analyze.analyse(rows, problems)
+        self.assertEqual(sorted(report), ["blinding_check", "interpretation", "primary", "process",
+                                          "runs_flagged_for_review", "secondary", "slot_accounting",
+                                          "slots_complete", "slots_incomplete", "status"])
+        self.assertEqual(sorted(report["primary"]), ["fully_correct", "hidden_pass_fraction"])
+        self.assertEqual(problems[0]["attempts"], [{"run_id": self.runs[2]["run_id"], "valid": False,
+                                                    "invalid_reasons": [SCOPE_REASON]}])
+        self.assertEqual(sorted(problems[0]), ["attempts", "group", "model", "problem", "slot", "status", "task"])
+        self.assertTrue(all("strictly_correct" not in r and "validity_mode" not in r for r in rows))
+        self.assertNotIn("Validity mode", report["interpretation"])
 
 
 def find_bash():

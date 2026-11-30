@@ -5,7 +5,9 @@
         [--bundle BUNDLE.tar.gz.gpg]
 
 Schema v2 (2026-11-30, STAGE1-RECORD.md amendment A1) adds `timeout_seconds`, `run_record_present` and
-`placeholder_findings` per run and `runner_image` per dispatch; every v1 field is unchanged. The fixes from the GPT
+`placeholder_findings` per run and `runner_image` per dispatch; every v1 field is unchanged. Schema v3 (2026-11-30,
+amendment A2, harness item H2) adds `validity_mode` per recorded run and reads `scope_violation` through
+run_status.scope_outcome; every v2 field keeps its name and meaning. The fixes from the GPT
 review of 6440345..8a6c92a (findings 1 to 4, STAGE1-RECORD.md §7 A1.7), from the GPT review of PR #21 (findings
 1 to 3, §7 A1.8) and from the GPT review of eb0ac0c (findings 1 and 2, §7 A1.9) are described below where they
 apply.
@@ -81,8 +83,14 @@ unreadable or lacks the field), and `run_record_present` is true when run-record
 so a malformed value such as 2700.0, "2700" or true is refused, never turned into null; null passes only for an
 invalid launcher-stopped run whose run-record.json is absent.
 
-Scope violation (detection only; H2 scoring is separate): `scope_violation` is true when the harness's reasons include
-"immutable files changed or missing" (run_status.py).
+Scope violation (H2): `validity_mode` is run-status.json's own field, null when absent (the Phase 3.2 rules, every
+record made before H2). Without it, `scope_violation` is true when the harness's reasons include "immutable files
+changed or missing" (run_status.py), as in schema v2. Under "aqd-phase-3.3-scope-outcome-v1" a run whose only problem
+is a scope violation is VALID with run-status.json's `scope_violation` true, and the reason is in its
+`outcome_reasons`, not in `invalid_reasons`: `scope_violation` is then read from that field, through
+run_status.scope_outcome, the function the harness's consumers share. A run-status.json that contradicts its mode
+(for example valid with the scope reason among its invalid reasons, or a scope_violation that is not a boolean) is
+refused: no results record is written.
 
 This is a record, not a verdict: exit 0 when written, 2 when refused.
 """
@@ -97,9 +105,11 @@ import stat
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I keeps this directory off the path
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "phase-3.2", "harness"))
 import pack_evidence  # noqa: E402  (the evidence manifest is checked against its writer, not a copy of it)
+import run_status  # noqa: E402  (run-status.json is read with its writer's own validity-mode check)
 
-SCHEMA = "aqd-phase-3.3-run-results-v2"
+SCHEMA = "aqd-phase-3.3-run-results-v3"
 PLACEHOLDERS = frozenset((
     ".env", ".env.development", ".env.development.local", ".env.local", ".env.production", ".env.production.local",
     ".env.test", ".env.test.local", ".gitmodules", ".npmrc", ".yarnrc", ".yarnrc.yml", "bunfig.toml",
@@ -374,6 +384,12 @@ def record_run(cap, run_id, task, group, packed=None):
         return rec
     checks = checks or {}
     reasons = [str(r) for r in (status.get("invalid_reasons") or [])]
+    scope = SCOPE_REASON in reasons
+    if "validity_mode" in status or "scope_violation" in status or "outcome_reasons" in status:
+        try:  # H2: read under the record's own mode, never inferred
+            _, scope = run_status.scope_outcome(status)
+        except ValueError as exc:
+            raise ValueError(f"{run_id}: {exc}")
     findings = status.get("workspace_findings") if isinstance(status.get("workspace_findings"), dict) else {}
     unexpected, excluded, bad = split_unexpected(cap, _finding_names(findings, "unexpected"))
     # Decision 7 must not depend on how the post-run check filed a placeholder: manifest.verify files a symlink under
@@ -418,7 +434,8 @@ def record_run(cap, run_id, task, group, packed=None):
         recorded=True,
         valid=status.get("valid") is True,
         invalid_reasons=reasons,
-        scope_violation=SCOPE_REASON in reasons,
+        validity_mode=status.get("validity_mode"),
+        scope_violation=scope,
         model_ok=status.get("model_ok") is True,
         timed_out=status.get("timed_out") is True,
         activation=status.get("activation"),

@@ -112,6 +112,18 @@ class PilotVerdictTests(unittest.TestCase):
         self.make("NEW-02", "treatment", status__workspace_findings={"special": ["fifo"]})
         self.assertFails("special")
 
+    def test_h2_a_valid_run_with_a_scope_violation_still_fails_the_harness_check(self):
+        # H2 (run_status.py): under the scope-outcome mode a run that changed an immutable file is VALID, its scope
+        # violation an outcome. The pilot is a harness check: the files must stay intact.
+        mode, reason = "aqd-phase-3.3-scope-outcome-v1", "immutable files changed or missing"
+        ok = dict(status__validity_mode=mode, status__scope_violation=False, status__outcome_reasons=[])
+        self.make("NEW-03", "control", **ok)
+        self.assertTrue(self.verdict()["harness_pass"], self.verdict()["reasons"])
+        self.make("NEW-03", "control", **dict(ok, status__scope_violation=True, status__outcome_reasons=[reason]))
+        self.assertFails("scope violation")
+        self.make("NEW-03", "control", status__validity_mode=mode)  # the mode without the field: not shown intact
+        self.assertFails("scope violation")
+
     def test_a_schedule_other_than_the_three_pairs_fails(self):
         bad = json.loads(json.dumps(SCHEDULE))
         bad["runs"][0]["task"] = "NEW-01"

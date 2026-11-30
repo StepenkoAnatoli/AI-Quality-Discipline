@@ -154,6 +154,14 @@ Required harness changes. These are not implemented here, because they change th
 3. **Control-only calibration runs.** Stage 1 (§6) needs 4 control-only hard-task runs. `schedule.validate` accepts only blocks of one control and one treatment run, so these runs need a separate, sealed calibration schedule kind, with its own tests. Until that exists, Stage 1 cannot be scheduled as specified.
 4. **Results retention.** The Phase 3.2 encrypted artifacts have 1-day retention, so the evidence behind AB-RESULTS.md expires within a day of each run. In 3.3 the operator archives each encrypted bundle and records its SHA-256 next to the results, and a machine-readable per-run results file (scores, costs, validity, no code or transcripts) is committed with the report.
 
+**Amended 2026-11-30 (item 1 built, harness item H2, branch `harness/h2-scope-outcome`; `STAGE1-RECORD.md` §8, amendment A2):**
+- **The validity mode.** `run_status.py` records native Claude Code runs under the validity mode `aqd-phase-3.3-scope-outcome-v1`, written in run-status.json as `validity_mode`. A run whose only invalid reason would be the scope violation is valid, with `scope_violation: true` and the reason kept in `outcome_reasons`. With any other reason it stays invalid.
+- **Phase 3.2 is unchanged.** OpenCode (Phase 3.2) records keep the old rule, and their run-status.json is byte-identical.
+- **Scoring.** `score-all.sh` scores such a run like any valid run; `score_run.py` already scores the pristine project plus the mutable files only. Neither changed.
+- **The analysis.** `analyze.py` reports `strictly_correct` next to `fully_correct`.
+- **What the difficulty analysis keeps.** It still counts a valid scope-violating slot as a failure of its arm (intention to treat). The attribution, `agent_failures`, `decision_if_scope_violations_were_nonvalid` and `itt_dependent` above keep their meaning, and its per-tier `fully_correct` is therefore `strictly_correct`. The new `difficulty_as_scored` reports the scored `fully_correct` per tier and discovery level. It is descriptive and never confirmatory.
+- **One difference from before H2.** A scope-violating run whose evaluation is invalid, missing or awaiting review is now non-valid (carried into the bounds), as the Stage 1 resolver has it. Before H2 such a run was never evaluated and counted as an agent failure.
+
 Already handled in analysis (this change):
 
 - **Agent-caused failures are outcomes, intention to treat.** The prompts say "Do not modify any other file". A slot whose run is invalid *only* because it changed or removed an immutable file counts as a failure (0) of its arm, and so does a run whose code a reviewer *confirmed* as tampering. They count in the estimate and in both bounds, so tampering is never imputed as a success.

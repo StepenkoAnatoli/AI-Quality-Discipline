@@ -2,6 +2,8 @@
 
 **Amended 2026-11-30 (amendment A1, §7): contract v2, record schema `aqd-phase-3.3-stage1-record-v2`.** Sections 1–6 are v1 as fixed before any run; §7 lists every change, each with its source.
 
+**Amended 2026-11-30 (amendment A2, §8): contract v3, harness item H2.** A scope violation alone is a valid, scored run under the recorded validity mode; §8 lists the changes.
+
 **Status:**
 - **A proposal, to be ratified at the G3 freeze** (`STAGE0-PLAN.md` §5). It answers finding 3 of the external review (`REVIEW-2026-11-26.md`).
 - **Implemented and unit-rehearsed offline:** `live/stage1_record.py`, tested by `live/test_stage1_record.py`. The tests use synthetic records only: no model, no network, no private task material.
@@ -311,3 +313,66 @@ Anything else is refused and no results record is written. This catches corrupti
   - A real gpg message with partial body lengths (716 octets) is a new fixture.
   - The adapter's fake bundle grew to a 65-octet SEIPD packet, because the old 33-octet one is below the new minimum.
 - **29 of the A1.9 rules were broken on purpose, one at a time.** Each break made at least one test fail.
+
+## 8. Amendment A2 (2026-11-30): contract v3, harness item H2
+
+**Why:** harness item H2 (`G3-GAP-CHECK.md` §1; `DESIGN.md` §5 item 1). Before H2 the harness made every scope violation an invalid run, so the "valid run with a scope violation" form that §2 already names could not arise, and such a run was never scored. No Stage 1 run exists, so no outcome is known. §1–§7 are unchanged except where this section says so.
+
+**Contract and schemas:**
+- `CONTRACT = "STAGE1-RECORD.md v3"`;
+- the results record (`results_record.py`) is `aqd-phase-3.3-run-results-v3`;
+- the record's own schema stays `aqd-phase-3.3-stage1-record-v2`: no output field changes.
+
+**A2.1 The validity mode is recorded, never inferred.**
+- `run_status.py` writes run-status.json under the mode of its interface:
+  - `opencode` (Phase 3.2): the rules and the file are unchanged, and no field is added;
+  - `claude-code` (the native launcher, `launch-run-cc.sh`): `validity_mode` `"aqd-phase-3.3-scope-outcome-v1"`, with `scope_violation` (a boolean) and `outcome_reasons` on every run.
+- Under that mode:
+  - a run whose only invalid reason would be `immutable files changed or missing` is **valid**, with `scope_violation` true and the reason in `outcome_reasons`, not in `invalid_reasons`;
+  - with any other reason the run stays invalid, the scope reason stays in `invalid_reasons`, and `outcome_reasons` is empty. The resolver leaves it unattributed (`scope_violation_with_other_reasons`), as in §2.
+- **Why the interface selects the mode:** Phase 3.3 runs only on the native CLI (`DESIGN.md` §5, amendment of 2026-11-30), and every Phase 3.2 record is OpenCode. A separate switch would allow combinations that no analysis covers.
+- **One reader:** `run_status.scope_outcome` reads the mode and checks the fields against it. `results_record.py` and `analyze.py` use it. A run-status.json that contradicts its mode is refused: no results record or report is written.
+
+**A2.2 Scoring.** `score-all.sh` scores every run whose run-status.json says `valid`, so a valid scope-violating run is scored like any other.
+- `score_run.py` builds the scored tree from the pristine project plus only the task's mutable files (`build_tree`). An agent's change to an immutable file never reaches the scored code (`test_scoring.py`, `test_only_mutable_file_is_scored_and_additive_tests_run_separately`).
+- `score_run.py` and `score-all.sh` are unchanged.
+
+**A2.3 The results record (schema v3).**
+- Each recorded run carries `validity_mode`: run-status.json's own value, or null when the field is absent (the Phase 3.2 rules).
+- `scope_violation`:
+  - under the mode, it is read from run-status.json's `scope_violation` through `run_status.scope_outcome`;
+  - without a mode, it is read from the reasons, as in v2.
+- Every v2 field keeps its name and meaning.
+
+**A2.4 Stage 1 inputs.** `stage1_inputs.py` refuses, with nothing written:
+- a results record that is not v3;
+- a recorded entry without `validity_mode`;
+- a recorded entry whose `validity_mode` is not `"aqd-phase-3.3-scope-outcome-v1"`. A record made under the Phase 3.2 rules never scores a scope violation, so it cannot report `fully_correct` and `strictly_correct` separately.
+
+**A2.5 The resolver (`run_cause`).** Each of these is `unattributed` with cause `record_malformed`, never counted:
+- a `validity_mode` other than null or `"aqd-phase-3.3-scope-outcome-v1"`;
+- under that mode, an invalid run whose only reason is the scope reason. The mode makes such a run valid, so the record contradicts itself. The v1 rule in §2 (an agent failure) still applies to records without a mode, made before H2;
+- a valid run whose `scope_violation` is not a boolean.
+
+**What does not change:**
+- A valid run with `scope_violation` true is `scored`. It counts in `fully_correct` at its scored outcome, never in `strictly_correct`. Its cause is `scope_violation` when its code is fully correct, as §2 and `_outcome` already had it.
+- The stop rule (§4) counts `fully_correct` successes of the hard control slots, so a fully correct control run with a scope violation now counts as a success there. Before H2 it counted as a failure. That follows from the §2 wording fixed before any run, and this amendment does not change it. Whether the stop rule should count `strictly_correct` instead is for the owner to decide before the freeze.
+
+**`analyze.py` (outside this contract, for the same records):**
+- Records of different validity modes are never pooled.
+- The report adds `validity_mode`, `primary.strictly_correct` and `scope_violations`.
+- The difficulty analysis still counts a valid scope-violating slot as a failure of its arm (intention to treat). `decision_if_scope_violations_were_nonvalid`, `agent_failures` and `itt_dependent` therefore mean what `DESIGN.md` §5 says. Its `fully_correct` per tier and discovery level is the `strictly_correct` one.
+- `difficulty_as_scored` reports the scored `fully_correct` per tier and discovery level. It is descriptive and never confirmatory, and it carries the same scope sensitivity.
+- A scope-violating run whose evaluation is invalid, missing or awaiting review stays non-valid, as this resolver has it (unattributed).
+
+**Tests,** each failing on `edda9dd`:
+- `live/test_results_record.py`, 2 cases: the valid form, read from its mode; a contradicting run-status.json, refused;
+- `live/test_stage1_inputs.py`, 2 cases: end to end, store → `results_record.build` → `stage1_inputs.build` → `stage1_record.resolve`, a valid scope violation scored and never `strictly_correct`; a run recorded without the mode, refused;
+- `live/test_stage1_record.py`, 2 cases: the contract version and the mode constant (equal to `run_status.SCOPE_OUTCOME_MODE`); records that contradict their mode;
+- `live/test_check_smoke.py` and `live/test_check_pilot.py`, 1 case each: a valid run with a scope violation still fails the SMOKE and pilot harness checks, which need the files intact.
+
+A third `live/test_stage1_record.py` case pins the resolver's existing handling of a valid scope violation under the mode (`scored`, never `strictly_correct`). It passes on `edda9dd`, which is the point: H2 produces what the resolver already expected.
+
+**Existing cases changed:**
+- the `live/test_stage1_inputs.py` store fixture writes run-status.json in the H2 form, as the native launcher now does;
+- the recorded-keys case expects schema v3.

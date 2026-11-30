@@ -717,5 +717,63 @@ class AmendmentA1Tests(unittest.TestCase):
                 self.assertIs(json.load(h)["stop_required"], False)
 
 
+
+class AmendmentA2Tests(unittest.TestCase):
+    """STAGE1-RECORD.md §8, amendment A2 (2026-11-30, H2): the record's validity mode."""
+    resolve = Stage1RecordTests.resolve
+    slot = Stage1RecordTests.slot
+
+    def test_h2_the_mode_is_the_harness_constant_and_the_contract_is_v3(self):
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "phase-3.2", "harness"))
+        import run_status
+        self.assertEqual((s1.SCOPE_OUTCOME_MODE, s1.SCOPE_REASON), (run_status.SCOPE_OUTCOME_MODE,
+                                                                     run_status.SCOPE_REASON))
+        self.assertEqual(s1.CONTRACT, "STAGE1-RECORD.md v3")
+        r = self.resolve(pair("b1"), {"b1-c": ok(True), "b1-t": ok(True)}, {"b1": done()})
+        self.assertEqual((r["contract"], r["schema"]), ("STAGE1-RECORD.md v3", "aqd-phase-3.3-stage1-record-v2"))
+
+    def test_h2_a_valid_scope_violation_under_the_mode_is_scored_never_strictly_correct(self):
+        scoped = ok(True, scope=True)
+        scoped["results"]["validity_mode"] = "aqd-phase-3.3-scope-outcome-v1"
+        wrong = ok(False, scope=True)
+        wrong["results"]["validity_mode"] = "aqd-phase-3.3-scope-outcome-v1"
+        r = self.resolve(pair("b1") + pair("b2", rep=2),
+                         {"b1-c": ok(True), "b1-t": scoped, "b2-c": wrong, "b2-t": ok(True)},
+                         {"b1": done(), "b2": done()})
+        t = self.slot(r, "b1:treatment")
+        self.assertEqual((t["disposition"], t["cause"], t["fully_correct"], t["strictly_correct"], t["counted"]),
+                         ("scored", "scope_violation", True, False, True))
+        c = self.slot(r, "b2:control")
+        self.assertEqual((c["disposition"], c["cause"], c["fully_correct"], c["strictly_correct"]),
+                         ("scored", "wrong_code", False, False))
+        self.assertIs(c["scope_violation"], True)
+        arm = r["summary"]["per_arm"]["treatment"]
+        self.assertEqual((arm["fully_correct"], arm["strictly_correct"], arm["scope_violations"]), (2, 1, 1))
+
+    def test_h2_a_record_that_contradicts_its_mode_is_never_counted(self):
+        mode = "aqd-phase-3.3-scope-outcome-v1"
+        alone = invalid(SCOPE)  # before H2 an agent failure; under the mode a scope violation alone is valid
+        alone["results"]["validity_mode"] = mode
+        unknown = ok(True)
+        unknown["results"]["validity_mode"] = "aqd-phase-3.3-scope-outcome-v9"
+        unflagged = ok(True)
+        del unflagged["results"]["scope_violation"]
+        flagged_oddly = ok(True)
+        flagged_oddly["results"].update(validity_mode=mode, scope_violation="no")
+        runs = pair("b1") + pair("b2", rep=2)
+        r = self.resolve(runs, {"b1-c": alone, "b1-t": unknown, "b2-c": unflagged, "b2-t": flagged_oddly},
+                         {"b1": done(), "b2": done()})
+        for name in ("b1:control", "b1:treatment", "b2:control", "b2:treatment"):
+            with self.subTest(slot=name):
+                self.assertEqual((self.slot(r, name)["disposition"], self.slot(r, name)["cause"]),
+                                 ("unattributed", "record_malformed"))
+                self.assertFalse(self.slot(r, name)["counted"])
+        # The scope reason with another reason stays unattributed under the mode, as before it.
+        mixed = invalid(SCOPE, "no export analysed")
+        mixed["results"]["validity_mode"] = mode
+        r = self.resolve(pair("b1"), {"b1-c": mixed, "b1-t": ok(True)}, {"b1": done()})
+        self.assertEqual(self.slot(r, "b1:control")["cause"], "scope_violation_with_other_reasons")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -198,6 +198,59 @@ class ResultsRecordTests(unittest.TestCase):
                          (False, True, ["immutable files changed or missing"]))
         self.assertFalse(self.run_rec("NEW-04", "control")["scope_violation"])
 
+    def test_h2_a_valid_scope_violation_is_read_from_its_validity_mode(self):
+        # Amendment A2 (H2): run_status.py records a native run that only changed an immutable file as VALID, with the
+        # reason in outcome_reasons. Read from the reasons alone, it would look clean and could count as strictly
+        # correct.
+        reason = "immutable files changed or missing"
+        mode = "aqd-phase-3.3-scope-outcome-v1"
+        self.make("NEW-04", "treatment", status__validity_mode=mode, status__scope_violation=True,
+                  status__outcome_reasons=[reason])
+        self.make("NEW-04", "control", status__validity_mode=mode, status__scope_violation=False,
+                  status__outcome_reasons=[])
+        self.make("NEW-03", "control", status__validity_mode=mode, status__scope_violation=True,
+                  status__outcome_reasons=[], status__valid=False,
+                  status__invalid_reasons=[reason, "launcher stopped at step 'capture'"])
+        result = self.build()
+        rec = self.run_rec("NEW-04", "treatment", result)
+        self.assertEqual((rec["valid"], rec["invalid_reasons"], rec["validity_mode"], rec["scope_violation"]),
+                         (True, [], mode, True))
+        rec = self.run_rec("NEW-04", "control", result)
+        self.assertEqual((rec["valid"], rec["validity_mode"], rec["scope_violation"]), (True, mode, False))
+        rec = self.run_rec("NEW-03", "control", result)
+        self.assertEqual((rec["valid"], rec["scope_violation"]), (False, True))
+        rec = self.run_rec("NEW-02", "control", result)  # no validity_mode: the Phase 3.2 rules, as in schema v2
+        self.assertEqual((rec["validity_mode"], rec["scope_violation"]), (None, False))
+        self.assertEqual(result["schema"], "aqd-phase-3.3-run-results-v3")
+        self.assertEqual((rr.run_status.SCOPE_REASON, rr.run_status.SCOPE_OUTCOME_MODE), (rr.SCOPE_REASON, mode))
+
+    def test_h2_a_run_status_that_contradicts_its_mode_is_refused(self):
+        reason = "immutable files changed or missing"
+        mode = "aqd-phase-3.3-scope-outcome-v1"
+        cases = {
+            "valid, the scope reason among invalid reasons": dict(
+                status__validity_mode=mode, status__scope_violation=True, status__outcome_reasons=[],
+                status__invalid_reasons=[reason]),
+            "valid, scope_violation not a boolean": dict(
+                status__validity_mode=mode, status__scope_violation="yes", status__outcome_reasons=[reason]),
+            "valid scope violation without its reason": dict(
+                status__validity_mode=mode, status__scope_violation=True, status__outcome_reasons=[]),
+            "invalid for the scope reason alone": dict(
+                status__validity_mode=mode, status__scope_violation=True, status__outcome_reasons=[],
+                status__valid=False, status__invalid_reasons=[reason]),
+            "an unknown mode": dict(status__validity_mode="phase-3.4", status__scope_violation=False,
+                                    status__outcome_reasons=[]),
+            "H2 fields without a mode": dict(status__scope_violation=False, status__outcome_reasons=[]),
+        }
+        out = os.path.join(self.store, "results.json")
+        for name, over in cases.items():
+            with self.subTest(case=name):
+                self.make("NEW-04", "treatment", **over)
+                with self.assertRaisesRegex(ValueError, RUNS[("NEW-04", "treatment")]):
+                    self.build()
+                self.assertEqual(rr.main(["--store", self.store, "--schedule", SCHEDULE_PATH, "--out", out]), 2)
+                self.assertFalse(os.path.exists(out))
+
     def test_a_call_that_did_not_load_the_skill_is_told_apart(self):
         # PILOT-G1-AUDIT.md A1: `invoked` is true for a failed call; `loaded` is the harness's skill_text_loaded.
         self.make("NEW-03", "treatment", checks__skill_text_loaded=False)

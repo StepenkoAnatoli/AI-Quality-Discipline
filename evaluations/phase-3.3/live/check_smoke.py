@@ -5,7 +5,8 @@
 
 Reads only the harness's own per-run records under STORE/captures/<run>/ (run-status.json, export-checks.json,
 auth-check.json, project-final/) and STORE/sealed/STOP. PASS only if BOTH scheduled runs exist and each one:
-  * is valid (run-status.json: valid true) with model_ok true;
+  * is valid (run-status.json: valid true) with model_ok true, and records no scope violation (H2: a run that
+    changed an immutable file can be valid, its scope violation an outcome; a harness check still fails it);
   * authenticated with the subscription token (auth-check.json: auth_method oauth_token, ok true);
   * ran its scheduled arm: control lists only the built-in skill (doctor), activation NOT_APPLICABLE and no Skill
     invocation; treatment lists exactly aqd-arm:code-discipline + doctor with activation AVAILABLE (whether the skill
@@ -53,6 +54,10 @@ def check_run(cap, run_id, group):
         return [f"{run_id}: run-status, export-checks or auth-check missing or malformed"], record
     if status.get("valid") is not True:
         reasons.append(f"{run_id}: run invalid ({len(status.get('invalid_reasons') or [])} reason(s))")
+    # H2 (run_status.py, validity mode aqd-phase-3.3-scope-outcome-v1): a run that changed or removed an immutable
+    # file can be VALID, its scope violation recorded as an outcome. A harness check still needs the files intact.
+    if ("validity_mode" in status or "scope_violation" in status) and status.get("scope_violation") is not False:
+        reasons.append(f"{run_id}: scope violation (immutable files changed or missing, or not recorded)")
     if status.get("model_ok") is not True:
         reasons.append(f"{run_id}: model_ok is not true")
     if auth.get("auth_method") != "oauth_token" or auth.get("ok") is not True:

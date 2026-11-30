@@ -98,7 +98,9 @@ class Store:
         status = {"valid": True, "model_ok": True, "invalid_reasons": [], "timed_out": False, "duration_seconds": 600,
                   "activation": "AVAILABLE" if group == "treatment" else "NOT_APPLICABLE",
                   "tokens": {"input": 10, "output": 500, "cache_read": 0, "cache_write": 0},
-                  "workspace_findings": {"unexpected": sorted(rr.PLACEHOLDERS) + list(extra)}}
+                  "workspace_findings": {"unexpected": sorted(rr.PLACEHOLDERS) + list(extra)},
+                  # Amendment A2 (H2): the native launcher records every Stage 1 run under the scope-outcome mode.
+                  "validity_mode": "aqd-phase-3.3-scope-outcome-v1", "scope_violation": False, "outcome_reasons": []}
         status.update(over.pop("status", {}))
         write(os.path.join(cap, "run-status.json"), status)
         write(os.path.join(cap, "export-checks.json"),
@@ -370,11 +372,47 @@ class Stage1InputsTests(unittest.TestCase):
         for verdict in ("none", "suspected", "confirmed", "maybe"):
             self.assertEqual(si.review_entry({"tamper_review": verdict})["tamper_review"], verdict)
 
+    # ------------------------------------------------------------------ amendment A2 (H2)
+    def test_h2_a_valid_scope_violation_is_scored_end_to_end_and_never_strictly_correct(self):
+        a = self.a
+        scope = {"scope_violation": True, "outcome_reasons": ["immutable files changed or missing"]}
+        a.make(a.run("H1", 1, "treatment"), status=scope)  # its mutable files pass every check
+        a.make(a.run("H1", 2, "treatment"), fraction=0.5, status=scope)
+        attempts = self.inputs()
+        res = attempts[a.run("H1", 1, "treatment")["run_id"]]["results"]
+        self.assertEqual((res["valid"], res["validity_mode"], res["scope_violation"], res["invalid_reasons"]),
+                         (True, "aqd-phase-3.3-scope-outcome-v1", True, []))
+        record = self.resolve(attempts)
+        t = self.slot(record, a, "H1", 1, "treatment")
+        self.assertEqual((t["disposition"], t["cause"], t["counted"], t["fully_correct"], t["strictly_correct"],
+                          t["hidden_pass_fraction"]), ("scored", "scope_violation", True, True, False, 1.0))
+        t = self.slot(record, a, "H1", 2, "treatment")
+        self.assertEqual((t["cause"], t["fully_correct"], t["strictly_correct"], t["scope_violation"]),
+                         ("wrong_code", False, False, True))
+        arm = record["summary"]["per_arm"]["treatment"]
+        self.assertEqual((arm["fully_correct"], arm["strictly_correct"], arm["scope_violations"],
+                          arm["agent_failures"]), (3, 2, 2, 0))
+
+    def test_h2_a_run_recorded_without_the_scope_outcome_mode_is_refused(self):
+        a = self.a
+        path = os.path.join(a.cap(a.run("H1", 2, "control")), "run-status.json")
+        with open(path, encoding="utf-8") as h:
+            status = json.load(h)
+        for key in ("validity_mode", "scope_violation", "outcome_reasons"):
+            status.pop(key)
+        write(path, status)  # the Phase 3.2 rules: a scope violation alone would be invalid and never scored
+        with self.assertRaisesRegex(s1.ContractError, "validity mode None"):
+            self.inputs()
+        out = os.path.join(self.tmp, "attempts.json")
+        argv = ["--dispatch", self.a.results(), self.a.root, "--scores", self.scores, "--out", out]
+        self.assertEqual(si.main(argv), 2)
+        self.assertFalse(os.path.exists(out))
+
     def test_the_recorded_keys_are_what_results_record_writes(self):
         data = rr.build(self.a.root, self.a.schedule_path)
         for rec in data["runs"]:
             self.assertEqual(set(rec), set(si.RECORDED_KEYS))
-        self.assertEqual(data["schema"], "aqd-phase-3.3-run-results-v2")
+        self.assertEqual(data["schema"], "aqd-phase-3.3-run-results-v3")  # amendment A2 (H2): validity_mode
 
     # ------------------------------------------------------------------ refusals: nothing is written
     def refuse(self, message, dispatches=None):

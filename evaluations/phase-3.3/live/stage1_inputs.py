@@ -29,10 +29,13 @@ Where each part comes from, field names taken from the code that writes them:
               against the results record; {"missing": true} without a transcript;
   dispatch    schedule_sha256, bundle_sha256, runner_image and stop_file of the results record (H6).
 
-Fail closed. Refused, nothing written (exit 2): a results record that is not schema v2, has no 64-hex schedule or
+Fail closed. Refused, nothing written (exit 2): a results record that is not schema v3, has no 64-hex schedule or
 ENCRYPTED-bundle hash, has no boolean stop_file (never defaulted; the GPT review of PR #21, finding 5), or does not
 match the store's sealed schedule; a run listed twice or missing from its record;
-a recorded entry without a field results_record.py writes (`run_record_present` included); a timeout other than the
+a recorded entry without a field results_record.py writes (`run_record_present` and `validity_mode` included); a
+recorded entry whose `validity_mode` is not "aqd-phase-3.3-scope-outcome-v1" (amendment A2, H2: under the Phase 3.2
+rules a scope violation is never scored, so fully_correct and strictly_correct could not be told apart); a timeout
+other than the
 integer 2700, unless null for an invalid launcher-stopped run without run-record.json (stage1_record.check_timeout);
 a hidden-score.json or score.json that analyze.py would refuse (malformed, for another task, a different inventory
 for the same task, a blind_id other than its directory); a score directory no scheduled run owns; a missing --scores
@@ -57,7 +60,8 @@ ContractError = stage1_record.ContractError
 # blind_packet.py's score.json template before a verdict is recorded (analyze.py: not a verdict).
 UNREVIEWED_TEMPLATES = ("not required", "REQUIRED: none|suspected|confirmed")
 # Every key results_record.record_run writes for a recorded run (schema v2).
-RECORDED_KEYS = ("run_id", "task", "group", "recorded", "missing_files", "valid", "invalid_reasons", "scope_violation",
+RECORDED_KEYS = ("run_id", "task", "group", "recorded", "missing_files", "valid", "invalid_reasons", "validity_mode",
+                 "scope_violation",
                  "model_ok", "timed_out", "activation", "arm_matches", "invoked", "loaded", "tool_calls",
                  "tool_counts", "tokens", "total_prompt_tokens", "total_tokens", "tokens_missing_reason",
                  "duration_seconds", "unexpected_files", "unexpected_file_count", "placeholders_excluded",
@@ -149,7 +153,12 @@ def build(dispatches, scores_dir):
             if res.get("recorded") is True:
                 lacking = [k for k in RECORDED_KEYS if k not in res]
                 if lacking:
-                    raise ContractError(f"{run_id}: the results entry lacks {lacking[:3]} (not results_record.py v2)")
+                    raise ContractError(f"{run_id}: the results entry lacks {lacking[:3]} (not results_record.py v3)")
+                if res["validity_mode"] != stage1_record.SCOPE_OUTCOME_MODE:
+                    # Amendment A2 (H2): under the Phase 3.2 rules a scope violation is never scored, so the record
+                    # could not report fully_correct and strictly_correct separately (DESIGN.md §5, item 1).
+                    raise ContractError(f"{run_id}: recorded under validity mode {res['validity_mode']!r}; a Stage 1 "
+                                        f"run must be recorded under {stage1_record.SCOPE_OUTCOME_MODE} (H2)")
             stage1_record.check_timeout(run_id, res)
             cap = os.path.join(store, "captures", run_id)
             score = None

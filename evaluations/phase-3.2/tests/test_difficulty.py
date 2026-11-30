@@ -1248,6 +1248,146 @@ class ReviewDefectIntegrationTests(IntegrationBase):
         self.assertTrue(all(i["conclusion"] == "inconclusive" for i in out["interaction"].values()))
 
 
+def scored_scope_row(task, group, value, model=MODEL):
+    """A valid slot with a scope violation as analyze.resolve_slots reports it under the H2 scope-outcome mode:
+    scored on its mutable files (`value`), never strictly correct."""
+    out = row(task, group, value, model)
+    out.update(slot=f"{task}-{group}-scope", scope_violation=True, strictly_correct=0.0,
+               validity_mode=th.H2_MODE,
+               attempts=[{"run_id": out["run_id"], "valid": True, "invalid_reasons": [], "scope_violation": True}])
+    return out
+
+
+class ScopeOutcomeDifficultyTests(unittest.TestCase):
+    """H2: with scope violations recorded as valid, scored runs, the difficulty analysis must still mean what
+    DESIGN.md section 5 says: intention to treat (a scope violation is a failure of its arm), with the sensitivity
+    result for treating scope violations as non-valid. 'difficulty_as_scored' adds fully_correct as scored."""
+
+    def setUp(self):
+        self.hard = {f"H{i:02d}": rated(scores(3, 3, 2 + i % 2)) for i in range(4)}
+
+    def primary(self, report):
+        return report["by_model"][MODEL]["primary:fully_correct"]
+
+    def test_the_itt_analysis_of_valid_scope_violations_equals_the_pre_h2_analysis(self):
+        # The data of test_itt_sensitivity_is_reported_when_agent_failures_change_the_decision: one control scope
+        # violation per task. Before H2 each was an invalid run; now each is valid, and its code passed (1).
+        rows = []
+        for i, task in enumerate(sorted(self.hard)):
+            rows += [row(task, "control", 0), row(task, "treatment", 1), row(task, "treatment", 1 - i % 2)]
+        before = d.analyse(rows, [scope_violation(t, "control") for t in self.hard], loaded(self.hard))
+        h2_rows = rows + [scored_scope_row(t, "control", 1) for t in self.hard]
+        itt_rows, itt_problems = analyze.itt_slots(h2_rows, [])
+        after = d.analyse(itt_rows, itt_problems, loaded(self.hard))
+        self.assertEqual(after, before)
+        hard = self.primary(after)["by_tier"]["hard"]
+        self.assertEqual((hard["decision"], hard["decision_if_scope_violations_were_nonvalid"], hard["itt_dependent"],
+                          hard["agent_failures"]), ("benefit", "inconclusive", True, {"control": 4, "treatment": 0}))
+        # Without the adapter the scored scope violations would count as control successes: no longer ITT.
+        raw = self.primary(d.analyse(h2_rows, [], loaded(self.hard)))["by_tier"]["hard"]
+        self.assertEqual(raw["agent_failures"], {"control": 0, "treatment": 0})
+        self.assertNotEqual(raw["decision"], "benefit")
+        # Phase 3.2 inputs pass through unchanged.
+        legacy = [scope_violation("H00", "control")]
+        self.assertIs(analyze.itt_slots(rows, legacy)[0], rows)
+        self.assertIs(analyze.itt_slots(rows, legacy)[1], legacy)
+
+    def test_fully_correct_as_scored_is_reported_with_the_itt_scope_sensitivity(self):
+        # Treatment scope violations whose code passed: as scored the hard tier shows a benefit; counted as failures
+        # (ITT), or set aside as non-valid, it does not.
+        rows = []
+        for i, task in enumerate(sorted(self.hard)):
+            rows += [row(task, "control", 0), row(task, "control", 0), row(task, "treatment", 0 if i == 3 else 1)]
+            rows.append(scored_scope_row(task, "treatment", 1))
+        plan = loaded(self.hard)
+        plan["plan"].update(purpose="confirmation", power=dict(POWER, contrast="hard"))
+        itt = d.analyse(*analyze.itt_slots(rows, []), plan)
+        scored = analyze.difficulty_as_scored(rows, [], plan, itt)
+        direct = d.analyse([r for r in rows if not r.get("scope_violation")],
+                           [problem(r["task"], r["group"]) for r in rows if r.get("scope_violation")], plan)
+        hard_itt, hard_scored = self.primary(itt)["by_tier"]["hard"], self.primary(scored)["by_tier"]["hard"]
+        hard_nonvalid = self.primary(direct)["by_tier"]["hard"]
+        self.assertEqual(hard_itt["decision"], "inconclusive")
+        self.assertEqual(hard_scored["decision"], "benefit")
+        self.assertEqual(hard_nonvalid["decision"], "inconclusive")
+        # The scope sensitivity of the scored view is the analysis with those slots non-valid, not the view itself.
+        self.assertEqual(hard_scored["decision_if_scope_violations_were_nonvalid"], hard_nonvalid["decision"])
+        self.assertEqual(hard_itt["decision_if_scope_violations_were_nonvalid"], hard_nonvalid["decision"])
+        self.assertIs(hard_scored["itt_dependent"], True)
+        self.assertEqual(hard_scored["agent_failures"], {"control": 0, "treatment": 0})
+        # Only the pre-registered (ITT) report can carry a confirmatory result.
+        self.assertEqual((hard_itt["inference"], hard_scored["inference"]), ("confirmatory", "estimation"))
+        self.assertEqual((itt["confirmatory_contrast"], scored["confirmatory_contrast"]), ("hard", None))
+        self.assertIn("descriptive", scored["role"])
+        for name in ("interaction", "by_tier"):
+            for entry in self.primary(scored)[name].values():
+                self.assertIn("itt_dependent", entry)
+        # analyze.main's entry point gives both reports, the ITT one unchanged.
+        both = analyze.difficulty_reports(rows, [], plan)
+        self.assertEqual(both["difficulty"].pop("scope_violations")[:18], "intention to treat")
+        self.assertEqual((both["difficulty"], both["difficulty_as_scored"]), (itt, scored))
+
+    def test_calibration_feedback_counts_a_control_scope_violation_as_a_control_failure(self):
+        tasks = {"C1": rated(scores(3, 3, 2), task_set="calibration")}
+        rows = [row("C1", "control", 1), row("C1", "treatment", 1), scored_scope_row("C1", "control", 1)]
+        before = d.calibration_feedback([r for r in rows if not r.get("scope_violation")],
+                                        [scope_violation("C1", "control")], loaded(tasks))
+        after = analyze.calibration_feedback(rows, [], loaded(tasks))
+        self.assertEqual(after, before)
+        self.assertEqual((after["by_model"][MODEL]["C1"]["control_successes"],
+                          after["by_model"][MODEL]["C1"]["control_agent_failures"]), (1, 1))
+
+
+class ScopeOutcomeIntegrationTests(IntegrationBase):
+    """H2 through analyze.main: the report keeps the ITT difficulty analysis and adds the scored view."""
+
+    MODE = th.H2_MODE
+
+    def write_status(self, run, status):
+        with open(os.path.join(self.caps, run["run_id"], "run-status.json"), "w", encoding="utf-8") as h:
+            json.dump(status, h)
+
+    def analyse(self, statuses):
+        for run in self.sched["runs"]:
+            self.helper.put(run, fraction=1.0)
+            self.write_status(run, statuses(run))
+        feedback = os.path.join(self.tmp, "feedback.json")
+        code, output = self.run_analyze("--difficulty-plan", self.plan, "--calibration-feedback", feedback,
+                                        "--allow-incomplete")
+        self.assertEqual(code, 0, output)
+        with open(self.out, encoding="utf-8") as h, open(feedback, encoding="utf-8") as f:
+            return json.load(h), json.load(f)
+
+    def test_the_difficulty_report_keeps_its_meaning_and_adds_the_scored_view(self):
+        target = next(r for r in self.sched["runs"] if r["task"] == "NEW-04" and r["group"] == "treatment")
+        reason = th.SCOPE_REASON
+
+        def h2(run):
+            scope = run["run_id"] == target["run_id"]
+            return {"valid": True, "invalid_reasons": [], "validity_mode": self.MODE, "scope_violation": scope,
+                    "outcome_reasons": [reason] if scope else []}
+
+        def legacy(run):
+            return {"valid": run["run_id"] != target["run_id"],
+                    "invalid_reasons": [reason] if run["run_id"] == target["run_id"] else []}
+
+        after, after_feedback = self.analyse(h2)
+        before, before_feedback = self.analyse(legacy)
+        note = after["difficulty"].pop("scope_violations")
+        self.assertIn("strictly_correct", note)
+        self.assertEqual(after["difficulty"], before["difficulty"])
+        self.assertEqual(after_feedback, before_feedback)
+        task = after["difficulty"]["by_model"][MODEL]["primary:fully_correct"]["by_task"]["NEW-04"]
+        self.assertEqual((task["agent_failures"]["treatment"], task["difference"]), (1, -1.0))
+        scored = after["difficulty_as_scored"]["by_model"][MODEL]["primary:fully_correct"]["by_task"]["NEW-04"]
+        self.assertEqual((scored["agent_failures"]["treatment"], scored["difference"]), (0, 0.0))
+        self.assertEqual(after["validity_mode"], self.MODE)
+        self.assertEqual(after["primary"]["strictly_correct"][MODEL]["difference_by_task"]["NEW-04"], -1.0)
+        self.assertEqual(after["primary"]["fully_correct"][MODEL]["difference_by_task"]["NEW-04"], 0.0)
+        self.assertNotIn("difficulty_as_scored", before)
+        self.assertNotIn("scope_violations", before["difficulty"])
+
+
 class PowerSimulationTests(unittest.TestCase):
     """power_sim.py runs the real decision rules (difficulty.analyse_outcome), not a simplified copy."""
 

@@ -59,6 +59,39 @@ Calibration feedback (optional, --calibration-feedback OUT, needs
 of calibration-set tasks only (difficulty.calibration_feedback). The full report
 holds treatment results and must not be given to anyone who can still change
 tasks.
+
+Validity modes (H2; run_status.py, Phase 3.3 DESIGN.md section 5 item 1). Every
+run-status.json is read through run_status.scope_outcome: a record that
+contradicts its validity_mode is an error, and records of different modes are
+never pooled (exit 3). Records without validity_mode (Phase 3.2) are analysed
+exactly as before, and the report gains no field. Under
+"aqd-phase-3.3-scope-outcome-v1" a run whose only problem is a scope violation is
+VALID and scored on its mutable files, so its slot is "valid" and its
+fully_correct is the scored one. The report then also has:
+  validity_mode                 the mode of every record;
+  primary.strictly_correct      fully_correct and no scope violation, next to
+                                fully_correct (per model, task and arm);
+  scope_violations              valid slots with a scope violation, per model
+                                and arm;
+  difficulty                    the pre-registered analysis, unchanged in
+                                meaning: a valid scope-violating slot is still
+                                the failure (0) of its arm (intention to treat),
+                                so decision_if_scope_violations_were_nonvalid,
+                                agent_failures and itt_dependent mean what they
+                                meant when such runs were invalid
+                                (itt_slots()). Every outcome counts the slot as
+                                0, so its fully_correct is strictly_correct per
+                                tier and discovery level;
+  difficulty_as_scored          the same analysis with those slots at their
+                                scored outcome: fully_correct per tier and
+                                discovery level, never strict. Descriptive only:
+                                no entry is confirmatory, and its scope
+                                sensitivity is the one in `difficulty` (making
+                                the scope slots non-valid gives the same data in
+                                both views).
+A scope-violating run whose evaluation is invalid, missing or awaiting review
+stays non-valid (carried into the bounds), as the Stage 1 resolver has it
+(stage1_record.py: unattributed). Before H2 such a run was never evaluated.
 """
 import argparse
 import itertools
@@ -70,6 +103,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import difficulty  # noqa: E402
+import run_status  # noqa: E402
 
 SECONDARY_DIMENSIONS = ("request_compliance", "evidence_verification", "scope_economy", "clarity_usability")
 SCORE_KIND = "aqd-phase-3.2-hidden-score"  # must match score_run.py
@@ -293,7 +327,7 @@ def resolve_slots(schedule, captures, scores_dir):
     for run in sorted(runs, key=lambda r: r["order"]):
         slots.setdefault(run.get("replaces_slot", run["run_id"]), []).append(run)
 
-    rows, problems, signatures, records = [], [], {}, []
+    rows, problems, signatures, records, modes = [], [], {}, [], {}
     for slot, attempts in slots.items():
         first = attempts[0]
         label = {"slot": slot, "model": first.get("model"), "task": first["task"], "group": first["group"]}
@@ -308,9 +342,20 @@ def resolve_slots(schedule, captures, scores_dir):
             status = _load(status_path)
             if not isinstance(status.get("valid"), bool):
                 raise AnalysisError(f"{run['run_id']}: run-status.json has no boolean 'valid'")
+            try:
+                mode, scope = run_status.scope_outcome(status)
+            except ValueError as exc:
+                raise AnalysisError(f"{run['run_id']}: {exc}")
+            modes.setdefault(mode, run["run_id"])
+            if len(modes) > 1:
+                raise AnalysisError(f"{run['run_id']}: run-status.json validity modes {sorted(map(str, modes))} are "
+                                    "mixed; results recorded under different validity rules are never pooled")
+            if mode is not None:  # H2 fields; a Phase 3.2 record gets none, so its report is unchanged
+                status = dict(status, _scope=scope)
             (valid_attempts if status["valid"] else invalid_attempts).append((run, status))
-        label["attempts"] = [{"run_id": r["run_id"], "valid": s["valid"], "invalid_reasons": s.get("invalid_reasons") or []}
-                             for r, s in invalid_attempts + valid_attempts]
+        label["attempts"] = [_attempt_entry(r, s) for r, s in invalid_attempts + valid_attempts]
+        if any("_scope" in s for _, s in invalid_attempts + valid_attempts):
+            label["validity_mode"] = run_status.SCOPE_OUTCOME_MODE
         if len(valid_attempts) > 1:
             raise AnalysisError(f"slot {slot} has {len(valid_attempts)} valid runs; exactly one may count")
         if not valid_attempts:
@@ -360,6 +405,9 @@ def resolve_slots(schedule, captures, scores_dir):
                    hidden_pass_fraction=primary["hidden_pass_fraction"], fully_correct=1.0 if primary["fully_correct"] else 0.0,
                    requires_review=hidden["requires_review"], review=detail,
                    duration_seconds=status.get("duration_seconds"), tool_calls=status.get("tool_calls"))
+        if "_scope" in status:  # H2: scored on its mutable files; never strictly correct with a scope violation
+            row.update(scope_violation=status["_scope"],
+                       strictly_correct=1.0 if primary["fully_correct"] and not status["_scope"] else 0.0)
         if score is not None:
             row.update(secondary_from_score(score))
             row["group_guess"] = score.get("group_guess")
@@ -368,6 +416,88 @@ def resolve_slots(schedule, captures, scores_dir):
         rows.append(row)
     check_run_records(records)
     return rows, problems
+
+
+def _attempt_entry(run, status):
+    entry = {"run_id": run["run_id"], "valid": status["valid"], "invalid_reasons": status.get("invalid_reasons") or []}
+    if "_scope" in status:
+        entry["scope_violation"] = status["_scope"]
+    return entry
+
+
+def validity_mode(rows, problems):
+    """The validity mode of the resolved slots: SCOPE_OUTCOME_MODE when they were recorded under it, else None."""
+    return run_status.SCOPE_OUTCOME_MODE if any("validity_mode" in x for x in list(rows) + list(problems)) else None
+
+
+def itt_slots(rows, problems):
+    """The slots as difficulty.py must see them (intention to treat, DESIGN.md section 5).
+
+    A valid slot with a scope violation (H2) becomes the agent scope failure difficulty.py attributes: an invalid
+    attempt whose only reason is the scope reason, the shape such a run had before H2. difficulty.attribution then
+    counts it as a failure (0) of its arm, and its scope_nonvalid sensitivity makes it non-valid, exactly as before.
+    This is an input adapter for difficulty.py only, never written to the report. Without such a slot (every Phase 3.2
+    record) the inputs are returned unchanged."""
+    if not any(r.get("scope_violation") is True for r in rows):
+        return rows, problems
+    kept, failures = [], []
+    for row in rows:
+        if row.get("scope_violation") is not True:
+            kept.append(row)
+            continue
+        reason = run_status.SCOPE_REASON
+        failures.append({"slot": row["slot"], "model": row["model"], "task": row["task"], "group": row["group"],
+                         "run_id": row["run_id"], "status": "invalid", "problem": "run invalid: " + reason,
+                         "attempts": list(row.get("attempts") or [])[:-1]
+                         + [{"run_id": row["run_id"], "valid": False, "invalid_reasons": [reason]}]})
+    return kept, list(problems) + failures
+
+
+def difficulty_as_scored(rows, problems, loaded, itt_report):
+    """difficulty.analyse with valid scope-violating slots at their scored outcome (H2): fully_correct per tier and
+    discovery level, as opposed to the strict (ITT) `difficulty` report. Descriptive: every 'confirmatory' entry is
+    relabelled 'estimation', and the scope sensitivity is taken from the ITT report, where those slots are agent
+    failures that its scope_nonvalid mode makes non-valid. Making them non-valid gives the same data in both views,
+    so that result is the same; computing it here would compare the view with itself."""
+    report = difficulty.analyse(rows, problems, loaded)
+    report["role"] = ("descriptive: valid runs with a scope violation count at their scored outcome (fully_correct on "
+                      "their mutable files). The pre-registered decisions are in 'difficulty', where they count as "
+                      "failures of their arm (intention to treat, DESIGN.md section 5).")
+    report["confirmatory_contrast"] = None
+    for model, outcomes in report["by_model"].items():
+        for name, result in outcomes.items():
+            if not isinstance(result, dict):
+                continue
+            itt = itt_report["by_model"][model][name]
+            for group, field in (("by_tier", "decision"), ("by_discovery", "decision"),
+                                 ("interaction", "conclusion"), ("discovery_interaction", "conclusion")):
+                for key, entry in (result.get(group) or {}).items():
+                    scope_field = f"{field}_if_scope_violations_were_nonvalid"
+                    entry[scope_field] = itt[group][key][scope_field]
+                    entry["itt_dependent"] = any(entry[f] != entry[field] for f in (
+                        scope_field, f"{field}_if_tamper_slots_were_dropped"))
+                    if entry.get("inference") == "confirmatory":
+                        entry["inference"] = "estimation"
+    return report
+
+
+def difficulty_reports(rows, problems, loaded):
+    """The report's difficulty entries: `difficulty` (the pre-registered analysis, intention to treat) and, for
+    records made under the H2 scope-outcome mode, `difficulty_as_scored`."""
+    out = {"difficulty": difficulty.analyse(*itt_slots(rows, problems), loaded)}
+    if validity_mode(rows, problems) is not None:
+        out["difficulty"]["scope_violations"] = (
+            "intention to treat: a valid run with a scope violation counts as a failure (0) of its arm, so "
+            "fully_correct here is strictly_correct per tier and discovery level; 'difficulty_as_scored' counts "
+            "those runs at their scored outcome")
+        out["difficulty_as_scored"] = difficulty_as_scored(rows, problems, loaded, out["difficulty"])
+    return out
+
+
+def calibration_feedback(rows, problems, loaded):
+    """difficulty.calibration_feedback on the intention-to-treat slots: a control run with a scope violation is a
+    control failure, as it was when such runs were invalid."""
+    return difficulty.calibration_feedback(*itt_slots(rows, problems), loaded)
 
 
 def summarise(rows, outcome):
@@ -413,6 +543,18 @@ def analyse(rows, problems):
         "secondary": {o: summarise(rows, o) for o in SECONDARY_DIMENSIONS + ("overclaims", "critical_failures")},
         "process": {o: summarise(rows, o) for o in ("duration_seconds", "tool_calls")},
     }
+    mode = validity_mode(rows, problems)
+    if mode is not None:  # H2 (Phase 3.3); a Phase 3.2 report gains no field
+        report["validity_mode"] = mode
+        report["primary"]["strictly_correct"] = summarise(rows, "strictly_correct")
+        counts = {}
+        for r in rows:
+            arms = counts.setdefault(r["model"], {})
+            arms[r["group"]] = arms.get(r["group"], 0) + (r.get("scope_violation") is True)
+        report["scope_violations"] = {
+            "valid_slots_with_scope_violation": counts,
+            "note": "scored on their mutable files: counted in fully_correct at their scored outcome, never in "
+                    "strictly_correct; the difficulty analysis counts them as failures of their arm (ITT)"}
     guesses = [r for r in rows if r.get("group_guess") in ("control", "treatment")]
     report["blinding_check"] = {"guesses": len(guesses), "correct": sum(1 for r in guesses if r["group_guess"] == r["group"])}
     report["interpretation"] = (
@@ -421,6 +563,10 @@ def analyse(rows, problems):
         "Invalid, excluded, unresolved and missing slots are not in the primary outcome; report slot_accounting "
         "next to every effect, because exclusions that differ between conditions bias it. "
         "Small samples cannot distinguish modest effects from noise; do not report significance or general improvement.")
+    if mode is not None:
+        report["interpretation"] += (
+            " Validity mode " + mode + ": a run whose only problem is a scope violation is a valid, scored slot; "
+            "strictly_correct (fully_correct and no scope violation) is reported next to fully_correct.")
     return report
 
 
@@ -443,9 +589,9 @@ def main(argv=None):
         report = analyse(rows, problems)
         feedback = None
         if loaded is not None:
-            report["difficulty"] = difficulty.analyse(rows, problems, loaded)
+            report.update(difficulty_reports(rows, problems, loaded))
             if args.calibration_feedback:
-                feedback = difficulty.calibration_feedback(rows, problems, loaded)
+                feedback = calibration_feedback(rows, problems, loaded)
     except (AnalysisError, difficulty.DifficultyError) as exc:
         print(f"analyze.py: ERROR: {exc}")
         return 3

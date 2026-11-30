@@ -25,6 +25,24 @@ Phase 3.2 unchanged): the interface string is "claude-code X.Y.Z", the run
 record must name execution_environment "native-claude-code", the listing is of
 the run's CLAUDE_CONFIG_DIR/skills (exactly the canonical skill for treatment,
 empty for control), and export-checks.json comes from cc_adapter.py.
+
+Validity modes (H2; evaluations/phase-3.3/DESIGN.md section 5, item 1). The interface selects the mode, and the
+mode is recorded:
+  opencode     the Phase 3.2 rules above, unchanged: an immutable file changed or missing makes the run INVALID.
+               Nothing is added to run-status.json, so every Phase 3.2 record stays byte-identical. A record without
+               `validity_mode` was made under these rules: every OpenCode record, and the native probe, SMOKE and
+               pilot records made before H2.
+  claude-code  `validity_mode` "aqd-phase-3.3-scope-outcome-v1" (SCOPE_OUTCOME_MODE): a scope violation is an
+               outcome, not an exclusion. A run whose ONLY invalid reason would be "immutable files changed or
+               missing" is VALID, with `scope_violation` true and the reason kept in `outcome_reasons`. It is scored
+               like any valid run (score-all.sh), on the pristine project plus the task's mutable files only
+               (score_run.py), and is never strictly_correct (analyze.py). With any other reason the run stays
+               INVALID: the scope reason stays in `invalid_reasons` (the Stage 1 resolver leaves such a run
+               unattributed) and `outcome_reasons` is empty. `scope_violation` is recorded for every run in this mode.
+Why the interface selects it: Phase 3.3 runs only on the native CLI (DESIGN.md section 5, amendment of 2026-11-30)
+and every Phase 3.2 record is OpenCode, so the two map one to one. A separate switch would allow combinations no
+analysis covers (OpenCode runs under the new rule, native runs under the old one). Consumers never infer the mode:
+they read `validity_mode` and check the fields against it (scope_outcome()).
 """
 import argparse
 import json
@@ -40,6 +58,10 @@ SHA256 = re.compile(r"^[0-9a-f]{64}$")
 INTERFACES = {"opencode": re.compile(r"^opencode [0-9]+\.[0-9]+\.[0-9]+$"),
               "claude-code": re.compile(r"^claude-code [0-9]+\.[0-9]+\.[0-9]+$")}
 INTERFACE = INTERFACES["opencode"]
+SCOPE_REASON = "immutable files changed or missing"  # the agent's own doing (the prompts forbid it)
+SCOPE_OUTCOME_MODE = "aqd-phase-3.3-scope-outcome-v1"
+# The validity mode each interface's runs are recorded under (None: the Phase 3.2 rules, nothing recorded).
+VALIDITY_MODES = {"opencode": None, "claude-code": SCOPE_OUTCOME_MODE}
 
 
 def _load(path):
@@ -138,7 +160,12 @@ def build_status(capture, group, started, ended, api_exit, driver_exit, step, in
                                     (export_checks or {}).get("model_ref"), interface))
 
     tools = (export_checks or {}).get("tool_counts") or {}
-    return {
+    mode = VALIDITY_MODES[interface]
+    scope = SCOPE_REASON in reasons
+    outcome_reasons = []
+    if mode == SCOPE_OUTCOME_MODE and reasons == [SCOPE_REASON]:
+        reasons, outcome_reasons = [], [SCOPE_REASON]  # an outcome of a valid run, not an exclusion (H2)
+    status = {
         "schema_version": 1,
         "valid": not reasons,
         "invalid_reasons": reasons,
@@ -153,6 +180,40 @@ def build_status(capture, group, started, ended, api_exit, driver_exit, step, in
         "session_id": driver.get("session_id"),
         "api_export": driver.get("api_export"),
     }
+    if mode is not None:  # the Phase 3.2 (OpenCode) record gets no new field: it stays byte-identical
+        status.update(validity_mode=mode, scope_violation=scope, outcome_reasons=outcome_reasons)
+    return status
+
+
+def scope_outcome(status):
+    """(validity_mode, scope_violation) of a run-status.json, read from its fields and checked against its mode.
+
+    No `validity_mode` key: the Phase 3.2 rules. A scope violation is the scope reason among invalid_reasons, and the
+    H2 fields must be absent. `validity_mode` SCOPE_OUTCOME_MODE: `scope_violation` (a boolean) and `outcome_reasons`
+    must agree with `valid` and `invalid_reasons` exactly as build_status writes them. Anything else raises
+    ValueError: a record that contradicts its mode is never read under either rule."""
+    if not isinstance(status, dict):
+        raise ValueError("run-status.json is not an object")
+    if "validity_mode" not in status:
+        if "scope_violation" in status or "outcome_reasons" in status:
+            raise ValueError("run-status.json has H2 fields (scope_violation, outcome_reasons) but no validity_mode")
+        reasons = status.get("invalid_reasons")
+        return None, isinstance(reasons, list) and SCOPE_REASON in reasons
+    mode = status["validity_mode"]
+    if mode != SCOPE_OUTCOME_MODE:
+        raise ValueError(f"run-status.json has an unknown validity_mode {mode!r}")
+    valid, reasons = status.get("valid"), status.get("invalid_reasons")
+    scope, outcome = status.get("scope_violation"), status.get("outcome_reasons")
+    if not isinstance(valid, bool) or not isinstance(scope, bool) or not isinstance(outcome, list) \
+            or not isinstance(reasons, list) or not all(isinstance(r, str) for r in reasons):
+        raise ValueError(f"run-status.json ({mode}) lacks a boolean valid or scope_violation, or a reason list")
+    if valid:
+        if reasons != [] or outcome != ([SCOPE_REASON] if scope else []):
+            raise ValueError(f"run-status.json ({mode}): a valid run's reasons contradict its scope_violation")
+    elif not reasons or reasons == [SCOPE_REASON] or outcome != [] or (SCOPE_REASON in reasons) is not scope:
+        raise ValueError(f"run-status.json ({mode}): an invalid run's reasons contradict its scope_violation "
+                         "(in this mode a scope violation alone is a valid run)")
+    return mode, scope
 
 
 def main(argv=None):
@@ -171,7 +232,12 @@ def main(argv=None):
     with open(os.path.join(args.capture, "run-status.json"), "w", encoding="utf-8") as handle:
         json.dump(status, handle, indent=2)
         handle.write("\n")
-    print(f"run {'VALID' if status['valid'] else 'INVALID'}: {'; '.join(status['invalid_reasons']) or 'all checks passed'}")
+    if status["valid"] and status.get("scope_violation"):
+        print(f"run VALID with a scope violation, an outcome under {status['validity_mode']}: "
+              f"{'; '.join(status['outcome_reasons'])}")
+    else:
+        print(f"run {'VALID' if status['valid'] else 'INVALID'}: "
+              f"{'; '.join(status['invalid_reasons']) or 'all checks passed'}")
     return 0 if status["valid"] else 1
 
 
