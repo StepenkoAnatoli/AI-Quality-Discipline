@@ -78,8 +78,9 @@ class Store:
             # A complete OpenPGP message shaped as gpg --symmetric --cipher-algo AES256 writes it: a Symmetric-Key
             # Encrypted Session Key packet (old format, tag 3, 13 octets: v4, AES256, iterated-salted S2K, SHA-512,
             # salt, count), then one Symmetrically Encrypted Integrity Protected Data packet (new format, tag 18,
-            # version 1) whose bytes make each store's bundle hash distinct.
-            data = b"\x01" + hashlib.sha256(name.encode()).digest()
+            # version 1, 65 octets: at least the 41 a v1 packet needs) whose bytes make each store's bundle hash
+            # distinct.
+            data = b"\x01" + hashlib.sha256(name.encode()).digest() * 2
             h.write(b"\x8c\x0d\x04\x09\x03\x0a" + hashlib.sha256(name.encode()).digest()[:8] + b"\xff"
                     + b"\xd2" + bytes([len(data)]) + data)
         for run in self.schedule["runs"]:

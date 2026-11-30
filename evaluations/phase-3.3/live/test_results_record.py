@@ -25,6 +25,22 @@ RUNS = {(r["task"], r["group"]): r["run_id"] for r in SCHEDULE["runs"]}
 GPG_REAL = bytes.fromhex(
     "8c0d0409030a35a544e20c3eb6a3ffd24f014e2c6159d1d7d79c729e3447950f665f72210419e594ffa535c0c1959f5c8e04765347b12d"
     "a4894f48d5ba41b80a7371c47ebc9ce0a71beab30ce41b867107ac78b4d91dff2950d3c8231c22f440")
+# The same tool reading the plaintext from a pipe (24 lines of "aqd partial-length fixture", compression off): the
+# SEIPD packet uses a 512-octet partial body length, then a final length (716 octets in all).
+GPG_REAL_PARTIAL = bytes.fromhex(
+    "8c0d0409030a6e6e45fd9221b911ffd2e90198a5bd817d29313b8d38c9221a1f243defbb041bdeaca11a8c8e3f18b3c3d4b3b134ca5413e3"
+    "87a12bc098ed594d6c2cefda0e4f742444a2d9538158cf9d25bd3510ddfdfce3086c25aa7733e6c90b90b81b14fceefd0961a900b65a7e87"
+    "e4ecfa86fe37ccdcfc8a16d1a309336a8dce7e106c6c174e49cf2c034331c7f3d1f4e83ed2dba519b87e8756706591c90952664059ee26f4"
+    "a4f639f33e2052cad37a54b05739470edaca6311cf4c524f07e6998dffdef3fb3f41da28e3609f7108a51136fa3fab147d8a68c5a6bea714"
+    "5d80d15ad1f79f685ca0b88420bd30045483b87e9d6a0a749c2711d78fb0a26582b51ad02656841c45e19fc73898ef4c001632ecc5f424e7"
+    "5199bf5422a6d3c8bc4df28af6aeecfcfb0b9b508988ebb7eadacf8d5a77ec7643c46a8277fde48654d67163ffdc530855a40d96768bd1c4"
+    "550050f11959e35e4c27ced45a42aac5a89bcd66ba920999468c8709272524af897eb31c2ad155c92b964fa3985aac941eb75946a9898cbb"
+    "b3a4ebf41b9f007084c3ec27b60f36a13ee6c58f9e17ecd32c6202c646a5008e6b17bf5224e4276b02d13ca20a88187f7646e518fe3e0241"
+    "61dd5567de85452348376535bbc575e7741a007046abc3a295602f05180ac9f371541e26f638d8163d503ea8a79ab4d84283811a50ac872d"
+    "4b5540179e098a7ef92a38d7846a422d7edf0459d272b20bfbba9e2838f77f6e8fcda193fa9f4f7c1ff2cd9877090f719d23f3e70ed60e90"
+    "04e8f611f8dd77b1d89035e2ea2a5ff3bc573828369d060abf11a3cf47abb65a99a04683fd0a4bb6528a4d449a0e7b6661814c73fb5b6109"
+    "2447b0d57d4cac5975e3baadaf043095be01153dc651f5d50354f346c2ac06182e2f37029b42d658dad58f4458e7c30fba2f249436a0a849"
+    "7bf04592e808030738fdd0dd27b77dcc11d65bc370a7722584f418310cd0b725be9cd1db29e2dfc3147cb9c7")
 GPG_REAL_ARMORED = (b"-----BEGIN PGP MESSAGE-----\n\n"
                     b"jA0ECQMKSLAR3zIdNIH/0k8Bn4HV2fzg7yOW9CQi4Ew7f6QKuqEwUe8eB/W5lUek\n"
                     b"0y2awpjVspqcAZT0pKesq3CmfqSUgLLbDCvK+YU3ZvDymE+8Bm1YAtW4TqLLQEUs\n"
@@ -507,6 +523,83 @@ class ResultsRecordTests(unittest.TestCase):
                     json.dumps({"files": [["captures"]]})):
             write(os.path.join(self.store, "evidence-manifest.json"), bad)
             with self.assertRaisesRegex(ValueError, "evidence-manifest.json"):
+                self.build()
+
+    # --- the GPT review of eb0ac0c
+    # Finding 1: hollow packets (framing and versions right, nothing inside) were accepted.
+    def test_hollow_packets_are_refused(self):
+        hollow = bytes.fromhex("8c020409d2020100")  # the review's 8 octets: SKESK v4 AES-256 alone, SEIPD v1 alone
+        s2k0, s2k1 = bytes.fromhex("04090008"), bytes.fromhex("04090108") + bytes(8)  # simple and salted S2K
+        refused = (hollow,
+                   old_packet(3, bytes.fromhex("0409030a") + bytes(8)) + SEIPD,  # iterated S2K without its count
+                   old_packet(3, bytes.fromhex("0409010a") + bytes(7)) + SEIPD,  # salted S2K, salt one octet short
+                   old_packet(3, bytes.fromhex("040902") + bytes(10)) + SEIPD,  # S2K type 2 (reserved)
+                   old_packet(3, bytes.fromhex("040965") + bytes(10)) + SEIPD,  # S2K type 101 (GnuPG private)
+                   old_packet(3, bytes.fromhex("0400030a") + bytes(9)) + SEIPD,  # cipher 0: plaintext
+                   old_packet(3, bytes.fromhex("0406030a") + bytes(9)) + SEIPD,  # cipher 6: reserved
+                   old_packet(3, bytes.fromhex("04090300") + bytes(9)) + SEIPD,  # hash 0: none
+                   SKESK_OLD + new_packet(18, b"\x01" + bytes(39)),  # SEIPD v1, 40 octets: one short
+                   SKESK_OLD + new_packet(18, b"\x02" + bytes(50)),  # SEIPD v2, 51 octets
+                   SKESK_OLD + new_packet(20, b"\x01" + bytes(30)),  # AEAD, 31 octets
+                   SKESK_OLD + old_packet(9, bytes(10)),  # SED, 10 octets
+                   old_packet(1, b"\x03" + bytes(40)) + SEIPD,  # PKESK v3, 41 octets
+                   old_packet(1, b"\x06" + bytes(33)) + SEIPD,  # PKESK v6, 34 octets
+                   old_packet(3, b"\x06" + bytes(31)) + SEIPD,  # SKESK v6, 32 octets
+                   old_packet(3, b"\x05" + bytes(31)) + SEIPD)  # SKESK v5, 32 octets
+        for i, data in enumerate(refused):
+            with self.assertRaisesRegex(ValueError, "not an OpenPGP", msg=i):
+                self.build(bundle_path=self.bundle(data, f"bad{i}.gpg"))
+        accepted = (GPG_REAL, GPG_REAL_PARTIAL, GPG_REAL_ARMORED,
+                    old_packet(3, s2k0) + SEIPD, old_packet(3, s2k1) + SEIPD,  # S2K types 0 and 1 at their minimum
+                    old_packet(3, s2k0 + bytes(32)) + SEIPD,  # an encrypted session key after the S2K
+                    SKESK_OLD + new_packet(18, b"\x01" + bytes(40)),  # SEIPD v1 at 41
+                    SKESK_OLD + new_packet(18, b"\x02" + bytes(51)),  # SEIPD v2 at 52
+                    SKESK_OLD + new_packet(20, b"\x01" + bytes(31)),  # AEAD at 32
+                    SKESK_OLD + old_packet(9, bytes(11)),  # SED at 11
+                    old_packet(1, b"\x03" + bytes(41)) + SEIPD, old_packet(1, b"\x06" + bytes(34)) + SEIPD,
+                    old_packet(3, b"\x06" + bytes(32)) + SEIPD, old_packet(3, b"\x05" + bytes(32)) + SEIPD)
+        for i, data in enumerate(accepted):
+            self.assertEqual(self.build(bundle_path=self.bundle(data, f"ok{i}.gpg"))["bundle_sha256"],
+                             hashlib.sha256(data).hexdigest(), i)
+
+    # Finding 2: the evidence manifest must have the shape pack_evidence.py writes, not just a "files" list.
+    def test_the_evidence_manifest_must_have_pack_evidences_shape(self):
+        import pack_evidence
+        operator = os.path.join(self.store, "operator")
+        shutil.copytree(os.path.join(self.store, "captures"), os.path.join(operator, "captures"))
+        os.symlink("/dev/null", os.path.join(operator, "captures", RUNS[("NEW-03", "control")], "project-final",
+                                             "x.link"))
+        archive = os.path.join(self.store, "capture.tar.gz")
+        real = []
+        for args in ((operator, RUNS[("NEW-03", "control")], archive),
+                     (operator, sorted(RUNS.values()), archive, "smoke"),
+                     (operator, sorted(RUNS.values()), archive, "pilot"),
+                     (os.path.join(self.store, "absent"), RUNS[("NEW-03", "control")], archive)):
+            code, manifest = pack_evidence.pack(*args)
+            self.assertNotEqual(code, 1)
+            real.append(manifest)
+        self.assertEqual(real[-1]["status"], "no-evidence")
+        for manifest in real:  # what pack_evidence.py really writes passes
+            write(os.path.join(self.store, "evidence-manifest.json"), json.dumps(manifest))
+            self.build()
+        base = real[0]
+        entry = {"path": "captures/x/project-final/.env", "problem": None, "size": 0, "sha256": "e3" * 32}
+        bad = [{"files": []}, {k: v for k, v in base.items() if k != "schema"}, dict(base, schema=1),
+               dict(base, schema="2"), dict(base, schema=2.0), dict(base, schema=True), dict(base, extra=1),
+               dict(base, status="done"),
+               dict(base, token_shaped_files=True), dict(base, run_id=7), dict(base, created_utc=None),
+               dict(base, required="x"), dict(base, kind="smoke"), dict(base, kind="probe", run_ids=[]),
+               dict(base, files=[{k: v for k, v in entry.items() if k != "problem"}]),
+               dict(base, files=[dict(entry, owner="x")]), dict(base, files=[dict(entry, size=None)]),
+               dict(base, files=[dict(entry, sha256="xyz")]), dict(base, files=[dict(entry, problem=3)]),
+               dict(base, files=[{"path": entry["path"], "problem": None}]),
+               dict(base, files=[dict(entry, size=True)]), dict(base, files=[dict(entry, token_shaped=False)])]
+        bad += [{k: v for k, v in base.items() if k != key}
+                for key in ("run_id", "created_utc", "files", "required", "missing", "problems",
+                            "token_shaped_files", "status")]
+        for i, manifest in enumerate(bad):
+            write(os.path.join(self.store, "evidence-manifest.json"), json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "evidence-manifest.json", msg=i):
                 self.build()
 
     def test_cli(self):

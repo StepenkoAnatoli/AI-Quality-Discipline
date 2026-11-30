@@ -6,8 +6,9 @@
 
 Schema v2 (2026-11-30, STAGE1-RECORD.md amendment A1) adds `timeout_seconds`, `run_record_present` and
 `placeholder_findings` per run and `runner_image` per dispatch; every v1 field is unchanged. The fixes from the GPT
-review of 6440345..8a6c92a (findings 1 to 4, STAGE1-RECORD.md §7 A1.7) and from the GPT review of PR #21 (findings
-1 to 3, §7 A1.8) are described below where they apply.
+review of 6440345..8a6c92a (findings 1 to 4, STAGE1-RECORD.md §7 A1.7), from the GPT review of PR #21 (findings
+1 to 3, §7 A1.8) and from the GPT review of eb0ac0c (findings 1 and 2, §7 A1.9) are described below where they
+apply.
 
 One record file per store, that is per dispatch: one sealed schedule, one encrypted bundle. --schedule must be
 byte-identical to STORE/sealed/schedule.json, or the tool refuses (a wrong schedule would otherwise record every run
@@ -46,7 +47,8 @@ H1, unexpected files as an outcome:
       - a placeholder that STORE/evidence-manifest.json records with a problem (entry path
         captures/<run>/project-final/<name>, problem not null): pack_evidence.py did not archive it cleanly. This
         holds with or without run-status.json (PR #21 review, finding 3). A store without a manifest adds nothing;
-        a manifest that cannot be read or has no list of entries with string paths is refused;
+        a manifest that cannot be read, or does not have exactly the shape pack_evidence.py writes (schema 2, its
+        top-level keys and each entry's fields; manifest_shape_error), is refused (eb0ac0c review, finding 2);
   * every other unexpected file is listed by name;
   * for each placeholder that is not such a file, `placeholder_findings` keeps its type, size and SHA-256, never its
     content (owner decision 7, G3-GAP-CHECK.md §6: a non-empty placeholder is a sandbox failure, reviewed by hand).
@@ -60,13 +62,16 @@ tokens processed whatever the cache state. It is null when any part is missing, 
 `tokens_missing_reason` says why (a timed-out session has no final usage record).
 
 H6, retention (partial): `bundle_sha256` is computed from the encrypted bundle file given, and `schedule_sha256` from
-the schedule's bytes. The bundle must be the encrypted file, shown positively (review finding 3; PR #21 review,
-findings 1 and 2): its name ends in .gpg and it is exactly one encrypted OpenPGP message (openpgp_encrypted_message:
-every packet walked; one or more session key packets, tag 1 or 3, then one encrypted-data packet, tag 9, 18 or 20,
-ending the file, the lengths consuming it exactly), binary or ASCII-armored (_dearmor: BEGIN line, armor headers to
-a blank line, strict base64, optional CRC24 line, END line, then only whitespace; the decoded bytes pass the same
-check). gpg --symmetric writes tag 3 then tag 18. Anything else is refused, a gzip or tar archive (a decrypted
-bundle) with its own message. `runner_image` is the GitHub-hosted runner image
+the schedule's bytes. The bundle file is checked for the structure of an encrypted OpenPGP message (review finding
+3; PR #21 review, findings 1 and 2; eb0ac0c review, finding 1): its name ends in .gpg, and openpgp_encrypted_message
+checks its framing (every packet header walked, the lengths consuming the file exactly), its packet order (one or
+more session key packets, tag 1 or 3, then one encrypted-data packet, tag 9, 18 or 20, ending the file), the
+versions, and structural minimums for what gpg writes (bundle_sha256 lists them); an armored file must decode
+strictly to bytes that pass the same check (_dearmor). A gzip or tar archive is refused with its own message. This
+guards against recording the hash of the wrong file, such as the decrypted archive; it is not cryptographic proof
+that the file is encrypted. That proof is made where the bundle is made: the workflow's "Package and encrypt the
+evidence" step (.github/workflows/phase3-cc-smoke.yml) decrypts the bundle right after encrypting it and compares
+the result with the archive (gpg -d ... | cmp). `runner_image` is the GitHub-hosted runner image
 (ImageOS, ImageVersion) when the environment provides it, null otherwise: a hosted image cannot be pinned by digest,
 so it is recorded per dispatch (FREEZE-RECORD.md, live agent sandbox). Scores are joined by stage1_inputs.py.
 
@@ -207,12 +212,63 @@ MANIFEST = "evidence-manifest.json"  # pack_evidence.py writes it at the archive
 MANIFEST_KINDS = {"symlink (not followed)": "symlink", "not a regular file": "special"}  # pack_evidence.py problems
 
 
+MANIFEST_KEYS = frozenset({"schema", "run_id", "created_utc", "files", "required", "missing", "problems",
+                           "token_shaped_files", "status"})  # pack_evidence.pack, always written
+MANIFEST_STATUS = ("complete", "incomplete", "no-evidence", "exposure-suspected")
+ENTRY_KEYS = frozenset({"path", "problem", "size", "sha256", "token_shaped"})
+
+
+def _count(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def manifest_shape_error(data):
+    """Why `data` is not an evidence manifest as pack_evidence.pack writes it, or None. Fail closed:
+      * an object with schema 2 (the integer) and exactly the keys pack_evidence.py writes: run_id (a string or
+        null), created_utc (a string), files, required, missing and problems (lists), token_shaped_files (a count),
+        status (complete, incomplete, no-evidence or exposure-suspected); optionally note (a string, for
+        no-evidence), and kind (smoke or pilot) together with run_ids (a list of strings);
+      * each files entry an object with path (a string) and problem (null or a string), optionally size (a count)
+        and sha256 (64 lowercase hex) together, and token_shaped (true); size and sha256 always when problem is
+        null (the entry was archived)."""
+    if not isinstance(data, dict):
+        return "not an object"
+    keys = set(data)
+    if MANIFEST_KEYS - keys:
+        return f"missing {sorted(MANIFEST_KEYS - keys)}"
+    if keys - MANIFEST_KEYS - {"note", "kind", "run_ids"}:
+        return f"unknown keys {sorted(keys - MANIFEST_KEYS - {'note', 'kind', 'run_ids'})}"
+    if type(data["schema"]) is not int or data["schema"] != 2:  # not 2.0, "2" or true
+        return "schema is not 2"
+    if not (data["run_id"] is None or isinstance(data["run_id"], str)) or not isinstance(data["created_utc"], str) \
+            or not all(isinstance(data[k], list) for k in ("files", "required", "missing", "problems")) \
+            or not _count(data["token_shaped_files"]) or data["status"] not in MANIFEST_STATUS \
+            or not isinstance(data.get("note", ""), str):
+        return "a top-level field has the wrong type or value"
+    if ("kind" in data) != ("run_ids" in data) or ("kind" in data and (
+            data["kind"] not in ("smoke", "pilot") or not isinstance(data["run_ids"], list)
+            or not all(isinstance(r, str) for r in data["run_ids"]))):
+        return "kind and run_ids"
+    for entry in data["files"]:
+        if not isinstance(entry, dict) or not {"path", "problem"} <= set(entry) or set(entry) - ENTRY_KEYS:
+            return "a files entry lacks path or problem, or has unknown keys"
+        archived = "size" in entry or "sha256" in entry
+        if not isinstance(entry["path"], str) or not (entry["problem"] is None or isinstance(entry["problem"], str)) \
+                or entry.get("token_shaped", True) is not True \
+                or (entry["problem"] is None and not archived) \
+                or (archived and not (_count(entry.get("size")) and isinstance(entry.get("sha256"), str)
+                                      and re.match(r"^[0-9a-f]{64}$", entry["sha256"]))):
+            return "a files entry has the wrong types"
+    return None
+
+
 def packed_placeholders(store):
     """{run_id: {placeholder: kind}} for each placeholder that pack_evidence.py recorded with a problem in
     STORE/evidence-manifest.json (entry path captures/<run>/project-final/<name>, problem not null), so it was not
     archived cleanly: "symlink (not followed)" gives "symlink", "not a regular file" gives "special", any other problem
     "not_archived". {} when the store has no manifest (a store that was never packaged); a manifest that cannot be read
-    or has no list of entries with string paths is refused (the GPT review of PR #21, finding 3)."""
+    or does not have the shape pack_evidence.py writes (manifest_shape_error) is refused (the GPT review of PR #21,
+    finding 3; the GPT review of eb0ac0c, finding 2)."""
     path = os.path.join(store, MANIFEST)
     if not os.path.lexists(path):
         return {}
@@ -221,11 +277,11 @@ def packed_placeholders(store):
             data = json.load(h)
     except (OSError, ValueError):
         raise ValueError(f"{MANIFEST} in the store is unreadable or malformed")
-    files = data.get("files") if isinstance(data, dict) else None
-    if not isinstance(files, list) or not all(isinstance(e, dict) and isinstance(e.get("path"), str) for e in files):
-        raise ValueError(f"{MANIFEST} in the store has no list of entries with string paths")
+    problem = manifest_shape_error(data)
+    if problem:
+        raise ValueError(f"{MANIFEST} in the store is not what pack_evidence.py writes: {problem}")
     out = {}
-    for entry in files:
+    for entry in data["files"]:
         parts = entry["path"].split("/")
         if len(parts) == 4 and parts[0] == "captures" and parts[2] == "project-final" and parts[3] in PLACEHOLDERS \
                 and entry.get("problem") is not None:
@@ -346,6 +402,19 @@ def _sha256_file(path):
 
 ESK_VERSIONS = {1: (3, 6), 3: (4, 5, 6)}  # Public-Key / Symmetric-Key Encrypted Session Key (RFC 4880, RFC 9580)
 DATA_VERSIONS = {9: None, 18: (1, 2), 20: (1,)}  # SED (no version octet), SEIPD, AEAD Encrypted Data
+# Structural minimums (the GPT review of eb0ac0c, finding 1): a packet with the right framing and version but too
+# short to hold what gpg puts in it is refused. Not a full parser, and not proof of encryption.
+SYMMETRIC_CIPHERS = frozenset({1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 13})  # RFC 4880 §9.2 (RFC 5581 Camellia); never 0
+S2K_HASHES = frozenset({1, 2, 3, 8, 9, 10, 11, 12, 14})  # RFC 4880 §9.4, RFC 9580 SHA3
+S2K_OCTETS = {0: 2, 1: 10, 3: 11}  # RFC 4880 §3.7.1: type + hash; + 8-octet salt; + count octet
+ESK_MIN = {(1, 3): 42,  # version, 8-octet key ID, algorithm, an encrypted session key of at least 32 octets
+           (1, 6): 35,  # version, key-version length octet, algorithm, an encrypted session key of at least 32
+           (3, 5): 33,  # version, cipher, AEAD algorithm, a 2-octet S2K, a 12-octet IV, a 16-octet tag at least
+           (3, 6): 33}
+DATA_MIN = {(18, 1): 41,  # version, a 16-octet block (AES) + 2 repeated octets, the 22-octet MDC packet
+            (18, 2): 52,  # version, cipher, AEAD algorithm, chunk size, 32-octet salt, 16-octet final tag
+            (20, 1): 32,  # version, cipher, AEAD algorithm, chunk size, a 12-octet IV, 16-octet final tag at least
+            (9, None): 11}  # an 8-octet block + 2 repeated octets, and at least one octet of data
 ARMOR_BEGIN, ARMOR_END = b"-----BEGIN PGP MESSAGE-----", b"-----END PGP MESSAGE-----"
 
 
@@ -364,9 +433,9 @@ def _skip(handle, n, size):
 
 
 def _packet(handle, size):
-    """Reads one packet header at the handle's position and skips its body. Returns (tag, first body octet or None,
-    body length). Raises ValueError for a truncated packet, an indeterminate length, or partial lengths on a packet
-    that may not use them (RFC 4880 §4.2)."""
+    """Reads one packet header at the handle's position and skips its body. Returns (tag, the body's first octets
+    (up to 16, from its first chunk), body length). Raises ValueError for a truncated packet, an indeterminate
+    length, or partial lengths on a packet that may not use them (RFC 4880 §4.2)."""
     ctb = _octets(handle, 1)[0]
     if not ctb & 0x80:
         raise ValueError("not a packet header")
@@ -399,32 +468,52 @@ def _packet(handle, size):
         lengths.append(int.from_bytes(_octets(handle, 1 << length_type), "big"))
         body_start = handle.tell()
         _skip(handle, lengths[0], size)
-    end, lead = handle.tell(), None
-    if sum(lengths):
-        handle.seek(body_start)
-        lead = _octets(handle, 1)[0]
-        handle.seek(end)
-    return tag, lead, sum(lengths)
+    end = handle.tell()
+    handle.seek(body_start)
+    head = _octets(handle, min(16, lengths[0]))
+    handle.seek(end)
+    return tag, head, sum(lengths)
+
+
+def _esk_ok(tag, head, length):
+    """A session key packet of a known version, long enough for its fields. SKESK v4 (what gpg --symmetric writes):
+    a known cipher, then a complete S2K specifier of type 0, 1 or 3 with a known hash; an encrypted session key may
+    follow. Other versions: ESK_MIN octets at least."""
+    if not head or head[0] not in ESK_VERSIONS[tag]:
+        return False
+    if (tag, head[0]) != (3, 4):
+        return length >= ESK_MIN[(tag, head[0])]
+    if length < 4 or head[1] not in SYMMETRIC_CIPHERS or head[2] not in S2K_OCTETS or head[3] not in S2K_HASHES:
+        return False
+    return length >= 2 + S2K_OCTETS[head[2]]
+
+
+def _data_ok(tag, head, length):
+    """An encrypted-data packet of a known version, at least DATA_MIN octets long."""
+    version = None if DATA_VERSIONS[tag] is None else (head[0] if head else None)
+    if version is not None and version not in DATA_VERSIONS[tag] or (tag, version) not in DATA_MIN:
+        return False
+    return length >= DATA_MIN[(tag, version)]
 
 
 def openpgp_encrypted_message(handle, size):
-    """True when the `size` octets readable from `handle` are exactly one encrypted OpenPGP message: one or more
-    Public-Key (tag 1) or Symmetric-Key (tag 3) Encrypted Session Key packets of a known version, then exactly one
-    encrypted-data packet (tag 9, 18 or 20; SEIPD version 1 or 2, AEAD version 1) that ends the file. Every packet is
-    walked from the first octet, with old-format (tag in bits 5-2; 1-, 2- or 4-octet length) or new-format headers
+    """True when the `size` octets readable from `handle` have the structure of one encrypted OpenPGP message: one
+    or more Public-Key (tag 1) or Symmetric-Key (tag 3) Encrypted Session Key packets that pass _esk_ok, then exactly
+    one encrypted-data packet (tag 9, 18 or 20) that passes _data_ok and ends the file. Every packet is walked from
+    the first octet, with old-format (tag in bits 5-2; 1-, 2- or 4-octet length) or new-format headers
     (tag in bits 5-0; 1-, 2- or 5-octet length, or partial body lengths for the data packet only, the first at least
     512 octets, closed by a final length). The lengths must consume the file exactly: no truncation, no trailing
-    octet. An indeterminate (old-format type 3) length is refused (RFC 4880 §4.2)."""
+    octet. An indeterminate (old-format type 3) length is refused (RFC 4880 §4.2). Structure only: no packet is
+    decrypted or authenticated."""
     tags = []
     try:
         while handle.tell() < size:
-            tag, lead, length = _packet(handle, size)
+            tag, head, length = _packet(handle, size)
             if tag in ESK_VERSIONS:
-                if tags and tags[-1] not in ESK_VERSIONS or length < 2 or lead not in ESK_VERSIONS[tag]:
+                if tags and tags[-1] not in ESK_VERSIONS or not _esk_ok(tag, head, length):
                     return False
             elif tag in DATA_VERSIONS:
-                if not tags or tags[-1] not in ESK_VERSIONS or length < 2 \
-                        or (DATA_VERSIONS[tag] is not None and lead not in DATA_VERSIONS[tag]):
+                if not tags or tags[-1] not in ESK_VERSIONS or not _data_ok(tag, head, length):
                     return False
             else:
                 return False
@@ -459,11 +548,28 @@ def _dearmor(data):
 
 
 def bundle_sha256(path):
-    """SHA-256 of the ENCRYPTED bundle. The file must be named .gpg and be one complete encrypted OpenPGP message
-    (openpgp_encrypted_message): binary, or ASCII-armored with that binary message inside (the GPT review of
-    6440345..8a6c92a, finding 3; the GPT review of PR #21, findings 1 and 2). Anything else is refused, a decrypted
-    bundle (gzip or tar) by name, so the recorded hash is always of the sealed file (G3-GAP-CHECK.md H6: Stage 1
-    bundles stay sealed until analysis)."""
+    """SHA-256 of the ENCRYPTED bundle (G3-GAP-CHECK.md H6: Stage 1 bundles stay sealed until analysis). The GPT
+    review of 6440345..8a6c92a (finding 3), of PR #21 (findings 1 and 2) and of eb0ac0c (finding 1).
+
+    What is checked, and nothing more:
+      * the name ends in .gpg; a file that starts like gzip or tar (a decrypted bundle) is refused by name;
+      * framing: binary, every packet header walked from the first octet to the last (old- and new-format lengths;
+        partial lengths only on the data packet, the first at least 512 octets; no indeterminate length), the
+        lengths consuming the file exactly; or ASCII armor (BEGIN line, "Key: value" headers to a blank line, strict
+        base64, an optional CRC24 line that is not checked, END line, only whitespace after) whose decoded bytes pass
+        the binary check;
+      * packet order: one or more session key packets (tag 1 or 3), then exactly one encrypted-data packet (tag 9, 18
+        or 20) ending the file;
+      * versions: PKESK 3 or 6, SKESK 4, 5 or 6, SEIPD 1 or 2, AEAD 1 (SED has none);
+      * structural minimums: SKESK v4 has a known cipher octet (never 0) and a complete S2K specifier of type 0
+        (hash), 1 (hash + 8-octet salt) or 3 (hash + salt + count) with a known hash (RFC 4880 §3.7.1), an encrypted
+        session key optionally after it; other session key packets and the data packets are at least ESK_MIN and
+        DATA_MIN octets long (PKESK v3 42, PKESK v6 35, SKESK v5 and v6 33; SEIPD v1 41 = version + a 16-octet
+        block + 2 + the 22-octet MDC packet, SEIPD v2 52, AEAD 32, SED 11).
+    This guards against recording the hash of the wrong file (the decrypted archive, a plaintext file, a truncated
+    upload); it is not cryptographic proof of encryption. Encryption is proven where the bundle is made: the "Package
+    and encrypt the evidence" step of .github/workflows/phase3-cc-smoke.yml decrypts it right after encrypting it and
+    compares (gpg -d ... | cmp)."""
     if not os.path.basename(path).endswith(".gpg"):
         raise ValueError("--bundle must be the encrypted .gpg bundle")
     with open(path, "rb") as h:
@@ -479,9 +585,9 @@ def bundle_sha256(path):
             h.seek(0)
             ok = openpgp_encrypted_message(h, size)
     if not ok:
-        raise ValueError("--bundle is not an OpenPGP encrypted message (one or more public-key or symmetric-key "
-                         "encrypted session key packets, then one encrypted data packet ending the file; binary or "
-                         "armored)")
+        raise ValueError("--bundle is not an OpenPGP encrypted message: its framing, packet order, versions or "
+                         "packet sizes do not match one (session key packets, then one encrypted data packet ending "
+                         "the file; binary or armored)")
     return _sha256_file(path)
 
 

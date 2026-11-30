@@ -163,7 +163,7 @@ Every v1 field keeps its name and meaning.
   - its name is in the post-run findings' `unexpected` list and it is not a zero-byte regular file in the capture;
   - its name is in the findings' `symlink` or `special` list, on that finding alone. `manifest.verify` files a symlink there and a FIFO or device there, never under `unexpected`, and `pack_evidence.py` archives regular files only, so after extraction such a placeholder is absent from the capture;
   - it is present in the captured workspace and is not a zero-byte regular file (checked directly, without following links), because an empty findings object cannot tell "checked" from "not checked";
-  - `pack_evidence.py`'s `evidence-manifest.json` records it with a problem. The manifest sits at the archive root, so at `STORE/evidence-manifest.json` after extraction, and the entry's path is `captures/<run>/project-final/<name>`. A problem means the file was not archived cleanly: `"symlink (not followed)"` gives type `symlink`, `"not a regular file"` gives `special`, and any other problem gives `not_archived`. A store without a manifest (never packaged) adds nothing. A manifest that cannot be read, or has no list of entries with string paths, is refused.
+  - `pack_evidence.py`'s `evidence-manifest.json` records it with a problem. The manifest sits at the archive root, so at `STORE/evidence-manifest.json` after extraction, and the entry's path is `captures/<run>/project-final/<name>`. A problem means the file was not archived cleanly: `"symlink (not followed)"` gives type `symlink`, `"not a regular file"` gives `special`, and any other problem gives `not_archived`. A store without a manifest (never packaged) adds nothing. A manifest that cannot be read, or that does not have exactly the shape `pack_evidence.py` writes, is refused (A1.9).
   Found by the independent review of this amendment (finding 1, and finding 2), by the GPT review of 6440345..8a6c92a (A1.7) and by the GPT review of PR #21 (A1.8).
 - **An unrecorded run is checked too:** without `run-status.json` the run is `recorded: false` (cause `no_record`), and there are no post-run findings. The direct check still runs if its captured workspace exists, and the evidence manifest counts whether or not it does. A `placeholders_not_empty` that is present and not an empty list makes it a sandbox failure (`sandbox_failure: true`): its block is already infrastructure-invalid through `no_record`, the other run's cause is `block_invalidated:sandbox_failure`, and the STOP holds. With neither a captured workspace nor a manifest entry, the field is absent and nothing is claimed.
 - **The block's cause:** when a block cut by STOP contains a sandbox failure, every slot's cause is `block_invalidated:sandbox_failure`, whichever run had it (review finding 3).
@@ -192,9 +192,27 @@ Every v1 field keeps its name and meaning.
 - **Per attempt:** its dispatch's `schedule_sha256`, `bundle_sha256`, `runner_image` and `stop_file`.
 - **The record** lists `dispatches`, one per encrypted bundle, with its run IDs and `stop_file`. One bundle recorded with two schedules, two runner images or two `stop_file` values is refused.
 - **`retention_complete`** is true only when every recorded attempt names its bundle.
-- **Encrypted file only:** `results_record.py` hashes only the encrypted file, shown positively. The `--bundle` name must end in `.gpg`. The file must be exactly one encrypted OpenPGP message, binary or armored.
-  - **Binary:** every packet is read from the first octet to the last. Old-format headers (RFC 4880 §4.2.1) give 1-, 2- or 4-octet lengths; an indeterminate length is refused. New-format headers (§4.2.2) give 1-, 2- or 5-octet lengths. Partial body lengths are allowed only on the encrypted-data packet: the first chunk is at least 512 octets, and a final length closes the chain.
-  - **The packet sequence:** one or more Public-Key (tag 1, version 3 or 6) or Symmetric-Key (tag 3, version 4, 5 or 6) Encrypted Session Key packets. Then exactly one encrypted-data packet that ends the file: tag 9 (no version octet), tag 18 (version 1 or 2) or tag 20 (version 1). Every packet's body is at least 2 octets.
+- **Encrypted file only:** `results_record.py` records a bundle's hash only if the file has the structure of an encrypted OpenPGP message. The `--bundle` name must end in `.gpg`.
+  - **What it is for:** the check guards against recording the hash of the wrong file, such as the decrypted archive, a plaintext file or a truncated upload. It checks structure only: no packet is decrypted or authenticated, so it is not cryptographic proof of encryption.
+  - **Where encryption is proven:** where the bundle is made. The "Package and encrypt the evidence" step of `.github/workflows/phase3-cc-smoke.yml` decrypts the bundle right after encrypting it and compares the result with the archive (`gpg -d … | cmp`).
+  - **Framing, binary:** every packet is read from the first octet to the last. Old-format headers (RFC 4880 §4.2.1) give 1-, 2- or 4-octet lengths; an indeterminate length is refused. New-format headers (§4.2.2) give 1-, 2- or 5-octet lengths. Partial body lengths are allowed only on the encrypted-data packet: the first chunk is at least 512 octets, and a final length closes the chain.
+  - **Packet order and versions:** one or more Public-Key (tag 1, version 3 or 6) or Symmetric-Key (tag 3, version 4, 5 or 6) Encrypted Session Key packets. Then exactly one encrypted-data packet that ends the file: tag 9 (no version octet), tag 18 (version 1 or 2) or tag 20 (version 1).
+  - **Structural minimums,** for what gpg writes (A1.9). This is not a full parser.
+    - A Symmetric-Key packet of version 4 (what `gpg --symmetric` writes) needs:
+      - a known cipher octet: 1–4 or 7–13, never 0 (plaintext);
+      - then a complete S2K specifier with a known hash (RFC 4880 §3.7.1): type 0 is the hash; type 1 is the hash and an 8-octet salt; type 3 is the hash, the salt and a count octet.
+      - The body is at least that long, and an encrypted session key may follow.
+    - Every other packet needs a minimum body length:
+
+      | Packet | Minimum body | Why |
+      |---|---|---|
+      | Public-Key, version 3 | 42 octets | version, 8-octet key ID, algorithm, an encrypted session key of at least 32 octets |
+      | Public-Key, version 6 | 35 octets | version, key-version length octet, algorithm, at least 32 |
+      | Symmetric-Key, versions 5 and 6 | 33 octets | version, cipher, AEAD algorithm, a 2-octet S2K, a 12-octet IV, a 16-octet tag |
+      | SEIPD version 1 | 41 octets | version, a 16-octet AES block, 2 repeated octets, the 22-octet MDC packet |
+      | SEIPD version 2 | 52 octets | version, three algorithm octets, a 32-octet salt, a 16-octet final tag |
+      | AEAD | 32 octets | version, three algorithm octets, a 12-octet IV, a 16-octet final tag |
+      | SED | 11 octets | an 8-octet block, 2 repeated octets, one octet of data |
   - **Lengths:** the lengths must consume the file exactly, with no truncation and no trailing octet.
   - **Armored:**
     - the file starts with `-----BEGIN PGP MESSAGE-----`;
@@ -202,8 +220,14 @@ Every v1 field keeps its name and meaning.
     - then come the base64 lines and an optional CRC24 line starting with `=`, which is not checked;
     - then `-----END PGP MESSAGE-----`, with only whitespace after it.
     - The base64 must decode strictly, and the decoded bytes must pass the binary check.
-  - **gpg's output:** `gpg --symmetric --cipher-algo AES256`, as the workflows run it, writes a tag-3 packet followed by a tag-18 packet. A real message of that form, and its armored form, are test fixtures.
-  - **Refused:** anything else, including plaintext, a gzip or tar archive, a session key packet alone, an armor header around plaintext, and trailing or missing bytes.
+  - **gpg's output:** `gpg --symmetric --cipher-algo AES256`, as the workflows run it, writes a tag-3 packet followed by a tag-18 packet. Three real messages of that form are test fixtures: one binary, one armored, and one with partial body lengths.
+  - **Refused:** anything else, including:
+    - plaintext;
+    - a gzip or tar archive;
+    - a session key packet alone;
+    - hollow packets with the right framing and versions but nothing inside;
+    - an armor header around plaintext;
+    - trailing or missing bytes.
 - **The runner image:**
   - `runner_image` is `{os, version}` from the runner's `ImageOS` and `ImageVersion`, or null when the environment does not provide them;
   - it is recorded only if `results_record.py` runs on the runner itself, and H4 decides where that happens.
@@ -222,11 +246,31 @@ Every v1 field keeps its name and meaning.
 6. **`stop_file` is carried** into each attempt and dispatch entry, as A1.1 said (A1.1, A1.5).
 
 **A1.8 Fixes from the GPT review of PR #21 (2026-11-30).** No Stage 1 run exists, so no outcome is known. Each fix has a regression test that failed before it.
-1. **An armored bundle is decoded,** not accepted on its header: the END marker is required and the base64 body must decode to a complete encrypted message (A1.5).
-2. **A binary bundle is walked packet by packet:** session key packets, then exactly one encrypted-data packet, consuming the file exactly. A session key packet alone is refused (A1.5).
+1. **An armored bundle is decoded,** not accepted on its header: the END marker is required, and the base64 body must decode to bytes that pass the binary check (A1.5).
+2. **A binary bundle is walked packet by packet:** session key packets, then exactly one encrypted-data packet, consuming the file exactly. A session key packet alone is refused (A1.5). This checks framing and order only; A1.9 adds structural minimums, and neither is proof of encryption.
 3. **The evidence manifest counts:** a placeholder that `pack_evidence.py` recorded with a problem (a symlink it did not follow, or a non-regular file) is a sandbox failure for its run, recorded or not (A1.3).
 4. **Only the 17 placeholder names:** a run's list or a review's list with another name is malformed. A review that names one is refused, and the run's STOP cannot be cleared (A1.3).
 5. **`stop_file` is never defaulted:** a results record without a boolean `stop_file` is refused (A1.1).
+
+**A1.9 Fixes from the GPT review of eb0ac0c (2026-11-30).** No Stage 1 run exists, so no outcome is known. Each fix has a regression test that failed before it.
+1. **Hollow packets are refused.** The review's 8-octet example was accepted: a Symmetric-Key packet holding only version 4 and AES-256, then an SEIPD packet holding only version 1 and one octet. A1.5 now lists the structural minimums. Its wording says what is checked, and that the check is not proof of encryption: the workflow proves encryption by decrypting and comparing.
+2. **The evidence manifest must have the shape `pack_evidence.py` writes.**
+   - The top level must be exactly:
+     - `schema` equal to the integer 2;
+     - `run_id`, a string or null;
+     - `created_utc`, a string;
+     - `files`, `required`, `missing` and `problems`, each a list;
+     - `token_shaped_files`, a count;
+     - `status`: `complete`, `incomplete`, `no-evidence` or `exposure-suspected`;
+     - optionally `note`, a string;
+     - optionally `kind` (`smoke` or `pilot`), only together with `run_ids`, a list of strings.
+   - Each `files` entry needs:
+     - `path`, a string;
+     - `problem`, null or a string;
+     - optionally `size` (a count) and `sha256` (64 hex), together, and required when `problem` is null;
+     - optionally `token_shaped`, true.
+   - Anything else is refused and no results record is written. That includes `{"files": []}` alone.
+   - Real `pack_evidence.pack` output passes, for the probe, smoke, pilot and no-evidence forms.
 
 **Tests:**
 - `live/test_stage1_record.py` has 11 new cases.
@@ -251,3 +295,7 @@ Every v1 field keeps its name and meaning.
   - the bundle fixtures are now complete messages: a real gpg message embedded as bytes, or session key packets followed by an encrypted-data packet;
   - in the A1.7 bundle case, each accepted fixture is a complete message, and each refused fixture is followed by an encrypted-data packet, so it is refused for its own reason.
 - **27 of the A1.8 rules were broken on purpose, one at a time.** Each break made at least one test fail.
+- **A1.9 added 2 cases,** both in `live/test_results_record.py`: hollow packets (with the review's example and near-misses on both sides of each minimum), and the manifest shape (with real `pack_evidence.pack` output). Each failed on eb0ac0c.
+  - A real gpg message with partial body lengths (716 octets) is a new fixture.
+  - The adapter's fake bundle grew to a 65-octet SEIPD packet, because the old 33-octet one is below the new minimum.
+- **29 of the A1.9 rules were broken on purpose, one at a time.** Each break made at least one test fail.
