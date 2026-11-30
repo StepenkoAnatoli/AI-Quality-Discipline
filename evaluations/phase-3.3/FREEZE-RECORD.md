@@ -18,7 +18,9 @@
 4. **A seed nobody can choose by trial:** derive each schedule's seed from a committed label together with a value fixed only after that commit, such as the commit's own hash. `schedule.py` takes `--seed` only, so this needs a small helper and a test. The sealed draw's label has the same weakness: it could in principle be tried offline before it was committed. State that as a limitation of the draw.
 5. **Pins that are checked, not only written down.** Add a CI test that recomputes every hash this record names and compares it with the files. The Stage 1 job checks the same pins, and the model reference it runs with, against this record.
 6. **Plan ratings:** rebuild them so their note names manifest version 2 (`6d3b5ce5…`), not the superseded `ded5e645…`, and re-pin.
-7. **The owner's approval of the freeze**, quoted in the freeze commit.
+7. **Review finding 4** (`G3-GAP-CHECK.md` §3): the semantic review of each check against its obligation. Close it explicitly, or record why it stays open.
+8. **The Phase 3.2 A/B workflow** (`G3-GAP-CHECK.md` §0 and §5 step 1): the owner deleted its repository secret `ANTHROPIC_API_KEY` on 2026-11-30. Retire `phase3-ab-run.yml` on `main`, or record why it stays. This is an operational risk, not a scientific input, and is tracked here so it is not lost.
+9. **The owner's approval of the freeze**, quoted in the freeze commit.
 
 **After the freeze,** the only permitted change is the one `DESIGN.md` §9 itself names: an evaluator defect is fixed in a new oracle or scorer version, both scores are kept, and the change is recorded as a dated amendment with the owner's approval. Nothing else in the record changes.
 
