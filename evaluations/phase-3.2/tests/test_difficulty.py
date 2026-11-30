@@ -173,6 +173,80 @@ class RatingsTests(unittest.TestCase):
             d.validate_ratings(self.ratings(T=rated(scores(1, 1, 1))), self.r, "cd" * 32)
 
 
+def v2(*rater_scores, tier, task_set="confirmatory"):
+    return {"provenance": "prospective", "set": task_set, "consensus_rule": "mean-sum-v2", "tier": tier,
+            "raters": [{"rater_id": f"r{i}", "scores": s} for i, s in enumerate(rater_scores)]}
+
+
+class ConsensusRuleV2Tests(unittest.TestCase):
+    """The ratified consensus rule (REVIEW-2026-11-26 §3 rule 1, amended): unrounded mean sum, third rater at a
+    boundary (median of three composites) and on a factor gap above one (median of three for that factor)."""
+
+    def setUp(self):
+        self.r = d.validate_rubric(rubric())
+
+    def check(self, entry):
+        ratings = {"kind": d.RATINGS_KIND, "schema_version": 1, "rubric_sha256": "ab" * 32, "tasks": {"T": entry}}
+        return d.validate_ratings(ratings, self.r, "ab" * 32)["T"]
+
+    def refused(self, entry, message):
+        with self.assertRaisesRegex(d.DifficultyError, message):
+            self.check(entry)
+
+    def test_half_point_sum_inside_a_tier_is_not_rounded(self):
+        out = self.check(v2(scores(2, 2, 1), scores(2, 1, 1), tier="medium"))
+        self.assertEqual(out["score"], 4.5)
+        self.refused(v2(scores(2, 2, 1), scores(2, 1, 1), tier="easy"), "stated tier 'easy'")
+
+    def test_boundary_needs_a_third_rater(self):
+        self.refused(v2(scores(1, 1, 1), scores(2, 1, 1), tier="medium"), "between two tiers; the rule needs a third")
+
+    def test_boundary_is_decided_by_the_median_of_three_composites(self):
+        # composites 3, 4, 5 -> median 4 -> medium, although the two-rater sum 3.5 would round either way
+        self.assertEqual(self.check(v2(scores(1, 1, 1), scores(2, 1, 1), scores(2, 2, 1), tier="medium"))["tier"],
+                         "medium")
+        # composites 3, 4, 3 -> median 3 -> easy
+        self.assertEqual(self.check(v2(scores(1, 1, 1), scores(2, 1, 1), scores(1, 1, 1), tier="easy"))["tier"],
+                         "easy")
+
+    def test_factor_gap_needs_a_third_rater_and_takes_the_median(self):
+        self.refused(v2(scores(0, 1, 1), scores(2, 1, 1), tier="easy"), "differs by more than one point")
+        # F1 median(0, 2, 1) = 1 -> total 3 -> easy
+        self.assertEqual(self.check(v2(scores(0, 1, 1), scores(2, 1, 1), scores(1, 3, 3), tier="easy"))["score"], 3)
+
+    def test_gate_applies_to_the_consensus_values(self):
+        # total 3 + 3 + 1.5 = 7.5 (hard), but F3 = 1.5 < 2: demoted to medium
+        self.assertEqual(self.check(v2(scores(3, 3, 1), scores(3, 3, 2), tier="medium"))["tier"], "medium")
+
+    def test_a_stated_consensus_is_refused(self):
+        entry = v2(scores(2, 2, 1), scores(2, 1, 1), tier="medium")
+        entry["consensus"] = scores(2, 2, 1)
+        self.refused(entry, "a stated consensus is not accepted")
+
+    def test_unknown_rule_and_too_many_raters_are_refused(self):
+        entry = v2(scores(2, 2, 1), scores(2, 1, 1), tier="medium")
+        entry["consensus_rule"] = "rounded"
+        self.refused(entry, "consensus_rule must be one of")
+        self.refused(v2(*[scores(1, 1, 1)] * 4, tier="easy"), "at most one third")
+
+    def test_discovery_level_uses_the_unrounded_mean_on_the_shipped_rubric(self):
+        with open(os.path.join(HERE, "..", "..", "phase-3.3", "difficulty-rubric.json"), "rb") as h:
+            raw = h.read()
+        real = d.validate_rubric(json.loads(raw))
+        ids = [f["id"] for f in real["factors"]]
+
+        def s(f6, **over):
+            base = {i: 1 for i in ids}
+            base["F6_requirement_discovery"] = f6
+            base.update(over)
+            return base
+        sha = hashlib.sha256(raw).hexdigest()
+        ratings = {"kind": d.RATINGS_KIND, "schema_version": 1, "rubric_sha256": sha,
+                   "tasks": {"T": v2(s(2), s(3), tier="medium")}}
+        out = d.validate_ratings(ratings, real, sha)["T"]
+        self.assertEqual((out["score"], out["discovery"], out["discovery_score"]), (7.0, "discovered", 2.5))
+
+
 class CommittedPlanTests(unittest.TestCase):
     """Pins the committed Phase 3.3 draft files: they load, hash-match and keep the post-hoc labels."""
 

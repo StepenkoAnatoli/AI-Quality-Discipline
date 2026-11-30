@@ -36,13 +36,13 @@ The names H1–H6 below are the **harness items** of `STAGE0-PLAN.md` §4, not t
 
 | Item | Tooling | State |
 |---|---|---|
-| Rubric, ratings and plan frozen, pinned by SHA-256; `status: frozen`, confirmatory inference sets | `difficulty.load_plan` enforces all three | Not done. The only plan is `analysis-plan-historical.json` (draft). How a public plan pins private rating files is unresolved |
+| Rubric, ratings and plan frozen, pinned by SHA-256; `status: frozen`, confirmatory inference sets | `difficulty.load_plan` enforces all three | **Drafted 2026-11-30** (§8): `analysis-plan-phase3.3.json` pins the rubric, the private ratings file and the draw. It loads as draft and as frozen. It is set to frozen after spot check 2 (§7) |
 | Private hashes | | **Done**: `D2-BUILD.md` §7 |
-| Skill SHA-256, model ID and variant, CLI version, sandbox image digest | The pins exist in the workflow, the approvals and `score-all.sh` | Not collected in a freeze record. `DESIGN.md` §9 still says "OpenCode version"; Stage 1 uses the Claude Code CLI |
+| Skill SHA-256, model ID and variant, CLI version, sandbox image digest | The pins exist in the workflow, the approvals and `score-all.sh` | Not collected in a freeze record yet. `DESIGN.md` §5 and §9 **amended 2026-11-30**: the Claude Code CLI, not OpenCode |
 | Thresholds, purpose, power, stop rules | Plan fields are checked. The stop rule is hard-coded in `stage1_record.py` | Waits for the owner's choice (§4 below) |
 | Seeded counterbalanced schedule | `--counterbalance` exists and is tested | Blocked by H3 |
-| S/D variant draw | none | Missing (small) |
-| Sealed calibration/confirmatory draw | none; `difficulty.py` only reads each task's set | Missing (small) |
+| S/D variant draw | `draw/sealed_draw.py`, 21 tests | **Done 2026-11-30** (§8) |
+| Sealed calibration/confirmatory draw | `draw/sealed_draw.py` | **Done 2026-11-30** (§8) |
 
 ## 3. Review items still open
 
@@ -111,3 +111,33 @@ The owner asked for the option that does the most for the project, not the easie
 - No result exists yet, so it can still be done properly before G3.
 - If it finds an unreasonable obligation, the package is revised under the usual rules and re-frozen as a new manifest version.
 - It comes **before** the analysis plan is frozen, because a revision would change that task's ratings file.
+
+## 8. Done on 2026-11-30, at the owner's request ("then do it now")
+
+**The sealed draws** (`DESIGN.md` §4):
+- **Committed before the run:** the tool `draw/sealed_draw.py` (21 offline tests, in CI), its input `draw/tiers-2026-11-30.json` (the 28 tiers of `D2-BUILD.md` §2) and `draw/DRAW-SPEC.json` (label `aqd-phase-3.3-sealed-draw-v1`, 2 calibration tasks per tier), all in commit `4541792`.
+- **The run:** once, in the next commit, `3ac48de`. `draw/draw-2026-11-30.json` has SHA-256 `78071b4a817cd8518780bfeff9f4cbfee41703d10c3a506c22cd1dea2da6f43b`, and `verify` reproduces it.
+
+| Tier | Calibration | Confirmatory |
+|---|---|---|
+| Easy | E5 (S), E9 (D) | E3 (D), E4 (D), E6 (S), E8 (D), E12 (S) |
+| Medium | M4 (S), M10 (D) | E1 (D), E2 (D), E7 (D), E10 (D), E11 (D), M1 (S), M2 (S), M5 (S), M7 (D), M8 (S), M9 (S) |
+| Hard | H1 (S), H6 (D) | H2 (D), H3 (S), H4 (D), H5 (S), M3 (S), M6 (D) |
+
+Within every tier and set, the S and D counts differ by at most one. The draw stands as drawn. E2 and E11 drew D, the two tasks whose README repeats the rules (`D2-BUILD.md` §8 item 1), so their discovery contrast is weaker than elsewhere.
+
+**A defect found and fixed: the analysis tool did not implement the ratified consensus rule.**
+- `difficulty.py` required an integer consensus per factor. The rule ratified on 2026-11-26 is the unrounded sum of per-factor means, with a third rater at a boundary or a factor gap. Rounding a half point either way can change a tier (the M6 case that the amendment fixed), so no faithful integer file could be written.
+- The fix is an opt-in `consensus_rule: "mean-sum-v2"`. It recomputes the ratified rule from the raw rater scores, refuses a stated consensus, and requires a third rater exactly where the rule does.
+- Files without the field behave as before: all 69 existing tests pass unchanged, and 8 new tests cover the rule.
+
+**The plan ratings file:**
+- **Built** by a script from the final blind ratings and the drawn variant of each task, with every source file's SHA-256 recorded. It is private, with SHA-256 `2a25d2eab3cfa6e2f1609a69795aef16d1723d51fcdd4c62a3d829ab0de4a273`.
+- **Checked:** `difficulty.py` recomputes the tier of all 28 tasks and agrees with every tier on record, including the four boundary cases: E9 6.5 easy; E2 and E10 6.5 medium; M10 12.5 medium.
+- **The variants:** every D variant has a discovery score of at least 2, and every S variant at most 0.5.
+- **Re-rating:** every task's final rating is newer than its last prompt or oracle change, so none needed re-rating. Intrinsic scores are identical across S and D for every rater.
+
+**The plan:** `analysis-plan-phase3.3.json`, a draft.
+- **What it uses:** primary `fully_correct`; secondary `hidden_pass_fraction`; MID 0.2; harm 0.1; 95% confidence; `min_discriminating_share` 0.45; inference set `confirmatory`; purpose `estimation` (`STAGE0-SOLO.md` D2).
+- **Freezing:** it is set to frozen in the same commit as the rest of the §9 record, after spot check 2.
+

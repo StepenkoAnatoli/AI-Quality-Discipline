@@ -76,6 +76,9 @@ RUBRIC_KIND = "aqd-difficulty-rubric"
 RATINGS_KIND = "aqd-difficulty-ratings"
 SETS = ("historical", "calibration", "confirmatory")
 PROVENANCE = ("prospective", "post_hoc")
+# "integer": the original format, an integer consensus per factor stated in the file and checked against the raters.
+# "mean-sum-v2": the ratified rule of 2026-11-26, computed from the raters, never stated (consensus_mean_sum_v2).
+CONSENSUS_RULES = ("integer", "mean-sum-v2")
 OUTCOMES = ("fully_correct", "hidden_pass_fraction")
 DECISIONS = ("benefit", "harm", "no_meaningful_effect", "inconclusive")
 ARMS = ("control", "treatment")
@@ -265,6 +268,52 @@ def discovery_for(rubric, scores):
     return next(v["name"] for v in rubric["discovery_levels"] if total <= v["max_score"]), total
 
 
+def consensus_mean_sum_v2(rubric, raters, where):
+    """The consensus rule ratified on 2026-11-26 (REVIEW-2026-11-26.md §3 rule 1, amended; D2-REBRIEF.md §1).
+
+    raters[0] and raters[1] are the two primary raters; raters[2], if present, is the fresh third rater.
+    - Each factor's consensus is the mean of the two primary raters, unrounded. A factor where they differ by more
+      than one point takes the median of all three raters (a third rater is then required).
+    - The composite is the unrounded sum of the intrinsic factors' consensus values.
+    - A composite strictly between two tiers (for the shipped rubric: 6.5 or 12.5) is a boundary case: the tier
+      follows from the median of the three raters' own composites (a third rater is then required).
+    - Gates (require_min) apply to the consensus values, as in tier_for.
+    Returns (tier, composite, discovery level or None, discovery value or None).
+    """
+    if len(raters) not in (2, 3):
+        raise DifficultyError(f"{where}: consensus_rule 'mean-sum-v2' takes two primary raters and at most one third")
+    a, b = raters[0]["scores"], raters[1]["scores"]
+    third = raters[2]["scores"] if len(raters) == 3 else None
+    values = {}
+    for f in rubric["factors"]:
+        fid = f["id"]
+        if abs(a[fid] - b[fid]) > 1:
+            if third is None:
+                raise DifficultyError(f"{where}: factor {fid} differs by more than one point ({a[fid]} vs {b[fid]}); "
+                                      "the rule needs a third rater")
+            values[fid] = float(statistics.median([a[fid], b[fid], third[fid]]))
+        else:
+            values[fid] = (a[fid] + b[fid]) / 2
+    total = sum(f["weight"] * values[f["id"]] for f in rubric["factors"] if f.get("axis") != "discovery")
+    tiers = rubric["tiers"]
+    boundary = any(t["max_score"] < total < t["max_score"] + 1 for t in tiers[:-1])
+    if boundary:
+        if third is None:
+            raise DifficultyError(f"{where}: composite {total} lies between two tiers; the rule needs a third rater")
+        decided = statistics.median([composite(rubric, r["scores"]) for r in raters])
+        index = next(i for i, t in enumerate(tiers) if decided <= t["max_score"])
+    else:
+        index = next(i for i, t in enumerate(tiers) if total <= t["max_score"])
+    while index > 0 and any(values[f] < m for f, m in (tiers[index].get("require_min") or {}).items()):
+        index -= 1
+    level, discovery = None, None
+    discovery_factors = [f for f in rubric["factors"] if f.get("axis") == "discovery"]
+    if discovery_factors:
+        discovery = sum(f["weight"] * values[f["id"]] for f in discovery_factors)
+        level = next(v["name"] for v in rubric["discovery_levels"] if discovery <= v["max_score"])
+    return tiers[index]["name"], total, level, discovery
+
+
 def tier_for(rubric, scores):
     """Tier from the composite score; a tier whose gate fails demotes the task to the tier below."""
     total = composite(rubric, scores)
@@ -315,17 +364,26 @@ def validate_ratings(ratings, rubric, rubric_sha, where="ratings"):
             raise DifficultyError(f"{w}: duplicate rater ids")
         if entry["set"] == "confirmatory" and len(raters) < 2:
             raise DifficultyError(f"{w}: a confirmatory task needs at least two independent raters")
-        consensus = entry.get("consensus")
-        _check_scores(rubric, consensus, f"{w}: consensus")
-        for factor_id, value in consensus.items():
-            given = [r["scores"][factor_id] for r in raters]
-            if not min(given) <= value <= max(given):
-                raise DifficultyError(f"{w}: consensus {factor_id} = {value} is outside the raters' range {given}")
-        computed, total = tier_for(rubric, consensus)
+        rule = entry.get("consensus_rule", "integer")
+        if rule not in CONSENSUS_RULES:
+            raise DifficultyError(f"{w}: consensus_rule must be one of {CONSENSUS_RULES}")
+        if rule == "integer":
+            consensus = entry.get("consensus")
+            _check_scores(rubric, consensus, f"{w}: consensus")
+            for factor_id, value in consensus.items():
+                given = [r["scores"][factor_id] for r in raters]
+                if not min(given) <= value <= max(given):
+                    raise DifficultyError(f"{w}: consensus {factor_id} = {value} is outside the raters' range {given}")
+            computed, total = tier_for(rubric, consensus)
+            level, discovery_score = discovery_for(rubric, consensus)
+        else:
+            if "consensus" in entry:
+                raise DifficultyError(f"{w}: consensus_rule {rule!r} computes the consensus from the raters; "
+                                      "a stated consensus is not accepted")
+            computed, total, level, discovery_score = consensus_mean_sum_v2(rubric, raters, w)
         if entry.get("tier") != computed:
             raise DifficultyError(f"{w}: stated tier {entry.get('tier')!r} but the rubric gives {computed!r} "
                                   f"(score {total}); tiers are computed, never overridden")
-        level, discovery_score = discovery_for(rubric, consensus)
         if "discovery" in entry and entry["discovery"] != level:
             raise DifficultyError(f"{w}: stated discovery level {entry['discovery']!r} but the rubric gives "
                                   f"{level!r}; levels are computed, never overridden")
