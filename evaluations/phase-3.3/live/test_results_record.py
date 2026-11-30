@@ -486,15 +486,16 @@ class ResultsRecordTests(unittest.TestCase):
         # other: anything but an unfollowed symlink).
         import pack_evidence
         files = sorted(files, key=lambda e: e["path"])
-        run = RUNS[("NEW-03", "control")]
-        required = pack_evidence.required([run])
+        runs = sorted(RUNS.values())  # the store's sealed schedule is the 6-run pilot schedule
+        required = pack_evidence.required(runs, "pilot")
         paths = {e["path"] for e in files}
         write(os.path.join(self.store, "evidence-manifest.json"), json.dumps(
             {"schema": 2, "status": "incomplete", "files": files, "required": required,
              "missing": [r for r in required if r not in paths],
              "problems": [{"path": e["path"], "problem": e["problem"]} for e in files if e["problem"] is not None
                           and (e["path"] in required or e["problem"] != "symlink (not followed)")],
-             "token_shaped_files": 0, "created_utc": "2026-12-01T10:00:00Z", "run_id": run}))
+             "token_shaped_files": 0, "created_utc": "2026-12-01T10:00:00Z", "run_id": None,
+             "kind": "pilot", "run_ids": runs}))
 
     def test_a_placeholder_the_evidence_manifest_did_not_archive_is_a_sandbox_failure(self):
         run, other = RUNS[("NEW-03", "control")], RUNS[("NEW-02", "control")]
@@ -583,14 +584,16 @@ class ResultsRecordTests(unittest.TestCase):
         archive = os.path.join(self.store, "capture.tar.gz")
         real = []
         for args in ((operator, RUNS[("NEW-03", "control")], archive),
-                     (operator, sorted(RUNS.values()), archive, "smoke"),
+                     (operator, sorted(RUNS.values())[:2], archive, "smoke"),
                      (operator, sorted(RUNS.values()), archive, "pilot"),
-                     (os.path.join(self.store, "absent"), RUNS[("NEW-03", "control")], archive)):
+                     (os.path.join(self.store, "absent"), sorted(RUNS.values()), archive, "pilot")):
             code, manifest = pack_evidence.pack(*args)
             self.assertNotEqual(code, 1)
             real.append(manifest)
         self.assertEqual(real[-1]["status"], "no-evidence")
-        for manifest in real:  # what pack_evidence.py really writes passes
+        for manifest in real:  # what pack_evidence.py really writes has the right shape, in every mode
+            self.assertIsNone(rr.manifest_shape_error(manifest))
+        for manifest in real[2:]:  # and, for this store's 6-run pilot schedule, passes the whole build
             write(os.path.join(self.store, "evidence-manifest.json"), json.dumps(manifest))
             self.build()
         base = real[0]
@@ -657,8 +660,7 @@ class ResultsRecordTests(unittest.TestCase):
                     write(os.path.join(operator, "captures", r, rel), "{}")
         _, complete = pack_evidence.pack(operator, runs, os.path.join(self.store, "c.tar.gz"), "smoke")
         self.assertEqual(complete["status"], "complete")
-        write(os.path.join(self.store, "evidence-manifest.json"), json.dumps(complete))
-        self.build()  # a real complete smoke manifest passes
+        self.assertIsNone(rr.manifest_shape_error(complete))  # a real complete smoke manifest has the right shape
         top = list(pack_evidence.REQUIRED_TOP)
         truncated = dict(complete, required=top,
                          files=[e for e in complete["files"] if e["path"] in top])  # GPT: smoke, only the top files
@@ -668,9 +670,28 @@ class ResultsRecordTests(unittest.TestCase):
         entry.pop("size"); entry.pop("sha256"); entry["problem"] = "unreadable"  # GPT: a problem not in problems
         for i, manifest in enumerate([truncated, dict(absent, required=[]), unreported,
                                       dict(complete, run_ids=list(reversed(runs)))]):
-            write(os.path.join(self.store, "evidence-manifest.json"), json.dumps(manifest))
-            with self.assertRaisesRegex(ValueError, "evidence-manifest.json", msg=i):
+            self.assertIsNotNone(rr.manifest_shape_error(manifest), msg=i)
+
+    def test_the_manifest_must_name_exactly_the_runs_of_the_sealed_schedule(self):
+        # Final GPT review of 0a1d11b: a smoke or pilot manifest could name fewer runs than the dispatch had and pass
+        # as complete. The store's sealed schedule (already verified by build) is the authority for which runs.
+        import pack_evidence
+        operator = os.path.join(self.store, "operator")
+        shutil.copytree(os.path.join(self.store, "captures"), os.path.join(operator, "captures"))
+        every = sorted(RUNS.values())
+        _, full = pack_evidence.pack(operator, every, os.path.join(self.store, "f.tgz"), "pilot")
+        write(os.path.join(self.store, "evidence-manifest.json"), json.dumps(full))
+        self.build()  # all six scheduled runs: passes
+        for i, runs in enumerate((every[:1], every[:5], every[:2])):
+            kind = "smoke" if len(runs) == 2 else "pilot"
+            _, short = pack_evidence.pack(operator, runs, os.path.join(self.store, "s.tgz"), kind)
+            self.assertIsNone(rr.manifest_shape_error(short), msg=i)  # self-consistent on its own
+            write(os.path.join(self.store, "evidence-manifest.json"), json.dumps(short))
+            with self.assertRaisesRegex(ValueError, "the runs of the sealed schedule", msg=i):
                 self.build()
+        bad_id = dict(full, run_ids=every[:5] + ["r-XYZ"])
+        self.assertIsNotNone(rr.manifest_shape_error(bad_id))  # the packager's run-ID format
+
 
     def test_cli(self):
         out = os.path.join(self.store, "results.json")

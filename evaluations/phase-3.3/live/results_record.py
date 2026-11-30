@@ -211,6 +211,7 @@ def _finding_names(findings, kind):
     return [str(n) for n in value] if isinstance(value, list) else []
 
 
+RUN_ID = re.compile(r"^r-[0-9a-f]{10}$")  # as pack_evidence.main and the schedule write it
 MANIFEST = "evidence-manifest.json"  # pack_evidence.py writes it at the archive root: STORE/ after extraction
 MANIFEST_KINDS = {"symlink (not followed)": "symlink", "not a regular file": "special"}  # pack_evidence.py problems
 
@@ -273,7 +274,8 @@ def manifest_shape_error(data):
     kind = data.get("kind", "probe")
     runs = data["run_ids"] if "kind" in data else [data["run_id"]]
     if kind == "probe" and not isinstance(data["run_id"], str) or kind != "probe" and data["run_id"] is not None \
-            or not runs or len(runs) != len(set(runs)):
+            or not runs or len(runs) != len(set(runs)) \
+            or not all(isinstance(r, str) and RUN_ID.match(r) for r in runs):  # the packager's own run-ID format
         return "run_id or run_ids does not fit the manifest's kind"
     if data["required"] != pack_evidence.required(runs, kind):
         return "required is not what pack_evidence.required() gives for this manifest's kind and runs"
@@ -305,7 +307,7 @@ def manifest_shape_error(data):
     return None
 
 
-def packed_placeholders(store):
+def packed_placeholders(store, scheduled_runs=None):
     """{run_id: {placeholder: kind}} for each placeholder that pack_evidence.py recorded with a problem in
     STORE/evidence-manifest.json (entry path captures/<run>/project-final/<name>, problem not null), so it was not
     archived cleanly: "symlink (not followed)" gives "symlink", "not a regular file" gives "special", any other problem
@@ -323,6 +325,13 @@ def packed_placeholders(store):
     problem = manifest_shape_error(data)
     if problem:
         raise ValueError(f"{MANIFEST} in the store is not what pack_evidence.py writes: {problem}")
+    # Completeness (final GPT review of 0a1d11b): the manifest must name exactly the runs of the store's sealed schedule,
+    # which build() has already verified. A manifest for fewer runs is self-consistent but describes less than the
+    # dispatch did. The schedule, not a table of run counts, is the authority (Stage 1 dispatch sizes are H4's to set).
+    if scheduled_runs is not None:
+        named = data["run_ids"] if "kind" in data else [data["run_id"]]
+        if sorted(named) != sorted(scheduled_runs):
+            raise ValueError(f"{MANIFEST} in the store does not name exactly the runs of the sealed schedule")
     out = {}
     for entry in data["files"]:
         parts = entry["path"].split("/")
@@ -659,7 +668,7 @@ def build(store, schedule_path, bundle_path=None, environ=None):
     runs = schedule.get("runs") if isinstance(schedule, dict) else None
     if not isinstance(runs, list) or not runs:
         raise ValueError("the schedule has no runs")
-    records, packed = [], packed_placeholders(store)
+    records, packed = [], packed_placeholders(store, [r.get("run_id") for r in runs])
     for r in sorted(runs, key=lambda r: r.get("order", 0)):
         run_id = r.get("run_id")
         if not isinstance(run_id, str) or not re.match(r"^r-[0-9a-f]{10}$", run_id):
