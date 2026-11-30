@@ -1,0 +1,341 @@
+"""Tests for stage1_inputs.py: real per-run artifacts -> the Stage 1 resolver's attempts (STAGE1-RECORD.md §1, §7).
+
+Synthetic stores only, laid out as the harness writes them: no model, no network, no credential, no private task
+material. The end-to-end cases go store -> results_record.build -> stage1_inputs.build -> stage1_record.resolve."""
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+LIVE = os.path.dirname(os.path.abspath(__file__))
+HARNESS = os.path.join(LIVE, "..", "..", "phase-3.2", "harness")
+sys.path.insert(0, LIVE)
+sys.path.insert(0, HARNESS)
+import aqd_common  # noqa: E402
+import results_record as rr  # noqa: E402
+import schedule  # noqa: E402
+import score_run  # noqa: E402
+import stage1_inputs as si  # noqa: E402
+import stage1_record as s1  # noqa: E402
+
+MODEL = "anthropic/test-model#medium"  # a placeholder reference; parse_model checks the shape only
+IMAGE = {"ImageOS": "ubuntu24", "ImageVersion": "20261124.1.0"}
+SUBJECT = "c0de" * 16
+SKILL_TEXT = "\n".join(aqd_common.SKILL_SENTINELS)
+
+
+def write(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as h:
+        h.write(data if isinstance(data, str) else json.dumps(data))
+
+
+def hidden_score(task, fraction=1.0, flags=None, evaluation="valid"):
+    """A hidden-score.json as score_run.py writes it (4 hidden checks, 2 baseline); the outcome is under primary."""
+    report = {"schema_version": score_run.SCORE_SCHEMA_VERSION, "kind": score_run.SCORE_KIND, "task": task,
+              "evaluation_status": evaluation, "invalid_reasons": [], "primary": None}
+    if evaluation != "valid":
+        report["invalid_reasons"] = ["evaluator error: x"]
+        return report
+    passed = int(round(fraction * 4))
+    report.update({"inventory_sha256": "cd" * 32, "review_subject_sha256": SUBJECT, "review_flags": flags or {},
+                   "requires_review": bool(flags), "hidden_checks": {f"H{i:02d}": "pass" if i <= passed else "fail"
+                                                                     for i in range(1, 5)},
+                   "hidden_passed": passed, "hidden_total": 4, "baseline_outcomes": {"b1": "pass", "b2": "pass"},
+                   "baseline_passed": 2, "baseline_total": 2, "baseline_all_pass": True,
+                   "primary": {"hidden_pass_fraction": round(passed / 4, 6), "fully_correct": passed == 4}})
+    return report
+
+
+def transcript(group):
+    events = [{"type": "system", "subtype": "init"}]
+    if group == "treatment":
+        events += [{"type": "assistant", "message": {"content": [
+                       {"type": "tool_use", "id": "s", "name": "Skill", "input": {"skill": "aqd:code-discipline"}}]}},
+                   {"type": "user", "message": {"content": [
+                       {"type": "tool_result", "tool_use_id": "s", "content": SKILL_TEXT}]}}]
+    events.append({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "e", "name": "Edit", "input": {"file_path": "a.py"}}]}})
+    return "".join(json.dumps(e) + "\n" for e in events)
+
+
+class Store:
+    """One dispatch: a sealed schedule, the captures the launcher and scorer write, and its encrypted bundle."""
+
+    def __init__(self, root, name, tasks, seed, scores):
+        self.root, self.scores = os.path.join(root, name), scores
+        self.schedule = schedule.make_schedule(seed, [MODEL], tasks, 2, counterbalance=True)
+        self.schedule_path = os.path.join(self.root, "sealed", "schedule.json")
+        write(self.schedule_path, json.dumps(self.schedule, indent=2))
+        self.bundle = os.path.join(root, f"aqd-{name}.tar.gz.gpg")
+        with open(self.bundle, "wb") as h:
+            h.write(b"\x8c\x0d\x04\x09\x03\x02" + name.encode())  # an OpenPGP symmetric-key packet header
+        for run in self.schedule["runs"]:
+            self.make(run)
+
+    def run(self, task, rep, group):
+        return next(r for r in self.schedule["runs"]
+                    if (r["task"], r["repetition"], r["group"]) == (task, rep, group))
+
+    def cap(self, run):
+        return os.path.join(self.root, "captures", run["run_id"])
+
+    def make(self, run, fraction=1.0, extra=(), flags=None, verdict="not required", hidden=True, **over):
+        cap, group = self.cap(run), run["group"]
+        status = {"valid": True, "model_ok": True, "invalid_reasons": [], "timed_out": False, "duration_seconds": 600,
+                  "activation": "AVAILABLE" if group == "treatment" else "NOT_APPLICABLE",
+                  "tokens": {"input": 10, "output": 500, "cache_read": 0, "cache_write": 0},
+                  "workspace_findings": {"unexpected": sorted(rr.PLACEHOLDERS) + list(extra)}}
+        status.update(over.pop("status", {}))
+        write(os.path.join(cap, "run-status.json"), status)
+        write(os.path.join(cap, "export-checks.json"),
+              {"group": group, "invoked": group == "treatment", "skill_text_loaded": group == "treatment",
+               "tool_counts": {"Edit": 2}})
+        write(os.path.join(cap, "run-record.json"), {"run_id": run["run_id"], "timeout_seconds": 2700,
+                                                     **over.pop("record", {})})
+        for name in rr.PLACEHOLDERS:
+            write(os.path.join(cap, "project-final", name), "")
+        write(os.path.join(cap, "driver", "transcript.ndjson"), transcript(group))
+        path = os.path.join(cap, "hidden-score.json")
+        if hidden:
+            write(path, hidden_score(run["task"], fraction, flags))
+        elif os.path.exists(path):
+            os.remove(path)
+        write(os.path.join(self.scores, run["blind_id"], "score.json"),
+              {"blind_id": run["blind_id"], "task": run["task"], "tamper_review": verdict,
+               "tamper_review_subject": SUBJECT, "scorer_id": "scorer-1" if verdict == "none" else ""})
+
+    def results(self, bundle=True, environ=None):
+        """results_record.py on this store; returns the path of the written record."""
+        data = rr.build(self.root, self.schedule_path, self.bundle if bundle else None,
+                        environ=IMAGE if environ is None else environ)
+        path = self.root + "-results.json"
+        write(path, data)
+        return path
+
+    def stage1_runs(self):
+        return [{"run_id": r["run_id"], "block": f"{os.path.basename(self.root)}-{r['block']}", "task": r["task"],
+                 "tier": "hard", "group": r["group"], "kind": "paired", "repetition": r["repetition"]}
+                for r in self.schedule["runs"]]
+
+
+class Stage1InputsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.scores = os.path.join(self.tmp, "scores")
+        os.makedirs(self.scores)
+        self.a = Store(self.tmp, "store-a", ["H1"], "a1" * 16, self.scores)
+        self.b = Store(self.tmp, "store-b", ["H6"], "b2" * 16, self.scores)
+
+    def inputs(self):
+        return si.build([(self.a.results(), self.a.root), (self.b.results(), self.b.root)], self.scores)
+
+    def resolve(self, attempts, reviews=None):
+        runs = self.a.stage1_runs() + self.b.stage1_runs()
+        return s1.resolve({"runs": runs}, attempts, {r["block"]: {"state": "completed"} for r in runs}, reviews)
+
+    def slot(self, record, store, task, rep, group):
+        run_id = store.run(task, rep, group)["run_id"]
+        return next(x for x in record["slots"] if x["resolving_attempt"] == run_id)
+
+    def attempt(self, record, store, task, rep, group):
+        run_id = store.run(task, rep, group)["run_id"]
+        return next(x for x in record["attempts"] if x["run_id"] == run_id)
+
+    # ------------------------------------------------------------------ end to end
+    def test_end_to_end_dispositions(self):
+        a, b = self.a, self.b
+        a.make(a.run("H1", 1, "control"), fraction=0.5)  # wrong code; its score.json still holds the template
+        a.make(a.run("H1", 1, "treatment"), flags={"x.py": ["sys.modules"]}, verdict="none")  # reviewed, counts
+        a.make(a.run("H1", 2, "treatment"), extra=["notes.md"])  # H1: an unexpected file, a secondary outcome
+        b.make(b.run("H6", 1, "control"))
+        write(os.path.join(b.cap(b.run("H6", 1, "control")), "project-final", "package.json"), "{}")  # decision 7
+        b.make(b.run("H6", 2, "control"), flags={"x.py": ["conftest"]}, verdict="REQUIRED: none|suspected|confirmed")
+        b.make(b.run("H6", 2, "treatment"), hidden=False)  # valid run, never scored
+        record = self.resolve(self.inputs())
+
+        c = self.slot(record, a, "H1", 1, "control")
+        self.assertEqual((c["disposition"], c["cause"], c["fully_correct"], c["hidden_pass_fraction"]),
+                         ("scored", "wrong_code", False, 0.5))
+        t = self.slot(record, a, "H1", 1, "treatment")
+        self.assertEqual((t["disposition"], t["fully_correct"], t["strictly_correct"], t["hidden_pass_fraction"]),
+                         ("scored", True, True, 1.0))  # lifted from score_run.py's `primary`
+        self.assertEqual(self.slot(record, a, "H1", 2, "treatment")["disposition"], "scored")
+        self.assertEqual(self.attempt(record, a, "H1", 2, "treatment")["unexpected_files"], ["notes.md"])
+
+        self.assertEqual(self.slot(record, b, "H6", 1, "control")["cause"], "sandbox_failure")
+        self.assertEqual(self.slot(record, b, "H6", 1, "treatment")["cause"], "block_invalidated:sandbox_failure")
+        self.assertEqual(record["blocks"]["store-b-" + str(b.run("H6", 1, "control")["block"])],
+                         "infrastructure_invalid")
+        self.assertIs(record["stop_required"], True)
+        self.assertEqual(record["stop"]["run_ids"], [b.run("H6", 1, "control")["run_id"]])
+        finding = record["stop"]["cases"][0]["placeholder_findings"][0]
+        self.assertEqual((finding["name"], finding["size"], finding["sha256"]),
+                         ("package.json", 2, hashlib.sha256(b"{}").hexdigest()))
+
+        self.assertEqual(self.slot(record, b, "H6", 2, "control")["cause"], "review_pending")
+        self.assertEqual(self.slot(record, b, "H6", 2, "treatment")["cause"], "score_missing")
+
+        arm = record["summary"]["per_arm"]
+        self.assertEqual((arm["treatment"]["counted"], arm["treatment"]["fully_correct"]), (2, 2))
+        self.assertEqual(arm["treatment"]["unexpected_files"]["by_name"], {"notes.md": 1})
+        self.assertEqual((arm["treatment"]["loaded"], arm["treatment"]["loaded_before_first_edit"]), (2, 2))
+        self.assertEqual((arm["control"]["counted"], arm["control"]["fully_correct"]), (2, 1))
+
+        # H6: both dispatches, their encrypted-bundle hashes and the runner image.
+        self.assertEqual([d["bundle_sha256"] for d in record["dispatches"]],
+                         [rr._sha256_file(s.bundle) for s in (a, b)])
+        self.assertEqual(record["dispatches"][0]["runner_image"], {"os": "ubuntu24", "version": "20261124.1.0"})
+        self.assertEqual(sorted(record["dispatches"][0]["run_ids"]), sorted(r["run_id"] for r in a.schedule["runs"]))
+        with open(a.schedule_path, "rb") as h:
+            self.assertEqual(record["dispatches"][0]["schedule_sha256"], hashlib.sha256(h.read()).hexdigest())
+        self.assertIs(record["retention_complete"], True)
+
+        # A recorded review clears the STOP; the block stays infrastructure-invalid.
+        failed = b.run("H6", 1, "control")["run_id"]
+        record = self.resolve(self.inputs(), {failed: {"placeholders": ["package.json"], "reviewer": "owner",
+                                                       "reviewed_utc": "2026-12-01", "conclusion": "reviewed"}})
+        self.assertIs(record["stop_required"], False)
+        self.assertEqual(self.slot(record, b, "H6", 1, "control")["cause"], "sandbox_failure")
+
+    def test_missing_artifacts_fail_closed(self):
+        a = self.a
+        shutil.rmtree(a.cap(a.run("H1", 1, "control")))  # no capture at all
+        a.make(a.run("H1", 2, "control"))
+        write(os.path.join(a.cap(a.run("H1", 2, "control")), "hidden-score.json"),
+              hidden_score("H1", evaluation="invalid"))
+        os.remove(os.path.join(a.cap(a.run("H1", 2, "treatment")), "driver", "transcript.ndjson"))
+        shutil.rmtree(os.path.join(self.scores, a.run("H1", 2, "treatment")["blind_id"]))  # no score.json: unflagged
+        attempts = self.inputs()
+        self.assertEqual(attempts[a.run("H1", 2, "treatment")["run_id"]]["invocation"], {"missing": True})
+        record = self.resolve(attempts)
+        self.assertEqual(self.slot(record, a, "H1", 1, "control")["cause"], "no_record")
+        self.assertEqual(self.slot(record, a, "H1", 2, "control")["cause"], "evaluation_invalid")
+        t = self.slot(record, a, "H1", 2, "treatment")
+        self.assertEqual((t["disposition"], t["fully_correct"]), ("scored", True))
+        self.assertIsNone(self.attempt(record, a, "H1", 2, "treatment")["before_first_edit"])
+
+    def test_a_dry_run_or_unrecorded_timeout_is_refused_and_an_early_stop_is_not(self):
+        a = self.a
+        a.make(a.run("H1", 1, "control"), record={"timeout_seconds": 60})
+        with self.assertRaisesRegex(s1.ContractError, "pre-registered 2700"):
+            self.inputs()
+        a.make(a.run("H1", 1, "control"))
+        os.remove(os.path.join(a.cap(a.run("H1", 1, "control")), "run-record.json"))
+        with self.assertRaisesRegex(s1.ContractError, "pre-registered 2700"):
+            self.inputs()  # a valid run without run-record.json
+        a.make(a.run("H1", 1, "control"), status={"valid": False,
+                                                  "invalid_reasons": ["launcher stopped at step 'build-home'"]})
+        os.remove(os.path.join(a.cap(a.run("H1", 1, "control")), "run-record.json"))
+        record = self.resolve(self.inputs())
+        self.assertEqual(self.slot(record, a, "H1", 1, "control")["cause"], "launcher_stopped")
+
+    # ------------------------------------------------------------------ derived from the code that writes the fields
+    def test_the_score_is_lifted_from_the_scorers_primary_block(self):
+        lifted = si.lift_score(hidden_score("H1", 0.75, flags={"a.py": ["x"]}))
+        self.assertEqual(lifted, {"evaluation_status": "valid", "fully_correct": False, "hidden_pass_fraction": 0.75,
+                                  "requires_review": True, "review_subject_sha256": SUBJECT,
+                                  "inventory_sha256": "cd" * 32})
+        self.assertEqual(si.lift_score(hidden_score("H1", evaluation="invalid"))["fully_correct"], None)
+        with open(os.path.join(HARNESS, "score_run.py"), encoding="utf-8") as h:
+            source = h.read()
+        self.assertIn('report["primary"] = {\n        "hidden_pass_fraction"', source)
+        for key in si.SCORE_FIELDS:
+            self.assertIn(f'"{key}"', source)
+
+    def test_the_review_reads_blind_packets_template_as_no_verdict(self):
+        with open(os.path.join(HARNESS, "blind_packet.py"), encoding="utf-8") as h:
+            source = h.read()
+        for template in si.UNREVIEWED_TEMPLATES:
+            self.assertIn(f'"{template}"', source)
+            self.assertIsNone(si.review_entry({"tamper_review": template})["tamper_review"])
+        for verdict in ("none", "suspected", "confirmed", "maybe"):
+            self.assertEqual(si.review_entry({"tamper_review": verdict})["tamper_review"], verdict)
+
+    def test_the_recorded_keys_are_what_results_record_writes(self):
+        data = rr.build(self.a.root, self.a.schedule_path)
+        for rec in data["runs"]:
+            self.assertEqual(set(rec), set(si.RECORDED_KEYS))
+        self.assertEqual(data["schema"], "aqd-phase-3.3-run-results-v2")
+
+    # ------------------------------------------------------------------ refusals: nothing is written
+    def refuse(self, message, dispatches=None):
+        dispatches = dispatches or [(self.a.results(), self.a.root), (self.b.results(), self.b.root)]
+        with self.assertRaisesRegex(s1.ContractError, message):
+            si.build(dispatches, self.scores)
+        out = os.path.join(self.tmp, "attempts.json")
+        argv = sum((["--dispatch", r, s] for r, s in dispatches), []) + ["--scores", self.scores, "--out", out]
+        self.assertEqual(si.main(argv), 2)
+        self.assertFalse(os.path.exists(out))
+
+    def test_results_records_that_stage1_cannot_use_are_refused(self):
+        path = self.a.results()
+        with open(path) as h:
+            data = json.load(h)
+        write(path, dict(data, schema="aqd-phase-3.3-run-results-v1"))
+        self.refuse("schema", [(path, self.a.root)])
+        self.refuse("ENCRYPTED bundle", [(self.a.results(bundle=False), self.a.root)])
+        self.refuse("not written from the store", [(self.a.results(), self.b.root)])
+        self.refuse("two dispatches", [(self.a.results(), self.a.root), (self.a.results(), self.a.root)])
+        write(path, dict(data, runs=data["runs"][1:]))
+        self.refuse("exactly the store's scheduled runs", [(path, self.a.root)])
+        entry = dict(data["runs"][0])
+        del entry["placeholders_not_empty"]
+        write(path, dict(data, runs=[entry] + data["runs"][1:]))
+        self.refuse("lacks", [(path, self.a.root)])
+        write(path, dict(data, runner_image="ubuntu24"))
+        self.refuse("runner_image", [(path, self.a.root)])
+
+    def test_scores_that_analyze_would_refuse_are_refused(self):
+        run = self.a.run("H1", 1, "treatment")
+        bad = hidden_score("H1")
+        bad["primary"]["fully_correct"] = False
+        write(os.path.join(self.a.cap(run), "hidden-score.json"), bad)
+        self.refuse("fully_correct does not match")
+        write(os.path.join(self.a.cap(run), "hidden-score.json"), hidden_score("H6"))
+        self.refuse("is for H6")
+        write(os.path.join(self.a.cap(run), "hidden-score.json"), dict(hidden_score("H1"), inventory_sha256="99" * 32))
+        self.refuse("different inventory")
+        write(os.path.join(self.a.cap(run), "hidden-score.json"), "{not json")
+        self.refuse("unreadable or malformed")
+
+    def test_review_files_that_analyze_would_refuse_are_refused(self):
+        run = self.a.run("H1", 1, "treatment")
+        write(os.path.join(self.scores, run["blind_id"], "score.json"), {"blind_id": "b-00000000"})
+        self.refuse("does not match its directory")
+        self.a.make(run)
+        write(os.path.join(self.scores, "b-ffffffff", "score.json"), {"blind_id": "b-ffffffff"})
+        self.refuse("not a scheduled blind id")
+        shutil.rmtree(self.scores)
+        self.refuse("not a directory")
+
+    # ------------------------------------------------------------------ command line, adapter then resolver
+    def test_cli_end_to_end(self):
+        out = os.path.join(self.tmp, "attempts.json")
+        argv = ["--dispatch", self.a.results(), self.a.root, "--dispatch", self.b.results(), self.b.root,
+                "--scores", self.scores, "--out", out]
+        proc = subprocess.run([sys.executable, "-I", si.__file__] + argv, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        runs = self.a.stage1_runs() + self.b.stage1_runs()
+        paths = {"s": {"runs": runs}, "b": {r["block"]: {"state": "completed"} for r in runs}}
+        for name, data in paths.items():
+            paths[name] = os.path.join(self.tmp, name + ".json")
+            write(paths[name], data)
+        record = os.path.join(self.tmp, "record.json")
+        proc = subprocess.run([sys.executable, "-I", s1.__file__, "--schedule", paths["s"], "--attempts", out,
+                               "--blocks", paths["b"], "--out", record], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with open(record) as h:
+            data = json.load(h)
+        self.assertEqual((data["schema"], data["stop_required"]), ("aqd-phase-3.3-stage1-record-v2", False))
+        self.assertTrue(all(x["disposition"] == "scored" for x in data["slots"]))
+        self.assertEqual(len(data["slots"]), 8)
+
+
+if __name__ == "__main__":
+    unittest.main()

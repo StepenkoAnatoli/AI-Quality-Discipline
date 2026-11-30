@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Stage 1 per-run record and slot resolution (contract v1, STAGE1-RECORD.md). Offline, no model, no network.
+"""Stage 1 per-run record and slot resolution (contract v2, STAGE1-RECORD.md). Offline, no model, no network.
 
     python3 -I stage1_record.py --schedule SEALED_STAGE1_SCHEDULE.json --attempts ATTEMPTS.json \
-        --blocks BLOCK_EVENTS.json --out STAGE1-RECORD.json
+        --blocks BLOCK_EVENTS.json --out STAGE1-RECORD.json [--sandbox-reviews SANDBOX_REVIEWS.json]
+
+ATTEMPTS.json is written by stage1_inputs.py from the real per-run artifacts.
 
 Review 2026-11-26, finding 3. Turns what the harness and the scorer recorded about every run attempt into one
 disposition per scheduled slot, under the rules of STAGE1-RECORD.md, fixed before any Stage 1 run:
@@ -24,16 +26,27 @@ disposition per scheduled slot, under the rules of STAGE1-RECORD.md, fixed befor
   * the infrastructure-invalid rate counts every attempt that started or was cancelled, original and replacement,
     in numerator and denominator; runs never started, or cut, because of STOP are counted separately.
 
+Amendment A1 (2026-11-30, contract v2; STAGE1-RECORD.md §7):
+  * a run whose timeout is not the pre-registered 2700 s is refused, as in analyze.py: a dry-run record is never
+    Stage 1 evidence (null only for a run the launcher stopped before it wrote run-record.json);
+  * owner decision 7 (G3-GAP-CHECK.md §6): a non-empty placeholder means a sandbox failure. The attempt is
+    infrastructure (`sandbox_failure`), so its block attempt is infrastructure-invalid, and `stop_required` holds
+    until a recorded review names the run and its placeholders. A review clears the STOP, never the invalidity;
+  * unexpected files (H1) are carried per attempt and reported per arm, as a secondary outcome;
+  * each attempt carries its dispatch's schedule and encrypted-bundle SHA-256 and runner image (H6), and the record
+    lists the dispatches.
+
 The output holds treatment results, so under STAGE0-SOLO.md §2.5 it is produced only at analysis time; task
 authors see only the control-only calibration feedback. Exit 0 when written, 2 when refused (an input breaks the
 contract; no partial record is written).
 """
 import argparse
 import json
+import re
 import sys
 
-SCHEMA = "aqd-phase-3.3-stage1-record-v1"
-CONTRACT = "STAGE1-RECORD.md v1"
+SCHEMA = "aqd-phase-3.3-stage1-record-v2"
+CONTRACT = "STAGE1-RECORD.md v2"
 GROUPS = ("control", "treatment")
 KINDS = ("paired", "calibration")
 TIERS = ("easy", "medium", "hard")
@@ -47,10 +60,55 @@ VERDICTS = (None, "none", "suspected", "confirmed")  # score.json tamper_review 
 STOP_RULE = {"hard_control_runs": 8, "stop_if_successes_at_least": 7}  # DESIGN.md §6
 INFRA_LIMIT = 0.10  # DESIGN.md §6; STAGE0-SOLO.md D4
 COUNTED = ("counted", "agent")
+TIMEOUT_SECONDS = 2700  # pre-registered (lib.sh, cc_adapter.PRE_REGISTERED_TIMEOUT_SECONDS); analyze.py refuses others
+SHA256 = re.compile(r"^[0-9a-f]{64}$")
+STOP_REASON = ("owner decision 7 (G3-GAP-CHECK.md §6): a non-empty placeholder means a sandbox failure; the block is "
+               "infrastructure-invalid and STOP holds until the case is reviewed")
 
 
 class ContractError(ValueError):
     """An input does not follow the contract; nothing is resolved."""
+
+
+def check_timeout(run_id, results):
+    """Refuse a recorded run whose timeout is not the pre-registered 2700 s (analyze.py; dry runs are never evidence).
+
+    Null (or absent) is accepted only for an invalid run the launcher stopped before it wrote run-record.json."""
+    if not isinstance(results, dict) or results.get("recorded") is not True:
+        return
+    timeout = results.get("timeout_seconds")
+    if timeout == TIMEOUT_SECONDS and isinstance(timeout, int) and not isinstance(timeout, bool):
+        return
+    reasons = results.get("invalid_reasons")
+    stopped_early = results.get("valid") is False and isinstance(reasons, list) and \
+        any(isinstance(x, str) and LAUNCHER_MARK in x for x in reasons)
+    if timeout is None and stopped_early:
+        return
+    raise ContractError(f"{run_id}: timeout {timeout!r} s is not the pre-registered {TIMEOUT_SECONDS} s "
+                        "(dry-run records are never evidence)")
+
+
+def sandbox_failed(results):
+    """Owner decision 7: a recorded run whose placeholders_not_empty is not an empty list of names is a sandbox
+    failure. Absent or malformed counts as failed: the protection cannot be shown to have held (fail closed)."""
+    if not isinstance(results, dict) or results.get("recorded") is not True:
+        return False
+    names = results.get("placeholders_not_empty")
+    return not (isinstance(names, list) and all(isinstance(x, str) for x in names)) or bool(names)
+
+
+def _dispatch(run_id, entry):
+    """(schedule_sha256, bundle_sha256, runner_image) of the dispatch that produced an attempt, or None if absent."""
+    d = entry.get("dispatch") if isinstance(entry, dict) else None
+    if d is None:
+        return None
+    image = d.get("runner_image") if isinstance(d, dict) else None
+    if not isinstance(d, dict) or not all(isinstance(d.get(k), str) and SHA256.match(d[k])
+                                          for k in ("schedule_sha256", "bundle_sha256")) \
+            or not (image is None or (isinstance(image, dict) and set(image) == {"os", "version"}
+                                      and all(v is None or isinstance(v, str) for v in image.values()))):
+        raise ContractError(f"{run_id}: dispatch must carry schedule_sha256, bundle_sha256 and runner_image")
+    return d["schedule_sha256"], d["bundle_sha256"], image
 
 
 def _bool(value):
@@ -159,6 +217,8 @@ def run_cause(run, results, score, review):
         return "infrastructure", "no_record"
     if any(results.get(k) != run[k] for k in ("run_id", "task", "group")):
         return "infrastructure", "arm_mismatch"  # a record filed under another run, task or arm
+    if sandbox_failed(results):
+        return "infrastructure", "sandbox_failure"  # owner decision 7: neither run of the block can be trusted
     valid = _bool(results.get("valid"))
     reasons = results.get("invalid_reasons")
     if valid is None or not isinstance(reasons, list) or not all(isinstance(x, str) for x in reasons):
@@ -216,12 +276,21 @@ def _attempt(run, entry, state, block_cause):
     rec.update(_outcome(results, score, cls, cause))
     inv = entry.get("invocation") if isinstance(entry.get("invocation"), dict) else {}
     res = results if isinstance(results, dict) else {}
+    dispatch = _dispatch(run["run_id"], entry)
     rec.update(
         invoked=res.get("invoked"), loaded=res.get("loaded"),
         before_first_named_edit=inv.get("before_first_named_edit"), shell_before_load=inv.get("shell_before_load"),
         before_first_edit=inv.get("before_first_edit"),
         total_tokens=res.get("total_tokens"), tokens_missing_reason=res.get("tokens_missing_reason"),
-        duration_seconds=res.get("duration_seconds"))
+        duration_seconds=res.get("duration_seconds"),
+        # H1 (amendment A1): unexpected files, a secondary outcome; names and counts only, never contents.
+        unexpected_files=res.get("unexpected_files"), unexpected_file_count=res.get("unexpected_file_count"),
+        placeholders_not_empty=res.get("placeholders_not_empty"),
+        placeholder_findings=res.get("placeholder_findings"),
+        sandbox_failure=sandbox_failed(results), timeout_seconds=res.get("timeout_seconds"),
+        # H6 (amendment A1): the dispatch this attempt came from.
+        schedule_sha256=dispatch[0] if dispatch else None, bundle_sha256=dispatch[1] if dispatch else None,
+        runner_image=dispatch[2] if dispatch else None)
     return rec
 
 
@@ -244,8 +313,13 @@ def _resolve_block(members, attempts, event):
     if state == "cancelled" or infra:
         # D4: the whole block attempt goes, both runs, even one that finished. A block cut by STOP is "stopped":
         # not counted and outside the infrastructure rate, like a block STOP kept from starting.
-        stopped = state == "cancelled" and cause == "stop"
-        trigger = cause if state == "cancelled" else "block_invalidated:" + infra[0]["cause"]
+        # A sandbox failure makes the block infrastructure-invalid even when STOP cut it (owner decision 7).
+        sandbox = any(r["sandbox_failure"] for r in recs)
+        stopped = state == "cancelled" and cause == "stop" and not sandbox
+        if state == "cancelled" and not (cause == "stop" and sandbox):
+            trigger = cause
+        else:
+            trigger = "block_invalidated:" + next(r for r in recs if r["class"] == "infrastructure")["cause"]
         for r in recs:
             if r["class"] != "infrastructure" or state == "cancelled":
                 # Kept for the sensitivity analysis that includes failed original blocks (finding 13).
@@ -257,7 +331,48 @@ def _resolve_block(members, attempts, event):
     return recs, "resolved"
 
 
-def resolve(schedule, attempts, block_events):
+def _dispatches(attempt_out):
+    """The dispatches behind the attempts (H6), keyed by their encrypted bundle: one bundle, one dispatch."""
+    out = {}
+    for a in attempt_out.values():
+        if a["bundle_sha256"] is None:
+            continue
+        d = out.setdefault(a["bundle_sha256"], {"bundle_sha256": a["bundle_sha256"],
+                                                "schedule_sha256": a["schedule_sha256"],
+                                                "runner_image": a["runner_image"], "run_ids": []})
+        if (d["schedule_sha256"], d["runner_image"]) != (a["schedule_sha256"], a["runner_image"]):
+            raise ContractError(f"bundle {a['bundle_sha256'][:12]} is recorded with two schedules or runner images")
+        d["run_ids"].append(a["run_id"])
+    return sorted(out.values(), key=lambda d: d["run_ids"][0])
+
+
+def _sandbox_stop(attempt_out, reviews):
+    """Owner decision 7: STOP holds while any sandbox failure lacks a recorded review that names its run and its
+    placeholders exactly. A review never changes a disposition."""
+    reviews = {} if reviews is None else reviews
+    if not isinstance(reviews, dict):
+        raise ContractError("sandbox reviews must be an object keyed by run_id")
+    failed = {a["run_id"]: a for a in attempt_out.values() if a["sandbox_failure"]}
+    stray = sorted(set(reviews) - set(failed))
+    if stray:
+        raise ContractError(f"sandbox reviews for runs without a sandbox failure: {stray[:3]}")
+    cases = []
+    for run_id, a in sorted(failed.items()):
+        review = reviews.get(run_id)
+        if review is not None:
+            if not isinstance(review, dict) or not all(_str(review.get(k)) and review[k].strip()
+                                                       for k in ("reviewer", "reviewed_utc", "conclusion")):
+                raise ContractError(f"{run_id}: a sandbox review needs reviewer, reviewed_utc and conclusion")
+            if "placeholders" not in review or review["placeholders"] != a["placeholders_not_empty"]:
+                raise ContractError(f"{run_id}: the sandbox review does not name the run's placeholders")
+        cases.append({"run_id": run_id, "block": a["block"], "placeholders_not_empty": a["placeholders_not_empty"],
+                      "placeholder_findings": a["placeholder_findings"], "reviewed": review is not None,
+                      "review": review})
+    open_ = [c["run_id"] for c in cases if not c["reviewed"]]
+    return {"required": bool(open_), "reason": STOP_REASON if open_ else None, "run_ids": open_, "cases": cases}
+
+
+def resolve(schedule, attempts, block_events, sandbox_reviews=None):
     blocks = _schedule_runs(schedule)
     if not isinstance(attempts, dict) or not isinstance(block_events, dict):
         raise ContractError("attempts and block events must be objects keyed by run_id and block")
@@ -265,6 +380,8 @@ def resolve(schedule, attempts, block_events):
     stray = sorted(set(attempts) - known_runs) + sorted(set(block_events) - set(blocks))
     if stray:
         raise ContractError(f"records for runs or blocks not in the schedule: {stray[:3]}")
+    for run_id, entry in sorted(attempts.items()):
+        check_timeout(run_id, entry.get("results") if isinstance(entry, dict) else None)
     replacement = _replacements(blocks)
     block_out, attempt_out = {}, {}
     for block, members in blocks.items():
@@ -298,8 +415,28 @@ def resolve(schedule, attempts, block_events):
                 "fully_correct": last["fully_correct"] if counted else None,
                 "strictly_correct": last["strictly_correct"] if counted else None,
                 "hidden_pass_fraction": last["hidden_pass_fraction"] if counted else None})
-    return {"schema": SCHEMA, "contract": CONTRACT, "slots": slots, "attempts": list(attempt_out.values()),
+    stop = _sandbox_stop(attempt_out, sandbox_reviews)
+    dispatches = _dispatches(attempt_out)
+    recorded = [r for r, e in attempts.items() if isinstance(e, dict) and isinstance(e.get("results"), dict)
+                and e["results"].get("recorded") is True]
+    return {"schema": SCHEMA, "contract": CONTRACT, "stop_required": stop["required"], "stop": stop,
+            "dispatches": dispatches,
+            # H6: every recorded attempt names the encrypted bundle and the schedule of its dispatch.
+            "retention_complete": all(attempt_out[r]["bundle_sha256"] is not None for r in recorded),
+            "slots": slots, "attempts": list(attempt_out.values()),
             "blocks": block_out, "summary": summarize(slots, attempt_out)}
+
+
+def _unexpected(final):
+    known = [a for a in final if isinstance(a["unexpected_file_count"], int)
+             and not isinstance(a["unexpected_file_count"], bool) and isinstance(a["unexpected_files"], list)]
+    names = {}
+    for a in known:
+        for name in a["unexpected_files"]:
+            names[str(name)] = names.get(str(name), 0) + 1
+    return {"runs_with_unexpected_files": sum(a["unexpected_file_count"] > 0 for a in known),
+            "files": sum(a["unexpected_file_count"] for a in known), "runs_recorded": len(known),
+            "runs_not_recorded": len(final) - len(known), "by_name": dict(sorted(names.items()))}
 
 
 def summarize(slots, attempts):
@@ -325,7 +462,10 @@ def summarize(slots, attempts):
             "token_records_missing": sum(x["total_tokens"] is None for x in final),
             "invocation_denominator": len(final),
             "invoked": sum(x["invoked"] is True for x in final), "loaded": sum(x["loaded"] is True for x in final),
-            "loaded_before_first_edit": sum(x["before_first_edit"] is True for x in final)}
+            "loaded_before_first_edit": sum(x["before_first_edit"] is True for x in final),
+            # H1 (amendment A1), secondary outcome over the same attempts: runs that left unexpected files, how
+            # many files, and by name; runs whose count is not recorded are counted apart, never as zero.
+            "unexpected_files": _unexpected(final)}
     hard = [x for x in slots if x["tier"] == "hard" and x["group"] == "control"]
     succ = sum(x["fully_correct"] is True for x in hard)
     open_ = sum(not x["counted"] for x in hard)
@@ -335,6 +475,7 @@ def summarize(slots, attempts):
         "infrastructure_invalid_rate": rate, "infrastructure_limit_exceeded": rate is not None and rate > INFRA_LIMIT,
         "not_run_after_stop": sum(a["class"] == "not_run" for a in attempts.values()),
         "cut_by_stop": sum(a["class"] == "stopped" for a in attempts.values()),
+        "sandbox_failures": sum(a["sandbox_failure"] for a in attempts.values()),
         "per_arm": per_arm,
         "hard_control_stop_rule": {
             "rule": STOP_RULE, "slots": len(hard), "successes": succ, "not_counted": open_,
@@ -349,10 +490,14 @@ def main(argv=None):
     p.add_argument("--attempts", required=True)
     p.add_argument("--blocks", required=True)
     p.add_argument("--out", required=True)
+    p.add_argument("--sandbox-reviews", help="recorded reviews of sandbox failures, keyed by run_id (decision 7)")
     args = p.parse_args(argv)
     try:
         loaded = []
-        for path in (args.schedule, args.attempts, args.blocks):
+        for path in (args.schedule, args.attempts, args.blocks, args.sandbox_reviews):
+            if path is None:
+                loaded.append(None)
+                continue
             with open(path, encoding="utf-8") as h:
                 loaded.append(json.load(h))
         result = resolve(*loaded)
@@ -368,6 +513,9 @@ def main(argv=None):
     s = result["summary"]
     print(f"[stage1] {len(result['slots'])} slots, {s['attempts_started_or_cancelled']} attempts, "
           f"{s['infrastructure_invalid_attempts']} infrastructure-invalid; written to {args.out}")
+    if result["stop_required"]:
+        print(f"[stage1] STOP: sandbox failure in {len(result['stop']['run_ids'])} run(s) not yet reviewed "
+              "(owner decision 7); see stop.cases", file=sys.stderr)
     return 0
 
 

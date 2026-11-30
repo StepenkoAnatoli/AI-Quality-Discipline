@@ -54,6 +54,16 @@ def done():
     return {"state": "completed"}
 
 
+def stamp_v2(entry):
+    """Amendment A1 (contract v2): results_record.py v2 writes the run's timeout and its non-empty placeholders into
+    every recorded entry; stamp the clean values, as it would for a run with an intact sandbox."""
+    res = entry.get("results") if isinstance(entry, dict) else None
+    if isinstance(res, dict) and res.get("recorded") is True:
+        res.setdefault("timeout_seconds", 2700)
+        res.setdefault("placeholders_not_empty", [])
+    return entry
+
+
 class Stage1RecordTests(unittest.TestCase):
     def resolve(self, runs, attempts, blocks, stamp=True):
         # results_record.py writes run_id, task and group into each entry; stamp them as it would.
@@ -64,6 +74,7 @@ class Stage1RecordTests(unittest.TestCase):
                 if isinstance(res, dict) and run_id in by_id:
                     for k in ("run_id", "task", "group"):
                         res.setdefault(k, by_id[run_id][k])
+                stamp_v2(entry)
         return s1.resolve({"runs": runs}, attempts, blocks)
 
     def slot(self, result, name):
@@ -233,7 +244,7 @@ class Stage1RecordTests(unittest.TestCase):
     def test_cli_writes_a_versioned_record_or_refuses(self):
         with tempfile.TemporaryDirectory() as d:
             paths = {}
-            for name, data in (("s", {"runs": pair("b1")}), ("a", {"b1-c": ok(), "b1-t": ok()}),
+            for name, data in (("s", {"runs": pair("b1")}), ("a", {"b1-c": stamp_v2(ok()), "b1-t": stamp_v2(ok())}),
                                ("b", {"b1": done()})):
                 paths[name] = os.path.join(d, name + ".json")
                 with open(paths[name], "w") as h:
@@ -243,7 +254,7 @@ class Stage1RecordTests(unittest.TestCase):
                    "--blocks", paths["b"], "--out", out]
             self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
             with open(out) as h:
-                self.assertEqual(json.load(h)["schema"], "aqd-phase-3.3-stage1-record-v1")
+                self.assertEqual(json.load(h)["schema"], "aqd-phase-3.3-stage1-record-v2")
             with open(paths["b"], "w") as h:
                 json.dump({}, h)
             os.remove(out)
@@ -348,6 +359,213 @@ class Stage1RecordTests(unittest.TestCase):
             self.resolve(pair("b1"), {}, {"b1": done(), "b9": done()})
         with self.assertRaisesRegex(s1.ContractError, "must be strings"):
             self.resolve([dict(x, block=["b1"]) for x in pair("b1")], {}, {})
+
+
+def dispatched(entry, bundle="b0" * 32, schedule="5c" * 32, image=None):
+    entry["dispatch"] = {"schedule_sha256": schedule, "bundle_sha256": bundle, "runner_image": image,
+                         "stop_file": False}
+    return entry
+
+
+class AmendmentA1Tests(unittest.TestCase):
+    """STAGE1-RECORD.md §7, amendment A1 (2026-11-30): timeout guard, owner decision 7, H1 and H6 in the record."""
+    resolve = Stage1RecordTests.resolve
+    slot = Stage1RecordTests.slot
+
+    def stamped(self, runs, run_id, entry, v2=True):
+        """Stamp an entry as results_record.py would, without going through resolve()."""
+        by_id = {r["run_id"]: r for r in runs}
+        for k in ("run_id", "task", "group"):
+            entry["results"].setdefault(k, by_id[run_id][k])
+        return stamp_v2(entry) if v2 else entry
+
+    def attempt(self, r, run_id):
+        return next(a for a in r["attempts"] if a["run_id"] == run_id)
+
+    # --- the timeout guard (INTEGRATION-DRYRUN.md; analyze.py line 251)
+    def test_a_run_whose_timeout_is_not_2700_is_refused(self):
+        for bad in (60, 2699, "2700", True, 2700.0):
+            entry = ok(True)
+            entry["results"]["timeout_seconds"] = bad
+            with self.assertRaisesRegex(s1.ContractError, "pre-registered 2700"):
+                self.resolve(pair("b1"), {"b1-c": entry, "b1-t": ok(True)}, {"b1": done()})
+        # A valid run with no recorded timeout (null, or the field absent) is refused too.
+        entry = ok(True)
+        entry["results"]["timeout_seconds"] = None
+        with self.assertRaisesRegex(s1.ContractError, "pre-registered 2700"):
+            self.resolve(pair("b1"), {"b1-c": entry, "b1-t": ok(True)}, {"b1": done()})
+        runs = pair("b1")
+        entry = self.stamped(runs, "b1-c", ok(True), v2=False)
+        entry["results"]["placeholders_not_empty"] = []
+        with self.assertRaisesRegex(s1.ContractError, "pre-registered 2700"):
+            s1.resolve({"runs": runs}, {"b1-c": entry, "b1-t": self.stamped(runs, "b1-t", ok(True))}, {"b1": done()})
+        # An agent failure is refused as well: a dry-run scope violation must not count as a 0.
+        entry = invalid(SCOPE)
+        entry["results"]["timeout_seconds"] = 120
+        with self.assertRaisesRegex(s1.ContractError, "pre-registered 2700"):
+            self.resolve(pair("b1"), {"b1-c": entry, "b1-t": ok(True)}, {"b1": done()})
+
+    def test_a_null_timeout_is_accepted_only_for_a_run_stopped_before_its_run_record(self):
+        early = invalid("launcher stopped at step 'build-home'")
+        early["results"]["timeout_seconds"] = None
+        r = self.resolve(pair("b1"), {"b1-c": early, "b1-t": ok(True)}, {"b1": done()})
+        self.assertEqual(self.slot(r, "b1:control")["cause"], "launcher_stopped")
+        self.assertEqual(r["blocks"]["b1"], "infrastructure_invalid")
+
+    def test_the_cli_writes_nothing_for_a_dry_run_record(self):
+        with tempfile.TemporaryDirectory() as d:
+            entry = stamp_v2(ok())
+            entry["results"]["timeout_seconds"] = 60
+            paths = {}
+            for name, data in (("s", {"runs": pair("b1")}), ("a", {"b1-c": entry, "b1-t": stamp_v2(ok())}),
+                               ("b", {"b1": done()})):
+                paths[name] = os.path.join(d, name + ".json")
+                with open(paths[name], "w") as h:
+                    json.dump(data, h)
+            out = os.path.join(d, "out.json")
+            proc = subprocess.run([sys.executable, "-I", s1.__file__, "--schedule", paths["s"], "--attempts",
+                                   paths["a"], "--blocks", paths["b"], "--out", out], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("pre-registered 2700", proc.stderr)
+            self.assertFalse(os.path.exists(out))
+
+    # --- owner decision 7: a non-empty placeholder is a sandbox failure
+    def sandbox(self, names=("package.json",)):
+        entry = ok(True)
+        entry["results"]["placeholders_not_empty"] = list(names)
+        entry["results"]["placeholder_findings"] = [{"name": n, "type": "file", "size": 2, "sha256": "ab" * 32}
+                                                    for n in names]
+        return entry
+
+    def test_a_non_empty_placeholder_invalidates_the_block_and_requires_stop(self):
+        r = self.resolve(pair("b1") + pair("b2", rep=2),
+                         {"b1-c": ok(True), "b1-t": self.sandbox(), "b2-c": ok(True), "b2-t": ok(True)},
+                         {"b1": done(), "b2": done()})
+        self.assertEqual(self.slot(r, "b1:treatment")["cause"], "sandbox_failure")
+        self.assertEqual(self.slot(r, "b1:control")["cause"], "block_invalidated:sandbox_failure")
+        self.assertFalse(self.slot(r, "b1:control")["counted"])
+        self.assertEqual(r["blocks"], {"b1": "infrastructure_invalid", "b2": "resolved"})
+        self.assertIs(r["stop_required"], True)
+        self.assertEqual((r["stop"]["run_ids"], r["stop"]["reason"]), (["b1-t"], s1.STOP_REASON))
+        case = r["stop"]["cases"][0]
+        self.assertEqual((case["placeholders_not_empty"], case["placeholder_findings"][0]["size"]), (["package.json"], 2))
+        self.assertEqual(r["summary"]["sandbox_failures"], 1)
+        self.assertEqual(r["summary"]["infrastructure_invalid_attempts"], 2)
+
+    def test_a_recorded_review_clears_the_stop_but_not_the_invalidity(self):
+        runs, attempts = pair("b1"), {"b1-c": ok(True), "b1-t": self.sandbox([".env", "package.json"])}
+        review = {"b1-t": {"placeholders": [".env", "package.json"], "reviewer": "owner",
+                           "reviewed_utc": "2026-12-01T10:00:00Z", "conclusion": "bind mount failed; fixed"}}
+        r = s1.resolve({"runs": runs}, {k: self.stamped(runs, k, v) for k, v in attempts.items()}, {"b1": done()},
+                       review)
+        self.assertIs(r["stop_required"], False)
+        self.assertEqual((r["stop"]["run_ids"], r["stop"]["cases"][0]["reviewed"]), ([], True))
+        self.assertEqual(r["blocks"]["b1"], "infrastructure_invalid")
+        bad = [({"b1-t": dict(review["b1-t"], placeholders=["package.json"])}, "does not name"),
+               ({"b1-t": {k: v for k, v in review["b1-t"].items() if k != "placeholders"}}, "does not name"),
+               ({"b1-t": dict(review["b1-t"], reviewer=" ")}, "needs reviewer"),
+               ({"b1-c": review["b1-t"]}, "without a sandbox failure"), (["b1-t"], "keyed by run_id")]
+        for reviews, message in bad:
+            with self.assertRaisesRegex(s1.ContractError, message):
+                s1.resolve({"runs": runs}, {k: self.stamped(runs, k, v) for k, v in attempts.items()},
+                           {"b1": done()}, reviews)
+
+    def test_an_absent_or_malformed_placeholder_field_fails_closed(self):
+        for value in (None, "package.json", [1], {"a": 1}):
+            entry = ok(True)
+            entry["results"]["placeholders_not_empty"] = value
+            r = self.resolve(pair("b1"), {"b1-c": entry, "b1-t": ok(True)}, {"b1": done()})
+            self.assertEqual(self.slot(r, "b1:control")["cause"], "sandbox_failure", value)
+            self.assertIs(r["stop_required"], True, value)
+        runs = pair("b1")
+        entry = self.stamped(runs, "b1-c", ok(True), v2=False)
+        entry["results"]["timeout_seconds"] = 2700  # the placeholder field is absent
+        r = s1.resolve({"runs": runs}, {"b1-c": entry, "b1-t": self.stamped(runs, "b1-t", ok(True))}, {"b1": done()})
+        self.assertEqual((self.slot(r, "b1:control")["cause"], r["stop_required"]), ("sandbox_failure", True))
+
+    def test_a_sandbox_failure_stops_even_in_a_cancelled_or_stop_cut_block(self):
+        r = self.resolve(pair("b1"), {"b1-c": self.sandbox()}, {"b1": {"state": "cancelled", "cause": "usage_limit"}})
+        self.assertEqual((r["blocks"]["b1"], r["stop_required"]), ("infrastructure_invalid", True))
+        self.assertEqual(self.attempt(r, "b1-c")["outcome_before_block_rule"]["cause"], "sandbox_failure")
+        r = self.resolve(pair("b1"), {"b1-c": self.sandbox()}, {"b1": {"state": "cancelled", "cause": "stop"}})
+        self.assertEqual((r["blocks"]["b1"], r["stop_required"]), ("infrastructure_invalid", True))
+        self.assertEqual(self.slot(r, "b1:treatment")["cause"], "block_invalidated:sandbox_failure")
+        self.assertEqual(r["summary"]["cut_by_stop"], 0)
+
+    # --- H1: unexpected files per attempt and per arm
+    def test_unexpected_files_are_carried_and_reported_per_arm(self):
+        def files(entry, names):
+            entry["results"].update(unexpected_files=names, unexpected_file_count=len(names))
+            return entry
+        r = self.resolve(pair("b1") + pair("b2", rep=2) + pair("b3", rep=3),
+                         {"b1-c": files(ok(True), []), "b1-t": files(ok(True), ["notes.md", "tests/test_x.py"]),
+                          "b2-c": files(ok(False), ["notes.md"]), "b2-t": files(ok(True), ["notes.md"]),
+                          "b3-c": files(ok(True), ["x"]), "b3-t": files(invalid("no export analysed"), ["y"])},
+                         {"b1": done(), "b2": done(), "b3": done()})
+        self.assertEqual(self.attempt(r, "b1-t")["unexpected_files"], ["notes.md", "tests/test_x.py"])
+        arm = r["summary"]["per_arm"]
+        self.assertEqual(arm["treatment"]["unexpected_files"],
+                         {"runs_with_unexpected_files": 2, "files": 3, "runs_recorded": 2, "runs_not_recorded": 0,
+                          "by_name": {"notes.md": 2, "tests/test_x.py": 1}})
+        # b3 is infrastructure-invalid: its runs never count, here either.
+        self.assertEqual(arm["control"]["unexpected_files"]["runs_with_unexpected_files"], 1)
+        r = self.resolve(pair("b1"), {"b1-c": ok(True), "b1-t": ok(True)}, {"b1": done()})
+        self.assertEqual(r["summary"]["per_arm"]["control"]["unexpected_files"]["runs_not_recorded"], 1)
+
+    # --- H6: dispatch hashes and the runner image
+    def test_each_attempt_names_its_dispatch_and_the_record_lists_them(self):
+        image = {"os": "ubuntu24", "version": "20261124.1.0"}
+        r = self.resolve(pair("b1") + pair("b2", rep=2),
+                         {"b1-c": dispatched(ok(True), image=image), "b1-t": dispatched(ok(True), image=image),
+                          "b2-c": dispatched(ok(True), bundle="b1" * 32), "b2-t": dispatched(ok(True), bundle="b1" * 32)},
+                         {"b1": done(), "b2": done()})
+        a = self.attempt(r, "b1-t")
+        self.assertEqual((a["bundle_sha256"], a["schedule_sha256"], a["runner_image"]), ("b0" * 32, "5c" * 32, image))
+        self.assertEqual([(d["bundle_sha256"], d["run_ids"]) for d in r["dispatches"]],
+                         [("b0" * 32, ["b1-c", "b1-t"]), ("b1" * 32, ["b2-c", "b2-t"])])
+        self.assertIs(r["retention_complete"], True)
+        r = self.resolve(pair("b1"), {"b1-c": dispatched(ok(True)), "b1-t": ok(True)}, {"b1": done()})
+        self.assertIs(r["retention_complete"], False)
+
+    def test_malformed_or_inconsistent_dispatches_are_refused(self):
+        for bad in ({"schedule_sha256": "x", "bundle_sha256": "b0" * 32, "runner_image": None},
+                    {"schedule_sha256": "5c" * 32, "bundle_sha256": None, "runner_image": None},
+                    {"schedule_sha256": "5c" * 32, "bundle_sha256": "b0" * 32, "runner_image": "ubuntu24"}, "x"):
+            entry = ok(True)
+            entry["dispatch"] = bad
+            with self.assertRaisesRegex(s1.ContractError, "dispatch must carry"):
+                self.resolve(pair("b1"), {"b1-c": entry, "b1-t": ok(True)}, {"b1": done()})
+        with self.assertRaisesRegex(s1.ContractError, "two schedules"):
+            self.resolve(pair("b1"), {"b1-c": dispatched(ok(True)), "b1-t": dispatched(ok(True), schedule="5d" * 32)},
+                         {"b1": done()})
+
+    def test_the_cli_reads_sandbox_reviews_and_reports_stop(self):
+        with tempfile.TemporaryDirectory() as d:
+            entry = stamp_v2(self.sandbox())
+            entry["results"].update(run_id="b1-c", task="H4", group="control")
+            twin = stamp_v2(ok())
+            twin["results"].update(run_id="b1-t", task="H4", group="treatment")
+            paths = {}
+            for name, data in (("s", {"runs": pair("b1")}), ("a", {"b1-c": entry, "b1-t": twin}),
+                               ("b", {"b1": done()}),
+                               ("r", {"b1-c": {"placeholders": ["package.json"], "reviewer": "owner",
+                                               "reviewed_utc": "2026-12-01", "conclusion": "reviewed"}})):
+                paths[name] = os.path.join(d, name + ".json")
+                with open(paths[name], "w") as h:
+                    json.dump(data, h)
+            out = os.path.join(d, "out.json")
+            cmd = [sys.executable, "-I", s1.__file__, "--schedule", paths["s"], "--attempts", paths["a"],
+                   "--blocks", paths["b"], "--out", out]
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0)
+            self.assertIn("STOP", proc.stderr)
+            with open(out) as h:
+                self.assertIs(json.load(h)["stop_required"], True)
+            proc = subprocess.run(cmd + ["--sandbox-reviews", paths["r"]], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0)
+            self.assertNotIn("STOP", proc.stderr)
+            with open(out) as h:
+                self.assertIs(json.load(h)["stop_required"], False)
 
 
 if __name__ == "__main__":

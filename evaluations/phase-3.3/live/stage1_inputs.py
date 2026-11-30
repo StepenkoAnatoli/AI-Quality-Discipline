@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Per-attempt inputs of the Stage 1 record, built from the real per-run artifacts (STAGE1-RECORD.md §1 and §7).
+Offline, no model, no network. Run on DECRYPTED stores, at analysis time only (the output holds treatment results,
+STAGE0-SOLO.md §2.5).
+
+    python3 -I stage1_inputs.py --dispatch RESULTS.json STORE [--dispatch RESULTS.json STORE ...] \
+        --scores SCORES_DIR --out ATTEMPTS.json
+
+One --dispatch per dispatch: the results record that results_record.py (schema v2) wrote for it, with --bundle set to
+the ENCRYPTED bundle, and the decrypted operator store it describes. The output is the --attempts input of
+stage1_record.py: {run_id: {"results", "score", "review", "invocation", "dispatch"}}.
+
+Where each part comes from, field names taken from the code that writes them:
+  results     the run's entry in the results record, unchanged;
+  score       STORE/captures/<run>/hidden-score.json (score_run.py), checked with analyze.check_hidden_score as
+              analyze.py checks it. score_run.py nests the outcome under `primary`; it is lifted to the top level,
+              where stage1_record.run_cause and _outcome read it: evaluation_status, fully_correct,
+              hidden_pass_fraction, requires_review, review_subject_sha256 (and inventory_sha256). null when the
+              file is absent (a valid run then resolves as `score_missing`);
+  review      SCORES_DIR/<blind_id>/score.json (blind_packet.py's template, filled by the scorer), as analyze.py reads
+              it: tamper_review, tamper_review_subject, scorer_id. The two placeholder strings blind_packet.py writes
+              before anyone has reviewed ("not required", "REQUIRED: ...") mean "no verdict recorded" and become
+              null, which is how analyze.review_resolution treats them; any other value is kept, so an unknown verdict
+              stays unattributed. null when the file is absent;
+  invocation  inspect_invocation.inspect_run on the run's transcript (load timing), with disagrees_with_harness
+              against the results record; {"missing": true} without a transcript;
+  dispatch    schedule_sha256, bundle_sha256, runner_image and stop_file of the results record (H6).
+
+Fail closed. Refused, nothing written (exit 2): a results record that is not schema v2, has no 64-hex schedule or
+ENCRYPTED-bundle hash, or does not match the store's sealed schedule; a run listed twice or missing from its record;
+a recorded entry without a field results_record.py writes; a timeout other than the pre-registered 2700 s
+(stage1_record.check_timeout); a hidden-score.json or score.json that analyze.py would refuse (malformed, for another
+task, a different inventory for the same task, a blind_id other than its directory); a score directory no scheduled
+run owns; a missing --scores directory. Everything else is passed on for stage1_record.py to classify, where missing
+or malformed values are unattributed or infrastructure, never counted.
+"""
+import argparse
+import hashlib
+import json
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, "..", "..", "phase-3.2", "harness"))
+import analyze  # noqa: E402
+import inspect_invocation  # noqa: E402
+import results_record  # noqa: E402
+import stage1_record  # noqa: E402
+
+ContractError = stage1_record.ContractError
+# blind_packet.py's score.json template before a verdict is recorded (analyze.py: not a verdict).
+UNREVIEWED_TEMPLATES = ("not required", "REQUIRED: none|suspected|confirmed")
+# Every key results_record.record_run writes for a recorded run (schema v2).
+RECORDED_KEYS = ("run_id", "task", "group", "recorded", "missing_files", "valid", "invalid_reasons", "scope_violation",
+                 "model_ok", "timed_out", "activation", "arm_matches", "invoked", "loaded", "tool_calls",
+                 "tool_counts", "tokens", "total_prompt_tokens", "total_tokens", "tokens_missing_reason",
+                 "duration_seconds", "unexpected_files", "unexpected_file_count", "placeholders_excluded",
+                 "placeholders_not_empty", "placeholder_findings", "timeout_seconds", "symlink_findings",
+                 "special_findings")
+SCORE_FIELDS = ("evaluation_status", "requires_review", "review_subject_sha256", "inventory_sha256")
+REVIEW_FIELDS = ("tamper_review", "tamper_review_subject", "scorer_id")
+
+
+def _load(path, what):
+    try:
+        with open(path, encoding="utf-8") as h:
+            data = json.load(h)
+    except (OSError, ValueError) as exc:
+        raise ContractError(f"{what} {path} is unreadable or malformed ({type(exc).__name__})")
+    if not isinstance(data, dict):
+        raise ContractError(f"{what} {path} is not a JSON object")
+    return data
+
+
+def _sha(value):
+    return isinstance(value, str) and stage1_record.SHA256.match(value) is not None
+
+
+def lift_score(hidden):
+    """The hidden-score summary at the top level, where stage1_record reads it (score_run.py nests it under primary)."""
+    primary = hidden.get("primary") if isinstance(hidden.get("primary"), dict) else {}
+    out = {k: hidden.get(k) for k in SCORE_FIELDS}
+    out.update(fully_correct=primary.get("fully_correct"), hidden_pass_fraction=primary.get("hidden_pass_fraction"))
+    return out
+
+
+def review_entry(score):
+    """The tamper verdict as analyze.review_resolution reads it, with blind_packet.py's unfilled template as null."""
+    out = {k: score.get(k) for k in REVIEW_FIELDS}
+    if out["tamper_review"] in UNREVIEWED_TEMPLATES:
+        out["tamper_review"] = None
+    return out
+
+
+def _dispatch_info(results, store, path):
+    if results.get("schema") != results_record.SCHEMA:
+        raise ContractError(f"{path}: results record schema {results.get('schema')!r}, need {results_record.SCHEMA}")
+    if not _sha(results.get("schedule_sha256")) or not _sha(results.get("bundle_sha256")):
+        raise ContractError(f"{path}: Stage 1 needs the schedule hash and the ENCRYPTED bundle hash (results_record.py "
+                            "--bundle)")
+    image = results.get("runner_image")
+    if not (image is None or (isinstance(image, dict) and set(image) == {"os", "version"})):
+        raise ContractError(f"{path}: runner_image is malformed")
+    try:
+        with open(os.path.join(store, "sealed", "schedule.json"), "rb") as h:
+            raw = h.read()
+    except OSError:
+        raise ContractError(f"{store}: no sealed/schedule.json")
+    if hashlib.sha256(raw).hexdigest() != results["schedule_sha256"]:
+        raise ContractError(f"{path} was not written from the store {store} (sealed schedule differs)")
+    try:
+        sealed = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        raise ContractError(f"{store}: sealed/schedule.json is malformed")
+    runs = sealed.get("runs") if isinstance(sealed, dict) else None
+    if not isinstance(runs, list) or not all(isinstance(r, dict) for r in runs):
+        raise ContractError(f"{store}: the sealed schedule has no runs")
+    dispatch = {"schedule_sha256": results["schedule_sha256"], "bundle_sha256": results["bundle_sha256"],
+                "runner_image": image, "stop_file": results.get("stop_file") is True}
+    return dispatch, {r.get("run_id"): r for r in runs}
+
+
+def build(dispatches, scores_dir):
+    """dispatches: [(results record path, store path)]. Returns the attempts object for stage1_record.resolve."""
+    if not os.path.isdir(scores_dir):
+        raise ContractError(f"--scores {scores_dir} is not a directory")
+    attempts, blind_ids, inventories = {}, set(), {}
+    for path, store in dispatches:
+        results = _load(path, "results record")
+        dispatch, sealed = _dispatch_info(results, store, path)
+        entries = results.get("runs")
+        if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+            raise ContractError(f"{path}: runs is not a list of objects")
+        if sorted(str(e.get("run_id")) for e in entries) != sorted(str(r) for r in sealed):
+            raise ContractError(f"{path}: the record does not list exactly the store's scheduled runs")
+        for res in entries:
+            run_id = res["run_id"]
+            run = sealed[run_id]
+            if run_id in attempts:
+                raise ContractError(f"{run_id} appears in two dispatches")
+            if res.get("recorded") is True:
+                lacking = [k for k in RECORDED_KEYS if k not in res]
+                if lacking:
+                    raise ContractError(f"{run_id}: the results entry lacks {lacking[:3]} (not results_record.py v2)")
+            stage1_record.check_timeout(run_id, res)
+            cap = os.path.join(store, "captures", run_id)
+            score = None
+            hidden_path = os.path.join(cap, "hidden-score.json")
+            if os.path.exists(hidden_path):
+                hidden = _load(hidden_path, "hidden score")
+                try:
+                    analyze.check_hidden_score(hidden, run.get("task"), run_id)
+                except analyze.AnalysisError as exc:
+                    raise ContractError(str(exc))
+                if hidden["evaluation_status"] == "valid":
+                    signature = (hidden["inventory_sha256"], tuple(sorted(hidden["hidden_checks"])),
+                                 tuple(sorted(hidden["baseline_outcomes"])))
+                    if inventories.setdefault(run.get("task"), signature) != signature:
+                        raise ContractError(f"{run_id}: evaluated against a different inventory than other "
+                                            f"{run.get('task')} runs")
+                score = lift_score(hidden)
+            review, blind = None, run.get("blind_id")
+            if not isinstance(blind, str) or not blind or blind in blind_ids:
+                raise ContractError(f"{run_id}: missing or duplicate blind_id in the sealed schedule")
+            blind_ids.add(blind)
+            score_path = os.path.join(scores_dir, blind, "score.json")
+            if os.path.exists(score_path):
+                filled = _load(score_path, "score file")
+                if filled.get("blind_id") != blind:
+                    raise ContractError(f"{score_path}: blind_id {filled.get('blind_id')!r} does not match its "
+                                        "directory")
+                review = review_entry(filled)
+            invocation = inspect_invocation.inspect_run(cap) if res.get("recorded") is True else {"missing": True}
+            if not invocation.get("missing"):
+                invocation["disagrees_with_harness"] = (res.get("invoked") is not invocation["called"]
+                                                        or res.get("loaded") is not invocation["loaded"])
+            attempts[run_id] = {"results": res, "score": score, "review": review, "invocation": invocation,
+                                "dispatch": dispatch}
+    for name in sorted(os.listdir(scores_dir)):
+        if name not in blind_ids and os.path.exists(os.path.join(scores_dir, name, "score.json")):
+            raise ContractError(f"score directory {name} is not a scheduled blind id of these dispatches")
+    return attempts
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--dispatch", nargs=2, action="append", required=True, metavar=("RESULTS_JSON", "STORE"))
+    p.add_argument("--scores", required=True)
+    p.add_argument("--out", required=True)
+    args = p.parse_args(argv)
+    try:
+        attempts = build([tuple(d) for d in args.dispatch], args.scores)
+    except (OSError, ValueError) as exc:
+        print(f"[stage1-inputs] refused: {exc}", file=sys.stderr)
+        return 2
+    except (TypeError, KeyError, AttributeError) as exc:  # malformed shapes the checks above did not foresee
+        print(f"[stage1-inputs] refused: malformed input ({type(exc).__name__})", file=sys.stderr)
+        return 2
+    with open(args.out, "w", encoding="utf-8") as h:
+        json.dump(attempts, h, indent=2, sort_keys=True)
+        h.write("\n")
+    print(f"[stage1-inputs] {len(attempts)} attempts from {len(args.dispatch)} dispatch(es); written to {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

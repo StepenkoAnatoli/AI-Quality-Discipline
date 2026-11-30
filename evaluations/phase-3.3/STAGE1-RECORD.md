@@ -1,5 +1,7 @@
 # Stage 1 per-run record and slot resolution: contract v1 (draft, 2026-11-26)
 
+**Amended 2026-11-30 (amendment A1, §7): contract v2, record schema `aqd-phase-3.3-stage1-record-v2`.** Sections 1–6 are v1 as fixed before any run; §7 lists every change, each with its source.
+
 **Status:**
 - **A proposal, to be ratified at the G3 freeze** (`STAGE0-PLAN.md` §5). It answers finding 3 of the external review (`REVIEW-2026-11-26.md`).
 - **Implemented and unit-rehearsed offline:** `live/stage1_record.py`, tested by `live/test_stage1_record.py`. The tests use synthetic records only: no model, no network, no private task material.
@@ -126,3 +128,73 @@ It also showed that 11 of 13 rules it broke on purpose still passed the tests. A
 - **Rerun rule:** the run-level infrastructure causes cancelling the whole block goes beyond D4's wording ("a usage limit, rate limit or service outage"). It is proposed because it keeps the handling symmetric, as D4 intends. The owner ratifies or narrows it. **Ratified as written by the owner on 2026-11-30** (`G3-GAP-CHECK.md` §6, decision 4).
 - **`schedule.py`:** it records reruns per slot (`replaces_slot`). H3/H4 must add `replaces_block`, and `analyze.py` must read slots through this resolver, or prove it gives the same result.
 - **The H4 mock rehearsal:** it must produce real attempt and block-event files for each case in §5 and resolve them with this tool.
+
+## 7. Amendment A1 (2026-11-30): contract v2
+
+**Why:** the harness items H1 and H6 and the timeout guard (`G3-GAP-CHECK.md` §1 and §5 step 2), and owner decision 7 of 2026-11-30 (`G3-GAP-CHECK.md` §6). No Stage 1 run exists, so no outcome is known. The v1 rules of §1–§6 are unchanged except where this section says so.
+
+**Contract and schemas:**
+- `CONTRACT = "STAGE1-RECORD.md v2"`;
+- the record's schema is `aqd-phase-3.3-stage1-record-v2`;
+- the results record (`results_record.py`) is `aqd-phase-3.3-run-results-v2`.
+
+Every v1 field keeps its name and meaning.
+
+**A1.1 Inputs are built by a tested adapter.** `live/stage1_inputs.py` builds the attempts of §1 from the real per-run artifacts of each dispatch: the results record (`results_record.py`, with `--bundle` set to the encrypted bundle), the decrypted store, and the scorers' `score.json` files.
+- `score` is the scorer's `hidden-score.json`, checked as `analyze.py` checks it. `score_run.py` writes `fully_correct` and `hidden_pass_fraction` under `primary`; the adapter lifts them to the top level, where the resolver reads them.
+- `review` is the `score.json` that `analyze.py` reads. The two placeholder strings that `blind_packet.py` writes before a verdict is recorded (`"not required"`, `"REQUIRED: none|suspected|confirmed"`) mean "no verdict", as in `analyze.py`.
+- `invocation` is `inspect_invocation.inspect_run` on the run's transcript.
+- Each attempt also carries its `dispatch`: `schedule_sha256`, `bundle_sha256`, `runner_image` and `stop_file` from its results record.
+- **Refused, nothing written:**
+  - a results record that is not v2, lacks the encrypted bundle's hash, or does not match its store;
+  - a recorded entry without a field `results_record.py` writes;
+  - a score or review file that `analyze.py` would refuse;
+  - a score directory no scheduled run owns.
+
+**A1.2 The timeout guard.**
+- **The rule:** a recorded run whose `timeout_seconds` is not exactly the pre-registered 2700 is refused (`ContractError`, no record written), whatever its validity. This is the guard `analyze.py` applies, so a dry-run record can never become Stage 1 evidence.
+- **The source:** the value comes from the launcher's `run-record.json`.
+- **The one exception:** null is accepted for an invalid run whose reasons include "launcher stopped at step". The launcher stops some runs before it writes `run-record.json`, and such a run is infrastructure and never counts.
+
+**A1.3 A non-empty placeholder is a sandbox failure.** Owner decision 7, verbatim: "A non-empty placeholder means a sandbox failure: the block becomes infrastructure-invalid, and an automatic STOP holds until the case is reviewed."
+- **The attempt:** a recorded attempt whose `placeholders_not_empty` is not an empty list is infrastructure, with cause `sandbox_failure`.
+  - An absent or malformed field counts the same way (fail closed).
+  - By rule §3.1 its whole block attempt is infrastructure-invalid, even when STOP cut the block.
+- **The STOP:** the record carries `stop_required` and `stop` (`required`, `reason`, `run_ids`, `cases`).
+  - Each case keeps the run's placeholder names.
+  - From `results_record.py`, each case also keeps each file's type, size and SHA-256, never its content.
+- **Only a recorded review clears the STOP.** A review is an entry in `--sandbox-reviews`, keyed by the run.
+  - It must name exactly the run's placeholders and state `reviewer`, `reviewed_utc` and `conclusion`.
+  - A review never changes a disposition: the block stays infrastructure-invalid.
+  - A review for a run without a sandbox failure, or one that does not match, is refused.
+- **Limit:** this record is made at analysis time. Halting the next block during the runs is the launcher's job (H4), which must apply the same rule.
+
+**A1.4 Unexpected files (H1; `DESIGN.md` §5 item 2, §7 secondary outcome).**
+- **Per attempt:** `unexpected_files`, `unexpected_file_count`, `placeholders_not_empty` and `placeholder_findings`.
+- **Per arm,** over the attempts that resolve counted slots, `unexpected_files` reports:
+  - runs with any unexpected file;
+  - the number of files;
+  - the count by name;
+  - runs whose count was not recorded, which are never read as zero.
+
+**A1.5 Retention (H6).**
+- **Per attempt:** its dispatch's `schedule_sha256`, `bundle_sha256` and `runner_image`.
+- **The record** lists `dispatches`, one per encrypted bundle, with its run IDs. One bundle recorded with two schedules or two runner images is refused.
+- **`retention_complete`** is true only when every recorded attempt names its bundle.
+- **Encrypted file only:** `results_record.py` hashes only the encrypted file. A `--bundle` whose name does not end in `.gpg`, or that starts like a gzip or tar archive, is refused.
+- **The runner image:**
+  - `runner_image` is `{os, version}` from the runner's `ImageOS` and `ImageVersion`, or null when the environment does not provide them;
+  - it is recorded only if `results_record.py` runs on the runner itself, and H4 decides where that happens.
+
+**A1.6 Other fields:**
+- each attempt also carries `timeout_seconds` and `sandbox_failure`;
+- the summary adds `sandbox_failures`.
+
+**Tests:**
+- `live/test_stage1_record.py` has 11 new cases.
+- `live/test_stage1_inputs.py` (10 cases) covers the adapter. It includes an end-to-end case: synthetic stores → `results_record.build` → `stage1_inputs.build` → `stage1_record.resolve`, with the expected dispositions.
+- `live/test_results_record.py` has 4 new cases.
+- **The v1 rehearsal cases are unchanged,** except for two things:
+  - their helper now stamps the two fields a v2 results record always holds (`timeout_seconds` 2700, `placeholders_not_empty` empty);
+  - the command-line case expects schema v2.
+- **18 of the new rules were broken on purpose, one at a time.** Each break made at least one test fail.
