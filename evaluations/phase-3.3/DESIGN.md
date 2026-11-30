@@ -143,7 +143,9 @@ Construction rules for every task:
 
 ## 5. Conditions and controls
 
-Reused unchanged from Phase 3.2 (SPECIFICATION.md §2, §4, §6; `.github/workflows/phase3-ab-run.yml` on main): per-condition OS users, fresh HOME per run, skill only in treatment via API attachment with activation verified from the export, byte-identical prompts and workspaces, the same pinned model, variant, OpenCode version, tools and permissions, network limited to the provider API, a 45-minute limit, a sealed random order per block, hidden tests decoded only after both runs, Docker-sandboxed fail-closed scoring, at most one pre-registered infrastructure rerun per slot, and no rerun for wrong code.
+**Amended 2026-11-30 (owner: "open code is over and we no longer use it"):** Phase 3.3 runs on the native Claude Code CLI, not OpenCode. The skill is offered to the treatment through `--plugin-dir` and invocation is recorded (`STAGE0-PLAN.md` F1, D1 (a) availability), instead of the Phase 3.2 API attachment. The CLI version and binary SHA-256 are pinned in the workflow and recorded in the freeze (§9 item 3).
+
+Reused unchanged from Phase 3.2 (SPECIFICATION.md §2, §4, §6; `.github/workflows/phase3-ab-run.yml` on main), except for the agent runtime: per-condition OS users, fresh HOME per run, byte-identical prompts and workspaces, the same pinned model, variant, agent CLI version, tools and permissions, network limited to the provider API, a 45-minute limit, a sealed random order per block, hidden tests decoded only after both runs, Docker-sandboxed fail-closed scoring, at most one pre-registered infrastructure rerun per slot, and no rerun for wrong code.
 
 Required harness changes. These are not implemented here, because they change the semantics of run validity, which must stay fixed for the historical Phase 3.2 records. Each needs its own version and tests:
 
@@ -328,12 +330,14 @@ Before the first Stage 2 run, and recorded in one commit:
 
 1. Rubric, ratings (two raters, `prospective`), task projects, prompts and the plan with `status: "frozen"` and `inference_sets: ["confirmatory"]`. The plan pins the rubric and every rating file by SHA-256, and `difficulty.py` refuses any mismatch.
 2. Private: hidden tests, inventories, references, alternative designs, mutants and the oracle source map, with their hashes recorded in the private key.
-3. Skill SHA-256, model ID and variant, OpenCode version, sandbox image digest.
+3. Skill SHA-256, model ID and variant, the Claude Code CLI version and its SHA-256, sandbox image digest.
 4. Thresholds (§7, including `min_discriminating_share`), the plan's `purpose` (and, for "confirmation", its recorded power), stop rules (§6), the seeded schedule created with `--counterbalance`, and the S/D variant draw (§4).
 
 An evaluator defect found later is fixed in a new oracle version. Both scores are kept and the re-score is reported separately (the NEW-04 precedent). Re-scoring both arms is required, and the decision is made blind to the arm.
 
 ## 10. Budget estimate (not approved)
+
+*Amended 2026-11-30: Phase 3.3 runs on the owner's Claude subscription with usage credits off (`STAGE0-PLAN.md` F4; `G3-GAP-CHECK.md` §6), so these dollar figures from Phase 3.2's API billing are historical. The binding limit is plan usage; a run that hits it is an infrastructure failure (`STAGE0-SOLO.md` D4).*
 
 Observed: $0.25–$0.68 per run on the medium-rated Phase 3.2 tasks, with treatment 13–36% more expensive than control. Assumed per control run: easy $0.30, medium $0.60, hard $1.50 (multi-module, longer sessions; uncertain by 2× either way). Treatment ×1.4.
 
@@ -357,7 +361,7 @@ No paid invocation without written approval of model, run count and cap. GitHub 
 - **Ceiling or floor:** made explicit by the discriminating-task rule and the ceiling-dominated share rule. Both apply to each side of an interaction.
 - **Oracle over-strictness:** an alternative correct design must pass before freezing (R09).
 - **Benchmark overfitting of the skill:** a revised skill (§12) is evaluated only on tasks it was not developed on.
-- **Prompt leakage:** prompts are public by design (R11). Hidden checks, references and the oracle source map are private.
+- **Prompt leakage:** prompts are public by design (R11). *Amended 2026-11-30 (owner): the Phase 3.3 prompts and projects stay private until the runs that use them are complete, then are published with the results (`G3-GAP-CHECK.md` §6).* Hidden checks, references and the oracle source map are private.
 - **Scorer drift and post-unblinding edits:** oracle changes only by a new version with a separate re-score (§9).
 
 ## 12. Follow-up: skill revision and checker tool (only after Stage 2)

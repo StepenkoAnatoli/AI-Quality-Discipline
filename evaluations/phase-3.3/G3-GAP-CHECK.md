@@ -90,3 +90,24 @@ The names H1–H6 below are the **harness items** of `STAGE0-PLAN.md` §4, not t
 6. **The freeze record and the frozen plan** (§2). Then G3 can be assessed.
 
 **Rough total:** one to two weeks of agent work including review cycles, plus the owner's decisions and environment set-up. No model run, no spending and no live dispatch is needed for any of it.
+
+## 6. Owner decisions (2026-11-30)
+
+The owner asked for the option that does the most for the project, not the easiest one, and answered "Adopt all (Recommended)" to these:
+
+| # | Decision | Reason |
+|---|---|---|
+| 1 | **Stop rule: keep 2 hard calibration tasks × 4 control runs** (option a), and report the clustered table | 4 × 2 would leave 4 confirmatory hard tasks, against the 6 per tier that Stage 2 is designed for. A false stop costs an offline rebuild. A false go-on is still caught in Stage 2 by the ceiling and discriminating-share rules |
+| 2 | **Payment:** the owner's Claude subscription, through the dedicated `claude setup-token` token held in the environment, with usage credits off (`STAGE0-PLAN.md` F4) | The dollar figures in `DESIGN.md` §10 date from Phase 3.2's API billing. The only API-billing path left is `phase3-ab-run.yml` (§0) |
+| 3 | **Prompts and projects stay private until the runs are complete** (owner: "yes until done private") | H5 therefore delivers each task's project and prompt before the runs, and its hidden tests after. `DESIGN.md` §11 is amended |
+| 4 | **The rerun rule of `STAGE1-RECORD.md` is ratified as written:** a run-level infrastructure cause cancels the whole block | It keeps control and treatment paired, and keeps exclusions from depending on the arm. It is bounded by a single replacement, the 10% stop and the sensitivity analysis |
+| 5 | **H4 ledger: one environment per block** | It reuses the single-use check proven in three live runs, fails closed by construction, needs no unverified GitHub behaviour, and gives each environment only its own task. The cost is setting up about 16 environments, scripted for the owner and verified by `check_environment.py` |
+| 6 | **H5 transport: environment secrets per block**, holding a task pack (project and drawn prompt) and a hidden pack, both pinned by SHA-256 in the approval and checked against the freeze manifest | The hidden pack is decoded only after both runs and the agent-account lock (the Phase 3.2 pattern), and scored in the pinned container in the same job. Measured: each pack is at most 16 KB in base64. A read-only key would expose the whole private repository; scoring on the owner's machine needs a cgroup v2 host and manual steps |
+| 7 | **A non-empty placeholder means a sandbox failure:** the block becomes infrastructure-invalid, and an automatic STOP holds until the case is reviewed | The 17 files exist only because the sandbox creates them empty to block writes. A non-empty one means that protection failed, so neither run can be trusted. This matches SMOKE and D4. The record keeps the file's size and hash, never its content |
+
+## 7. Found during this check: spot check 2 was not done
+
+`STAGE0-SOLO.md` §2.4 requires **sealed spot check 2 before the freeze**: 1 task per tier, drawn by a script from the 18 non-pilot tasks, with prompt and obligations read by the owner plus obligation-to-assertion mappings, about 1.5 hours. The package freeze of 2026-11-29 (`D2-BUILD.md` §7) was made without it, and that is an orchestration oversight.
+- No result exists yet, so it can still be done properly before G3.
+- If it finds an unreasonable obligation, the package is revised under the usual rules and re-frozen as a new manifest version.
+- It comes **before** the analysis plan is frozen, because a revision would change that task's ratings file.

@@ -123,6 +123,6 @@ It also showed that 11 of 13 rules it broke on purpose still passed the tests. A
 
 ## 6. Open before ratification
 
-- **Rerun rule:** the run-level infrastructure causes cancelling the whole block goes beyond D4's wording ("a usage limit, rate limit or service outage"). It is proposed because it keeps the handling symmetric, as D4 intends. The owner ratifies or narrows it.
+- **Rerun rule:** the run-level infrastructure causes cancelling the whole block goes beyond D4's wording ("a usage limit, rate limit or service outage"). It is proposed because it keeps the handling symmetric, as D4 intends. The owner ratifies or narrows it. **Ratified as written by the owner on 2026-11-30** (`G3-GAP-CHECK.md` §6, decision 4).
 - **`schedule.py`:** it records reruns per slot (`replaces_slot`). H3/H4 must add `replaces_block`, and `analyze.py` must read slots through this resolver, or prove it gives the same result.
 - **The H4 mock rehearsal:** it must produce real attempt and block-event files for each case in §5 and resolve them with this tool.
