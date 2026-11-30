@@ -201,3 +201,68 @@ class VerifyAndCliTests(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SpecTests(Base):
+    """752f426 review, finding 1: `verify` took the label and counts from the draw itself, so a draw run with any
+    label passed. With --spec it must match the spec committed before the draw."""
+
+    def spec(self, label="L", calibration="easy=2,medium=2,hard=2", tiers_file="tiers.json"):
+        path = os.path.join(self.dir, "spec.json")
+        with open(path, "w") as h:
+            json.dump({"kind": sd.SPEC_KIND, "schema_version": sd.SCHEMA, "label": label,
+                       "calibration": calibration, "tiers_file": tiers_file}, h)
+        return path
+
+    def drawn(self, label="L", calibration="easy=2,medium=2,hard=2"):
+        path = self.write(tiers())
+        out = os.path.join(self.dir, "draw.json")
+        if os.path.exists(out):
+            os.remove(out)
+        self.assertEqual(self.run_cli("draw", "--tiers", path, "--label", label, "--calibration", calibration,
+                                      "--out", out)[0], 0)
+        return path, out
+
+    def run_cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = sd.main(list(argv))
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_matching_spec_verifies(self):
+        path, out = self.drawn()
+        self.assertEqual(self.run_cli("verify", "--tiers", path, "--draw", out, "--spec", self.spec())[0], 0)
+
+    def test_another_label_is_refused(self):
+        path, out = self.drawn(label="not-the-spec-label")
+        self.assertEqual(self.run_cli("verify", "--tiers", path, "--draw", out)[0], 0)  # self-consistent alone
+        rc, _, err = self.run_cli("verify", "--tiers", path, "--draw", out, "--spec", self.spec())
+        self.assertEqual(rc, 2)
+        self.assertIn("is not the committed label", err)
+
+    def test_other_counts_are_refused(self):
+        path, out = self.drawn(calibration="easy=3,medium=2,hard=1")
+        rc, _, err = self.run_cli("verify", "--tiers", path, "--draw", out, "--spec", self.spec())
+        self.assertEqual(rc, 2)
+        self.assertIn("calibration counts", err)
+
+    def test_another_input_file_is_refused(self):
+        path, out = self.drawn()
+        other = self.write(tiers(), name="other.json")
+        import shutil
+        shutil.copy(path, other)
+        rc, _, err = self.run_cli("verify", "--tiers", other, "--draw", out, "--spec", self.spec())
+        self.assertEqual(rc, 2)
+        self.assertIn("is not the committed input", err)
+
+
+class CommittedDrawTests(unittest.TestCase):
+    """The committed sealed draw recomputes from DRAW-SPEC.json's label, counts and input (run in CI)."""
+
+    def test_committed_draw_verifies_against_its_spec(self):
+        spec = sd.load_spec(os.path.join(HERE, "DRAW-SPEC.json"))
+        tiers_path = os.path.join(HERE, spec["tiers_file"])
+        draws = sorted(f for f in os.listdir(HERE) if f.startswith("draw-") and f.endswith(".json"))
+        self.assertEqual(draws, ["draw-2026-11-30.json"])
+        draw = sd.verify(tiers_path, os.path.join(HERE, draws[0]), os.path.join(HERE, "DRAW-SPEC.json"))
+        self.assertEqual(sum(1 for _ in draw["tasks"]), 28)

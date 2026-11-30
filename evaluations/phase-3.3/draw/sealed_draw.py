@@ -2,7 +2,7 @@
 """Sealed calibration/confirmatory draw and S/D variant draw for the frozen Phase 3.3 benchmark (DESIGN.md §4, §9).
 
     python3 sealed_draw.py draw   --tiers TIERS.json --label LABEL --calibration easy=2,medium=2,hard=2 --out DRAW.json
-    python3 sealed_draw.py verify --tiers TIERS.json --draw DRAW.json
+    python3 sealed_draw.py verify --tiers TIERS.json --draw DRAW.json [--spec DRAW-SPEC.json]
 
 What it does, in one fixed order, from one seeded generator:
   1. for each tier (easy, medium, hard), the task IDs sorted, then `calibration[tier]` of them sampled for the
@@ -14,8 +14,11 @@ What it does, in one fixed order, from one seeded generator:
 The seed is the first 16 hex digits of SHA-256(label), as for the G2 pilot draw (G2-BUILD.md §1). The label is fixed
 and committed before the draw is run, so the result cannot be chosen by trying labels: the commit history shows the
 label existed before any draw output did. `verify` recomputes a draw from its label and input and refuses any
-difference, including a changed input file. Nothing here reads outcomes; there are none before Stage 1.
+difference, including a changed input file. With `--spec` it also refuses a draw whose label, calibration counts or
+input file differ from the spec committed before the draw (DRAW-SPEC.json), so a draw run with any other label or
+counts cannot pass as the sealed one. Nothing here reads outcomes; there are none before Stage 1.
 """
+import os
 import argparse
 import hashlib
 import json
@@ -24,6 +27,7 @@ import sys
 
 INPUT_KIND = "aqd-phase-3.3-draw-input"
 DRAW_KIND = "aqd-phase-3.3-sealed-draw"
+SPEC_KIND = "aqd-phase-3.3-draw-spec"
 SCHEMA = 1
 TIERS = ("easy", "medium", "hard")
 SETS = ("calibration", "confirmatory")
@@ -112,7 +116,32 @@ def build(tiers_path, label, calibration):
             "input_sha256": input_sha, "calibration_per_tier": dict(calibration), **body}
 
 
-def verify(tiers_path, draw_path):
+def load_spec(path):
+    with open(path, encoding="utf-8") as h:
+        spec = json.load(h)
+    if not isinstance(spec, dict) or spec.get("kind") != SPEC_KIND or spec.get("schema_version") != SCHEMA:
+        raise DrawError(f"{path}: not a {SPEC_KIND} file")
+    for key in ("label", "calibration", "tiers_file"):
+        if not isinstance(spec.get(key), str) or not spec[key]:
+            raise DrawError(f"{path}: {key} must be a non-empty string")
+    return spec
+
+
+def check_spec(spec_path, tiers_path, draw):
+    """The draw must use exactly the label, counts and input file committed in the spec before the draw."""
+    spec = load_spec(spec_path)
+    if draw.get("label") != spec["label"]:
+        raise DrawError(f"{spec_path}: the draw's label {draw.get('label')!r} is not the committed label "
+                        f"{spec['label']!r}")
+    if draw.get("calibration_per_tier") != parse_calibration(spec["calibration"]):
+        raise DrawError(f"{spec_path}: the draw's calibration counts {draw.get('calibration_per_tier')} are not the "
+                        f"committed {spec['calibration']!r}")
+    named = os.path.join(os.path.dirname(os.path.abspath(spec_path)), spec["tiers_file"])
+    if not (os.path.isfile(named) and os.path.samefile(named, tiers_path)):
+        raise DrawError(f"{spec_path}: --tiers {tiers_path} is not the committed input {spec['tiers_file']}")
+
+
+def verify(tiers_path, draw_path, spec_path=None):
     with open(draw_path, encoding="utf-8") as h:
         draw = json.load(h)
     if not isinstance(draw, dict) or draw.get("kind") != DRAW_KIND or draw.get("schema_version") != SCHEMA:
@@ -121,6 +150,8 @@ def verify(tiers_path, draw_path):
     if (not isinstance(calib, dict) or set(calib) != set(TIERS)
             or not all(isinstance(calib[t], int) and not isinstance(calib[t], bool) for t in TIERS)):
         raise DrawError(f"{draw_path}: calibration_per_tier must give an integer for every tier")
+    if spec_path is not None:
+        check_spec(spec_path, tiers_path, draw)
     expected = build(tiers_path, draw.get("label"), {t: calib[t] for t in TIERS})
     if canonical_bytes(expected) != canonical_bytes(draw):
         diff = sorted(k for k in set(expected) | set(draw) if expected.get(k) != draw.get(k))
@@ -140,6 +171,7 @@ def main(argv=None):
     v = sub.add_parser("verify")
     v.add_argument("--tiers", required=True)
     v.add_argument("--draw", required=True)
+    v.add_argument("--spec", help="DRAW-SPEC.json committed before the draw; its label, counts and input must match")
     a = p.parse_args(argv)
     try:
         if a.cmd == "draw":
@@ -149,7 +181,7 @@ def main(argv=None):
                 h.write("\n")
             print(json.dumps(result["counts"], sort_keys=True))
         else:
-            verify(a.tiers, a.draw)
+            verify(a.tiers, a.draw, a.spec)
             print("[draw] verified")
     except (DrawError, OSError, ValueError) as exc:
         print(f"[draw] refused: {exc}", file=sys.stderr)

@@ -173,9 +173,17 @@ class RatingsTests(unittest.TestCase):
             d.validate_ratings(self.ratings(T=rated(scores(1, 1, 1))), self.r, "cd" * 32)
 
 
-def v2(*rater_scores, tier, task_set="confirmatory"):
+def v2(*rater_scores, tier, task_set="confirmatory", roles=None):
+    roles = roles or (["primary", "primary", "third"] + ["primary"] * len(rater_scores))[:len(rater_scores)]
     return {"provenance": "prospective", "set": task_set, "consensus_rule": "mean-sum-v2", "tier": tier,
-            "raters": [{"rater_id": f"r{i}", "scores": s} for i, s in enumerate(rater_scores)]}
+            "raters": [{"rater_id": f"r{i}", "role": role, "scores": s}
+                       for i, (s, role) in enumerate(zip(rater_scores, roles))]}
+
+
+def shipped_rubric():
+    with open(os.path.join(PHASE33, "difficulty-rubric.json"), "rb") as h:
+        raw = h.read()
+    return d.validate_rubric(json.loads(raw)), hashlib.sha256(raw).hexdigest()
 
 
 class ConsensusRuleV2Tests(unittest.TestCase):
@@ -245,6 +253,190 @@ class ConsensusRuleV2Tests(unittest.TestCase):
                    "tasks": {"T": v2(s(2), s(3), tier="medium")}}
         out = d.validate_ratings(ratings, real, sha)["T"]
         self.assertEqual((out["score"], out["discovery"], out["discovery_score"]), (7.0, "discovered", 2.5))
+
+
+class ConsensusRuleV2ReviewTests(unittest.TestCase):
+    """Breaker review of 752f426 (2026-11-30): the discovery boundary, explicit rater roles, the weight restriction
+    and the plan's sealed-draw pin."""
+
+    def setUp(self):
+        self.real, self.sha = shipped_rubric()
+        self.ids = [f["id"] for f in self.real["factors"]]
+
+    def s(self, f6, **over):
+        base = {i: 1 for i in self.ids}  # intrinsic composite 6 (easy) with F8 at 0
+        base["F8_existing_coverage"] = 0
+        base["F6_requirement_discovery"] = f6
+        base.update(over)
+        return base
+
+    def check(self, entry, rubric=None, sha=None):
+        rubric, sha = rubric or self.real, sha or self.sha
+        ratings = {"kind": d.RATINGS_KIND, "schema_version": 1, "rubric_sha256": sha, "tasks": {"T": entry}}
+        return d.validate_ratings(ratings, rubric, sha)["T"]
+
+    # finding 2: rule 2 applies the same consensus to F6; 1.5 lies between "specified" (0-1) and "discovered" (2-3)
+    def test_discovery_between_levels_needs_a_third_rater(self):
+        with self.assertRaisesRegex(d.DifficultyError, "between two levels; the rule needs a third"):
+            self.check(v2(self.s(2), self.s(1), tier="easy"))
+
+    def test_discovery_boundary_is_the_median_of_three_e6_precedent(self):
+        out = self.check(v2(self.s(2), self.s(1), self.s(2), tier="easy"))
+        self.assertEqual((out["discovery"], out["discovery_score"]), ("discovered", 2.0))
+        out = self.check(v2(self.s(1), self.s(2), self.s(1), tier="easy"))
+        self.assertEqual((out["discovery"], out["discovery_score"]), ("specified", 1.0))
+
+    def test_discovery_inside_a_level_does_not_need_a_third_rater(self):
+        out = self.check(v2(self.s(2), self.s(3), tier="easy"))
+        self.assertEqual((out["discovery"], out["discovery_score"]), ("discovered", 2.5))
+        out = self.check(v2(self.s(0), self.s(1), tier="easy"))
+        self.assertEqual((out["discovery"], out["discovery_score"]), ("specified", 0.5))
+
+    # finding 3: the primary pair is named by role, so the order of a file cannot change a tier
+    def test_rater_order_does_not_change_the_result(self):
+        # composites 6, 6 and 8: taking the third rater as a primary would give (8 + 6) / 2 = 7, medium
+        p1, p2, t = self.s(1), self.s(1), self.s(1, F1_interacting_requirements=2, F2_state_space=2)
+        first = self.check(v2(p1, p2, t, tier="easy"))
+        moved = self.check(v2(t, p1, p2, tier="easy", roles=["third", "primary", "primary"]))
+        self.assertEqual((first["tier"], first["score"]), ("easy", 6.0))
+        self.assertEqual((moved["tier"], moved["score"]), ("easy", 6.0))
+
+    def test_roles_are_required_and_counted(self):
+        entry = v2(self.s(1), self.s(1), tier="easy")
+        del entry["raters"][1]["role"]
+        with self.assertRaisesRegex(d.DifficultyError, "needs every rater's role"):
+            self.check(entry)
+        for roles in (["primary", "third"], ["primary", "primary", "primary"], ["third", "third", "primary"]):
+            with self.assertRaisesRegex(d.DifficultyError, "exactly two primary raters"):
+                self.check(v2(*[self.s(1)] * len(roles), tier="easy", roles=roles))
+        entry = v2(self.s(1), self.s(1), tier="easy")
+        entry["raters"][0]["role"] = "lead"
+        with self.assertRaisesRegex(d.DifficultyError, "role must be one of|needs every rater's role"):
+            self.check(entry)
+
+    # finding 4: the boundary test is only exact for unit weights and integer cut points
+    def test_non_unit_weights_and_fractional_cuts_are_refused(self):
+        r = rubric()
+        r["factors"][0]["weight"] = 2
+        r["tiers"][-1]["max_score"] = 12
+        weighted = d.validate_rubric(r)
+        with self.assertRaisesRegex(d.DifficultyError, "every factor weight to be 1"):
+            self.check(v2(scores(1, 1, 1), scores(1, 1, 1), tier="easy"), weighted, "ab" * 32)
+        r = rubric()
+        r["tiers"][0]["max_score"] = 3.5
+        with self.assertRaisesRegex(d.DifficultyError, "integer cut points"):
+            self.check(v2(scores(1, 1, 1), scores(1, 1, 1), tier="easy"), d.validate_rubric(r), "ab" * 32)
+
+    def test_variant_is_checked_and_carried(self):
+        entry = v2(self.s(0), self.s(0), tier="easy")
+        entry["variant"] = "S"
+        self.assertEqual(self.check(entry)["variant"], "S")
+        entry["variant"] = "X"
+        with self.assertRaisesRegex(d.DifficultyError, "variant must be one of"):
+            self.check(entry)
+
+
+class SealedDrawPinTests(unittest.TestCase):
+    """Finding 1 of the 752f426 review: a plan that pins a sealed draw is refused unless the draw's hash matches and
+    every rated task has the drawn tier, set and variant."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="aqd-draw-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        shutil.copy(os.path.join(PHASE33, "difficulty-rubric.json"), self.tmp)
+        real, self.rubric_sha = shipped_rubric()
+        ids = [f["id"] for f in real["factors"]]
+        low = {i: 0 for i in ids}
+        self.drawn = {"A": {"tier": "easy", "set": "calibration", "variant": "S"},
+                      "B": {"tier": "easy", "set": "confirmatory", "variant": "S"}}
+        self.tasks = {}
+        for task, info in self.drawn.items():
+            entry = v2(dict(low), dict(low), tier=info["tier"], task_set=info["set"])
+            entry["variant"] = info["variant"]
+            self.tasks[task] = entry
+
+    def build(self, edit_ratings=None, edit_draw=None, pin_draw=True, ratings_draw_sha=True):
+        draw = {"kind": d.DRAW_KIND, "schema_version": 1, "tasks": json.loads(json.dumps(self.drawn))}
+        if edit_draw:
+            edit_draw(draw)
+        draw_path = os.path.join(self.tmp, "draw.json")
+        with open(draw_path, "w", encoding="utf-8") as h:
+            json.dump(draw, h)
+        draw_sha = hashlib.sha256(open(draw_path, "rb").read()).hexdigest()
+        ratings = {"kind": d.RATINGS_KIND, "schema_version": 1, "rubric_sha256": self.rubric_sha,
+                   "tasks": json.loads(json.dumps(self.tasks))}
+        if ratings_draw_sha:
+            ratings["draw_sha256"] = draw_sha
+        if edit_ratings:
+            edit_ratings(ratings)
+        ratings_path = os.path.join(self.tmp, "ratings.json")
+        with open(ratings_path, "w", encoding="utf-8") as h:
+            json.dump(ratings, h)
+        with open(os.path.join(PHASE33, "analysis-plan-phase3.3.json"), encoding="utf-8") as h:
+            plan = json.load(h)
+        plan["ratings"] = [{"path": "ratings.json",
+                            "sha256": hashlib.sha256(open(ratings_path, "rb").read()).hexdigest()}]
+        if pin_draw:
+            plan["sealed_draw"] = {"path": "draw.json", "sha256": draw_sha}
+        else:
+            plan.pop("sealed_draw", None)
+        path = os.path.join(self.tmp, "plan.json")
+        with open(path, "w", encoding="utf-8") as h:
+            json.dump(plan, h)
+        return path
+
+    def test_matching_draw_loads(self):
+        out = d.load_plan(self.build())
+        self.assertEqual({k: (v["set"], v["variant"]) for k, v in out["tasks"].items()},
+                         {"A": ("calibration", "S"), "B": ("confirmatory", "S")})
+
+    def test_changed_or_missing_draw_is_refused(self):
+        path = self.build()
+        with open(os.path.join(self.tmp, "draw.json"), "a", encoding="utf-8") as h:
+            h.write(" ")
+        with self.assertRaisesRegex(d.DifficultyError, "plan pins"):
+            d.load_plan(path)
+        os.remove(os.path.join(self.tmp, "draw.json"))
+        with self.assertRaisesRegex(d.DifficultyError, "not found"):
+            d.load_plan(path)
+
+    def test_a_task_moved_between_sets_is_refused(self):
+        def move(r):
+            r["tasks"]["A"]["set"] = "confirmatory"
+        with self.assertRaisesRegex(d.DifficultyError, "task A has set 'confirmatory' in the ratings but "
+                                                       "'calibration' in the sealed draw"):
+            d.load_plan(self.build(edit_ratings=move))
+
+    def test_a_changed_or_missing_variant_is_refused(self):
+        def flip(r):
+            r["tasks"]["B"]["variant"] = "D"
+        with self.assertRaisesRegex(d.DifficultyError, "task B has variant 'D'"):
+            d.load_plan(self.build(edit_ratings=flip))
+
+        def drop(r):
+            del r["tasks"]["B"]["variant"]
+        with self.assertRaisesRegex(d.DifficultyError, "task B has variant None"):
+            d.load_plan(self.build(edit_ratings=drop))
+
+    def test_rated_and_drawn_tasks_must_be_the_same(self):
+        def extra(dr):
+            dr["tasks"]["C"] = {"tier": "easy", "set": "confirmatory", "variant": "D"}
+        with self.assertRaisesRegex(d.DifficultyError, "drawn but not rated: \\['C'\\]"):
+            d.load_plan(self.build(edit_draw=extra))
+
+    def test_ratings_built_from_another_draw_are_refused(self):
+        def other(r):
+            r["draw_sha256"] = "00" * 32
+        with self.assertRaisesRegex(d.DifficultyError, "were built from the draw"):
+            d.load_plan(self.build(edit_ratings=other))
+        with self.assertRaisesRegex(d.DifficultyError, "no sealed_draw"):
+            d.load_plan(self.build(pin_draw=False))
+
+    def test_committed_plan_pins_the_committed_draw(self):
+        with open(os.path.join(PHASE33, "analysis-plan-phase3.3.json"), encoding="utf-8") as h:
+            plan = json.load(h)
+        with open(os.path.join(PHASE33, plan["sealed_draw"]["path"]), "rb") as h:
+            self.assertEqual(hashlib.sha256(h.read()).hexdigest(), plan["sealed_draw"]["sha256"])
 
 
 class CommittedPlanTests(unittest.TestCase):
