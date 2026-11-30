@@ -38,9 +38,9 @@ The names H1–H6 below are the **harness items** of `STAGE0-PLAN.md` §4, not t
 |---|---|---|
 | Rubric, ratings and plan frozen, pinned by SHA-256; `status: frozen`, confirmatory inference sets | `difficulty.load_plan` enforces all three | **Drafted 2026-11-30** (§8): `analysis-plan-phase3.3.json` pins the rubric, the private ratings file and the draw. It loads as draft and as frozen. It is set to frozen after spot check 2 (§7) |
 | Private hashes | | **Done**: `D2-BUILD.md` §7 |
-| Skill SHA-256, model ID and variant, CLI version, sandbox image digest | The pins exist in the workflow, the approvals and `score-all.sh` | Not collected in a freeze record yet. `DESIGN.md` §5 and §9 **amended 2026-11-30**: the Claude Code CLI, not OpenCode |
-| Thresholds, purpose, power, stop rules | Plan fields are checked. The stop rule is hard-coded in `stage1_record.py` | Waits for the owner's choice (§4 below) |
-| Seeded counterbalanced schedule | `--counterbalance` exists and is tested | Blocked by H3 |
+| Skill SHA-256, model ID and variant, CLI version, sandbox image digest | The pins exist in the workflow, the approvals and `score-all.sh` | **Collected 2026-11-30** in the draft `FREEZE-RECORD.md` §3 and checked by an independent review. The live runner image cannot be pinned by digest; it is recorded per run via H6 |
+| Thresholds, purpose, power, stop rules | Plan fields are checked. The stop rule is hard-coded in `stage1_record.py` | The stop rule is settled (§6, decision 1). The overhead, critical-regression and non-inferiority thresholds and the main contrast are not yet plan fields (draft `FREEZE-RECORD.md`, "Before the freeze", item 2) |
+| Seeded counterbalanced schedule | `--counterbalance` exists and is tested | Blocked by H3. Stage 1 and Stage 2 schedules go into the freeze commit itself (`FREEZE-RECORD.md`, draft) |
 | S/D variant draw | `draw/sealed_draw.py`, 21 tests (27 after the §8 review) | **Done 2026-11-30** (§8) |
 | Sealed calibration/confirmatory draw | `draw/sealed_draw.py` | **Done 2026-11-30** (§8) |
 
@@ -52,10 +52,10 @@ The names H1–H6 below are the **harness items** of `STAGE0-PLAN.md` §4, not t
 | Finding 4 | The "semantic check-to-obligation review" is still open in the review table. The coverage audits (`D2-BUILD.md` §3) do this work; close it explicitly | Record-keeping only |
 | Finding 13 | The sensitivity analysis that includes failed original blocks. The data is kept; no analysis reads it | Yes, before the plan freezes |
 | Finding 14 | Per-turn usage for interrupted sessions | Yes; built with the H4 instrumentation |
-| Finding 15 | The stop-rule design | Owner decision |
+| Finding 15 | The stop-rule design | Settled: §6 decision 1 (2 × 4, clustered table) |
 | Finding 17 | The qualified G1 timing claim | No |
 | `STAGE1-RECORD.md` §6 | Ratify the rerun rule; `replaces_block` in `schedule.py`; `analyze.py` reads slots through the resolver | Yes |
-| `INTEGRATION-DRYRUN.md` | The analysis guard that rejects any timeout other than 2700 s | Yes (small) |
+| `INTEGRATION-DRYRUN.md` | The analysis guard that rejects any timeout other than 2700 s | No: `analyze.py` already refuses it (line 251). The Stage 1 resolver gets the same guard with H1/H6 |
 | `PRE-LIVE-AUDIT.md` | Its accepted residual risks (self-approval; an approval file binds values but does not prove identity; token revocation cannot be verified) | Re-assess in the H4 audit, since multi-dispatch makes them more serious |
 
 ## 4. Decisions for the owner
@@ -195,4 +195,4 @@ Within every tier and set, the S and D counts differ by at most one. The draw st
 
 **Review before merge:** GPT, with the GitHub connector, reviewed the private changes up to the integrated revision and approved them with no findings. The orchestrator checked the points its answer skipped, and the commits after it: the re-rating and the manifest.
 
-**Next:** freeze the plan, together with the `DESIGN.md` §9 freeze record (handoff item 3).
+**Next:** the plan stays a draft. A freeze prepared on 2026-11-30 was withdrawn before it was pushed, after an independent review found it premature (finding 13 and H1–H6 come first, and §7 thresholds were missing from the plan). The values and the remaining steps are in the draft `FREEZE-RECORD.md`.
