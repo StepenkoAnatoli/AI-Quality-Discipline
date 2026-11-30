@@ -275,14 +275,14 @@ def discovery_for(rubric, scores):
 
 def _check_v2_rubric(rubric, where):
     """The boundary test 'strictly between two cut points' is `max_score < x < max_score + 1`. That is exact only when
-    every weight is 1 and every cut point is an integer: then sums are whole or half points, and the only values
-    between two tiers (or two discovery levels) are the half points just above a cut. Any other rubric is refused
-    rather than guessed at."""
+    every weight is 1 and every cut point below the top one is an integer: then sums are whole or half points, and the
+    only values between two tiers (or two discovery levels) are the half points just above a cut. The top cut is never
+    a boundary. Any other rubric is refused rather than guessed at."""
     for f in rubric["factors"]:
         if f["weight"] != 1:
             raise DifficultyError(f"{where}: consensus_rule 'mean-sum-v2' needs every factor weight to be 1 "
                                   f"(factor {f['id']} has {f['weight']})")
-    for t in list(rubric["tiers"]) + list(rubric.get("discovery_levels") or []):
+    for t in list(rubric["tiers"][:-1]) + list((rubric.get("discovery_levels") or [])[:-1]):
         if not float(t["max_score"]).is_integer():
             raise DifficultyError(f"{where}: consensus_rule 'mean-sum-v2' needs integer cut points "
                                   f"({t['name']} has max_score {t['max_score']})")

@@ -199,9 +199,6 @@ class VerifyAndCliTests(Base):
         self.assertEqual(self.run_cli("verify", "--tiers", path, "--draw", out)[0], 2)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class SpecTests(Base):
     """752f426 review, finding 1: `verify` took the label and counts from the draw itself, so a draw run with any
@@ -264,5 +261,28 @@ class CommittedDrawTests(unittest.TestCase):
         tiers_path = os.path.join(HERE, spec["tiers_file"])
         draws = sorted(f for f in os.listdir(HERE) if f.startswith("draw-") and f.endswith(".json"))
         self.assertEqual(draws, ["draw-2026-11-30.json"])
-        draw = sd.verify(tiers_path, os.path.join(HERE, draws[0]), os.path.join(HERE, "DRAW-SPEC.json"))
+        draw_path = os.path.join(HERE, draws[0])
+        draw = sd.verify(tiers_path, draw_path, os.path.join(HERE, "DRAW-SPEC.json"))
         self.assertEqual(sum(1 for _ in draw["tasks"]), 28)
+
+    def test_committed_draw_and_input_are_pinned_by_content(self):
+        # verify --spec checks the input by path; a tiers file edited in place and redrawn under the spec's label
+        # would still verify. The content is pinned here: the draw run once in 3ac48de, from the input committed
+        # in 4541792, and the analysis plan's sealed_draw pin.
+        import hashlib
+
+        def sha(path):
+            with open(path, "rb") as h:
+                return hashlib.sha256(h.read()).hexdigest()
+        draw_path = os.path.join(HERE, "draw-2026-11-30.json")
+        self.assertEqual(sha(draw_path), "78071b4a817cd8518780bfeff9f4cbfee41703d10c3a506c22cd1dea2da6f43b")
+        tiers_sha = "4fb70e617a8a05f799985baca3fc7a94d0b1c5ea14873096e5e0c12b188091b2"
+        self.assertEqual(sha(os.path.join(HERE, "tiers-2026-11-30.json")), tiers_sha)
+        with open(draw_path, encoding="utf-8") as h:
+            self.assertEqual(json.load(h)["input_sha256"], tiers_sha)
+        with open(os.path.join(HERE, "..", "analysis-plan-phase3.3.json"), encoding="utf-8") as h:
+            self.assertEqual(json.load(h)["sealed_draw"]["sha256"], sha(draw_path))
+
+
+if __name__ == "__main__":
+    unittest.main()

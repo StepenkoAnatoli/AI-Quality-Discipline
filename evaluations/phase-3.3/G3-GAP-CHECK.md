@@ -41,7 +41,7 @@ The names H1–H6 below are the **harness items** of `STAGE0-PLAN.md` §4, not t
 | Skill SHA-256, model ID and variant, CLI version, sandbox image digest | The pins exist in the workflow, the approvals and `score-all.sh` | Not collected in a freeze record yet. `DESIGN.md` §5 and §9 **amended 2026-11-30**: the Claude Code CLI, not OpenCode |
 | Thresholds, purpose, power, stop rules | Plan fields are checked. The stop rule is hard-coded in `stage1_record.py` | Waits for the owner's choice (§4 below) |
 | Seeded counterbalanced schedule | `--counterbalance` exists and is tested | Blocked by H3 |
-| S/D variant draw | `draw/sealed_draw.py`, 21 tests | **Done 2026-11-30** (§8) |
+| S/D variant draw | `draw/sealed_draw.py`, 21 tests (27 after the §8 review) | **Done 2026-11-30** (§8) |
 | Sealed calibration/confirmatory draw | `draw/sealed_draw.py` | **Done 2026-11-30** (§8) |
 
 ## 3. Review items still open
@@ -115,7 +115,7 @@ The owner asked for the option that does the most for the project, not the easie
 ## 8. Done on 2026-11-30, at the owner's request ("then do it now")
 
 **The sealed draws** (`DESIGN.md` §4):
-- **Committed before the run:** the tool `draw/sealed_draw.py` (21 offline tests, in CI; 26 after the review below), its input `draw/tiers-2026-11-30.json` (the 28 tiers of `D2-BUILD.md` §2) and `draw/DRAW-SPEC.json` (label `aqd-phase-3.3-sealed-draw-v1`, 2 calibration tasks per tier), all in commit `4541792`.
+- **Committed before the run:** the tool `draw/sealed_draw.py` (21 offline tests, in CI; 27 after the review below), its input `draw/tiers-2026-11-30.json` (the 28 tiers of `D2-BUILD.md` §2) and `draw/DRAW-SPEC.json` (label `aqd-phase-3.3-sealed-draw-v1`, 2 calibration tasks per tier), all in commit `4541792`.
 - **The run:** once, in the next commit, `3ac48de`. `draw/draw-2026-11-30.json` has SHA-256 `78071b4a817cd8518780bfeff9f4cbfee41703d10c3a506c22cd1dea2da6f43b`, and `verify` reproduces it.
 
 | Tier | Calibration | Confirmatory |
@@ -144,12 +144,17 @@ Within every tier and set, the S and D counts differ by at most one. The draw st
 
 **Independent review of `752f426`** (a fresh-context adversarial reviewer, 2026-11-30). It found four defects. None changes a tier, a set or a variant in the plan ratings file. All four are fixed, with regression tests that fail on `752f426`:
 1. **The draw pin was not checked.** `load_plan` ignored `sealed_draw`, so a changed or missing draw, or a task moved between sets, still loaded. `sealed_draw.py verify` took the label and counts from the draw itself, so a draw run with another label also verified.
-   - **Fix:** `load_plan` pins the draw by SHA-256. Each rated task must be in the draw with the drawn tier, set and variant, and every drawn task must be rated. A ratings file built from another draw (`draw_sha256`) is refused. `verify --spec DRAW-SPEC.json` refuses any other label, counts or input file. A test, run in CI, verifies the committed draw against its spec.
+   - **Fix:** `load_plan` pins the draw by SHA-256. Each rated task must be in the draw with the drawn tier, set and variant, and every drawn task must be rated. A ratings file built from another draw (`draw_sha256`) is refused. `verify --spec DRAW-SPEC.json` refuses any other label or counts, and any input other than the named file. It checks the input by path, not content, so a test run in CI also pins by content: the draw's SHA-256 `78071b4a…`, the input's SHA-256 `4fb70e61…` (as committed in `4541792`) and the plan's pin. The test also verifies the committed draw against its spec.
 2. **No third rater at a discovery boundary.** An F6 value of 1.5 was classified "discovered" from two raters, and a third rater's F6 was ignored. That breaks §3 rule 2 ("uses the same consensus") and the E6 precedent (`REVIEW-2026-11-26.md` §6: 2, 1 and 2 give 2).
    - **Fix:** a discovery value strictly between two levels requires the third rater. The level and the reported value come from the median of the three raters' discovery sums. No drawn variant has F6 at 1.5.
 3. **The primary pair was taken by list position.** Listing the third rater first could change a tier.
    - **Fix:** under `mean-sum-v2` every rater states a `role`: exactly two `primary` and at most one `third`. The order of the list no longer matters. For the seven three-rater tasks, all six orderings gave the same tier before the fix.
 4. **The boundary test assumed unit weights.**
    - **Fix:** `mean-sum-v2` refuses a rubric unless every weight is 1 and every cut point is an integer. The shipped rubric meets both.
+- **A second fresh review of the fixes** found nothing that changes a result, and four low items, all fixed:
+  - the input pinned by content, as above;
+  - the new draw tests now also run when the file is run directly;
+  - a fractional top cut point is no longer refused, since it is never a boundary;
+  - a stale test count in §2.
 - **Checked after the fixes:** the fixed tool loads the plan with the rebuilt ratings file and gives the same tier, score, discovery level and discovery value for all 28 tasks as `752f426` gave on the first build. The tiers split 7/13/8. All sets and variants match the draw. Every D variant has a discovery value of at least 2.0, and every S variant at most 0.5.
 

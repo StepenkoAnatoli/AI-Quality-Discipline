@@ -326,6 +326,10 @@ class ConsensusRuleV2ReviewTests(unittest.TestCase):
         r["tiers"][0]["max_score"] = 3.5
         with self.assertRaisesRegex(d.DifficultyError, "integer cut points"):
             self.check(v2(scores(1, 1, 1), scores(1, 1, 1), tier="easy"), d.validate_rubric(r), "ab" * 32)
+        r = rubric()
+        r["tiers"][-1]["max_score"] = 9.5  # the top cut is never a boundary
+        self.assertEqual(self.check(v2(scores(1, 1, 1), scores(1, 1, 1), tier="easy"), d.validate_rubric(r),
+                                    "ab" * 32)["tier"], "easy")
 
     def test_variant_is_checked_and_carried(self):
         entry = v2(self.s(0), self.s(0), tier="easy")
