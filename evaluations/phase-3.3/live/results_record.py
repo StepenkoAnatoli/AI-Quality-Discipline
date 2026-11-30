@@ -208,6 +208,8 @@ def _finding_names(findings, kind):
     return [str(n) for n in value] if isinstance(value, list) else []
 
 
+MANIFEST_REQUIRED_TOP = ("preflight.log", "launcher.log", "sealed/schedule.json", "sealed/cc-run-approved.json",
+                         "sealed/preflight-cc.json")  # pack_evidence.REQUIRED_TOP (a test pins them equal)
 MANIFEST = "evidence-manifest.json"  # pack_evidence.py writes it at the archive root: STORE/ after extraction
 MANIFEST_KINDS = {"symlink (not followed)": "symlink", "not a regular file": "special"}  # pack_evidence.py problems
 
@@ -259,6 +261,29 @@ def manifest_shape_error(data):
                 or (archived and not (_count(entry.get("size")) and isinstance(entry.get("sha256"), str)
                                       and re.match(r"^[0-9a-f]{64}$", entry["sha256"]))):
             return "a files entry has the wrong types"
+    # pack_evidence.pack's invariants (GPT review of b8e3a8e): right types are not enough, the values must be ones the
+    # packager can write. This catches corruption and packaging bugs; a forged manifest inside a forged bundle is
+    # outside what any reader-side check can stop (the bundle's integrity rests on the workflow, STAGE1-RECORD.md A1.5).
+    paths = [e["path"] for e in data["files"]]
+    if paths != sorted(set(paths)):
+        return "files are not sorted by path, or a path appears twice"
+    if data["status"] == "no-evidence":
+        if paths or data["missing"] or data["problems"] or data["token_shaped_files"]:
+            return "a no-evidence manifest lists evidence"
+        return None
+    required, missing = data["required"], data["missing"]
+    if not all(isinstance(r, str) for r in required + missing) \
+            or tuple(required[:len(MANIFEST_REQUIRED_TOP)]) != MANIFEST_REQUIRED_TOP:
+        return "required does not start with the fixed top-level files"
+    archived = set(paths)
+    if missing != [r for r in required if r not in archived]:  # exactly how pack_evidence.pack builds it
+        return "missing is not exactly the required paths that were not archived, in order"
+    if data["token_shaped_files"] != sum(1 for e in data["files"] if e.get("token_shaped")):
+        return "token_shaped_files does not match the entries"
+    expected = "exposure-suspected" if data["token_shaped_files"] else \
+        "incomplete" if missing or data["problems"] else "complete"
+    if data["status"] != expected:
+        return f"status {data['status']!r} does not follow from the manifest (expected {expected!r})"
     return None
 
 

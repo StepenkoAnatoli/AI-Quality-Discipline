@@ -272,6 +272,15 @@ Every v1 field keeps its name and meaning.
    - Anything else is refused and no results record is written. That includes `{"files": []}` alone.
    - Real `pack_evidence.pack` output passes, for the probe, smoke, pilot and no-evidence forms.
 
+**A1.10 Fix from the GPT review of b8e3a8e (2026-11-30).** No Stage 1 run exists, so no outcome is known. The evidence manifest must also hold the values `pack_evidence.pack` can write, not only the right types:
+- `files` sorted by path, each path once;
+- a `no-evidence` manifest lists no files, missing paths, problems or token-shaped files;
+- otherwise, `required` starts with the fixed top-level files (`pack_evidence.REQUIRED_TOP`, which a test pins), and `missing` is exactly the required paths that were not archived, in order;
+- `token_shaped_files` equals the number of entries marked `token_shaped`;
+- `status` follows from these: `exposure-suspected` if any file is token-shaped, else `incomplete` if anything is missing or has a problem, else `complete`.
+
+Anything else is refused and no results record is written. This catches corruption and packaging bugs. A forged manifest inside a forged bundle is outside what a reader-side check can stop: the bundle's integrity rests on the workflow (A1.5). The regression test (`test_the_evidence_manifest_must_keep_pack_evidences_invariants`) covers the review's example (a "complete" manifest with nothing required) and one case per rule. The validator of b8e3a8e accepted each of them. A real smoke manifest still passes. The older end-to-end manifest fixture was made consistent with these rules: it was hand-built with unsorted files and an empty `required` list, which the real packager never writes.
+
 **Tests:**
 - `live/test_stage1_record.py` has 11 new cases.
 - `live/test_stage1_inputs.py` (10 cases) covers the adapter. It includes an end-to-end case: synthetic stores → `results_record.build` → `stage1_inputs.build` → `stage1_record.resolve`, with the expected dispositions.
