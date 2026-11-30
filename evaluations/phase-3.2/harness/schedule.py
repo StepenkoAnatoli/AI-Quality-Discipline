@@ -41,7 +41,11 @@ from aqd_common import parse_model
 
 TASKS = ("NEW-01", "NEW-02", "NEW-03")
 # Tasks a schedule may name explicitly. The default design (TASKS) is the pre-registered pilot.
-KNOWN_TASKS = TASKS + ("NEW-04", "SMOKE", "PROBE-CC")  # SMOKE, PROBE-CC: harness checks only, never scored
+# The 28 frozen Phase 3.3 tasks (evaluations/phase-3.3/draw/tiers-2026-11-30.json; a test pins the two equal). IDs
+# only: they may be named explicitly, and the default design above is unchanged.
+PHASE33_TASKS = tuple(f"E{i}" for i in range(1, 13)) + tuple(f"M{i}" for i in range(1, 11)) \
+    + tuple(f"H{i}" for i in range(1, 7))
+KNOWN_TASKS = TASKS + ("NEW-04", "SMOKE", "PROBE-CC") + PHASE33_TASKS  # SMOKE, PROBE-CC: harness checks only
 REPETITIONS = 3
 GROUPS = ("control", "treatment")
 

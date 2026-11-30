@@ -257,6 +257,21 @@ class ScheduleTests(TempDirTest):
         self.assertEqual(sorted((r["model"], r["group"]) for r in s["runs"]),
                          sorted((m, g) for m in (CLAUDE, GROK) for g in ("control", "treatment")))
 
+    def test_the_28_phase_33_tasks_are_known_and_the_default_design_is_unchanged(self):
+        # G3-GAP-CHECK.md §5 step 2: the scheduler must be able to name the 28 frozen tasks (IDs only).
+        with open(os.path.join(PHASE, "..", "phase-3.3", "draw", "tiers-2026-11-30.json"), encoding="utf-8") as h:
+            tiers = json.load(h)["tasks"]
+        self.assertEqual(sorted(schedule.PHASE33_TASKS), sorted(tiers))
+        self.assertEqual(len(schedule.PHASE33_TASKS), 28)
+        self.assertTrue(set(tiers) <= set(schedule.KNOWN_TASKS))
+        self.assertEqual(schedule.TASKS, ("NEW-01", "NEW-02", "NEW-03"))
+        self.assertEqual(schedule.KNOWN_TASKS[:6], ("NEW-01", "NEW-02", "NEW-03", "NEW-04", "SMOKE", "PROBE-CC"))
+        s = schedule.make_schedule("ab" * 16, [CLAUDE], ["H1", "H6"], 2, counterbalance=True)
+        self.assertEqual(schedule.validate(s), [])
+        self.assertEqual(sorted({r["task"] for r in s["runs"]}), ["H1", "H6"])
+        with self.assertRaises(ValueError):
+            schedule.make_schedule("ab" * 16, [CLAUDE], ["H7"], 1)
+
     def test_out_of_scope_or_malformed_models_rejected(self):
         for bad in (["opencode/nemotron-3.5-super-vl-free#xhigh"], ["claude"], [CLAUDE, CLAUDE], []):
             with self.assertRaises(ValueError):
