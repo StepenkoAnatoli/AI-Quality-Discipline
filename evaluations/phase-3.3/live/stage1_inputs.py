@@ -11,7 +11,10 @@ the ENCRYPTED bundle, and the decrypted operator store it describes. The output 
 stage1_record.py: {run_id: {"results", "score", "review", "invocation", "dispatch"}}.
 
 Where each part comes from, field names taken from the code that writes them:
-  results     the run's entry in the results record, unchanged;
+  results     the run's entry in the results record, unchanged. An unrecorded entry (no run-status.json) is passed
+              through as written, with the placeholders_not_empty and placeholder_findings results_record.py found by
+              checking the captured workspace directly, so stage1_record.py can apply decision 7's STOP to it (the
+              GPT review of 6440345..8a6c92a, finding 2);
   score       STORE/captures/<run>/hidden-score.json (score_run.py), checked with analyze.check_hidden_score as
               analyze.py checks it. score_run.py nests the outcome under `primary`; it is lifted to the top level,
               where stage1_record.run_cause and _outcome read it: evaluation_status, fully_correct,
@@ -28,10 +31,11 @@ Where each part comes from, field names taken from the code that writes them:
 
 Fail closed. Refused, nothing written (exit 2): a results record that is not schema v2, has no 64-hex schedule or
 ENCRYPTED-bundle hash, or does not match the store's sealed schedule; a run listed twice or missing from its record;
-a recorded entry without a field results_record.py writes; a timeout other than the pre-registered 2700 s
-(stage1_record.check_timeout); a hidden-score.json or score.json that analyze.py would refuse (malformed, for another
-task, a different inventory for the same task, a blind_id other than its directory); a score directory no scheduled
-run owns; a missing --scores directory. Everything else is passed on for stage1_record.py to classify, where missing
+a recorded entry without a field results_record.py writes (`run_record_present` included); a timeout other than the
+integer 2700, unless null for an invalid launcher-stopped run without run-record.json (stage1_record.check_timeout);
+a hidden-score.json or score.json that analyze.py would refuse (malformed, for another task, a different inventory
+for the same task, a blind_id other than its directory); a score directory no scheduled run owns; a missing --scores
+directory. Everything else is passed on for stage1_record.py to classify, where missing
 or malformed values are unattributed or infrastructure, never counted.
 """
 import argparse
@@ -56,8 +60,8 @@ RECORDED_KEYS = ("run_id", "task", "group", "recorded", "missing_files", "valid"
                  "model_ok", "timed_out", "activation", "arm_matches", "invoked", "loaded", "tool_calls",
                  "tool_counts", "tokens", "total_prompt_tokens", "total_tokens", "tokens_missing_reason",
                  "duration_seconds", "unexpected_files", "unexpected_file_count", "placeholders_excluded",
-                 "placeholders_not_empty", "placeholder_findings", "timeout_seconds", "symlink_findings",
-                 "special_findings")
+                 "placeholders_not_empty", "placeholder_findings", "timeout_seconds", "run_record_present",
+                 "symlink_findings", "special_findings")
 SCORE_FIELDS = ("evaluation_status", "requires_review", "review_subject_sha256", "inventory_sha256")
 REVIEW_FIELDS = ("tamper_review", "tamper_review_subject", "scorer_id")
 

@@ -27,20 +27,30 @@ disposition per scheduled slot, under the rules of STAGE1-RECORD.md, fixed befor
     in numerator and denominator; runs never started, or cut, because of STOP are counted separately.
 
 Amendment A1 (2026-11-30, contract v2; STAGE1-RECORD.md §7):
-  * a run whose timeout is not the pre-registered 2700 s is refused, as in analyze.py: a dry-run record is never
-    Stage 1 evidence (null only for a run the launcher stopped before it wrote run-record.json);
-  * owner decision 7 (G3-GAP-CHECK.md §6): a non-empty placeholder means a sandbox failure. The attempt is
-    infrastructure (`sandbox_failure`), so its block attempt is infrastructure-invalid, and `stop_required` holds
-    until a recorded review names the run and its placeholders. A review clears the STOP, never the invalidity;
+  * a run whose timeout is not exactly the integer 2700 is refused, as in analyze.py: a dry-run record is never
+    Stage 1 evidence. Null passes only for an invalid run the launcher stopped ("launcher stopped at step") whose
+    run-record.json is shown absent (`run_record_present` false);
+  * owner decision 7 (G3-GAP-CHECK.md §6): a non-empty placeholder means a sandbox failure. A recorded attempt with
+    one is infrastructure (`sandbox_failure`), so its block attempt is infrastructure-invalid, and `stop_required`
+    holds until a recorded review names the run and its placeholders. An unrecorded attempt (`no_record`) whose
+    placeholders_not_empty is present and not an empty list is a sandbox failure too: its block is already
+    infrastructure-invalid, and the STOP holds the same way. A review must give reviewer, reviewed_utc (ISO-8601
+    UTC ending in Z), conclusion (sandbox_breached or no_breach_found), non-blank notes and the run's exact list of
+    placeholders; a run whose list is malformed cannot be cleared. A review clears the STOP, never the invalidity;
   * unexpected files (H1) are carried per attempt and reported per arm, as a secondary outcome;
-  * each attempt carries its dispatch's schedule and encrypted-bundle SHA-256 and runner image (H6), and the record
-    lists the dispatches.
+  * each attempt carries its dispatch's schedule and encrypted-bundle SHA-256, runner image and stop_file (H6), and
+    the record lists the dispatches.
+
+The fixes from the GPT review of 6440345..8a6c92a (STAGE1-RECORD.md §7 A1.7): the null-timeout exception needs
+`run_record_present` false (finding 4); unrecorded runs with a non-empty placeholder stop (finding 2); the review's
+fields are checked (finding 5); stop_file is carried (finding 6).
 
 The output holds treatment results, so under STAGE0-SOLO.md §2.5 it is produced only at analysis time; task
 authors see only the control-only calibration feedback. Exit 0 when written, 2 when refused (an input breaks the
 contract; no partial record is written).
 """
 import argparse
+import datetime
 import json
 import re
 import sys
@@ -62,6 +72,8 @@ INFRA_LIMIT = 0.10  # DESIGN.md §6; STAGE0-SOLO.md D4
 COUNTED = ("counted", "agent")
 TIMEOUT_SECONDS = 2700  # pre-registered (lib.sh, cc_adapter.PRE_REGISTERED_TIMEOUT_SECONDS); analyze.py refuses others
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
+REVIEW_CONCLUSIONS = ("sandbox_breached", "no_breach_found")  # a sandbox review's conclusion (decision 7)
+UTC_TIMESTAMP = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d{1,9})?Z$", re.ASCII)
 STOP_REASON = ("owner decision 7 (G3-GAP-CHECK.md §6): a non-empty placeholder means a sandbox failure; the block is "
                "infrastructure-invalid and STOP holds until the case is reviewed")
 
@@ -73,7 +85,10 @@ class ContractError(ValueError):
 def check_timeout(run_id, results):
     """Refuse a recorded run whose timeout is not the pre-registered 2700 s (analyze.py; dry runs are never evidence).
 
-    Null (or absent) is accepted only for an invalid run the launcher stopped before it wrote run-record.json."""
+    Null (or absent) is accepted only for an invalid run the launcher stopped ("launcher stopped at step") whose
+    run-record.json is shown absent (`run_record_present` is false): results_record.py records the launcher's value
+    raw, so a malformed one is refused here, and a present but unreadable file proves nothing (the GPT review of
+    6440345..8a6c92a, finding 4)."""
     if not isinstance(results, dict) or results.get("recorded") is not True:
         return
     timeout = results.get("timeout_seconds")
@@ -82,23 +97,36 @@ def check_timeout(run_id, results):
     reasons = results.get("invalid_reasons")
     stopped_early = results.get("valid") is False and isinstance(reasons, list) and \
         any(isinstance(x, str) and LAUNCHER_MARK in x for x in reasons)
-    if timeout is None and stopped_early:
+    if timeout is None and stopped_early and results.get("run_record_present") is False:
         return
     raise ContractError(f"{run_id}: timeout {timeout!r} s is not the pre-registered {TIMEOUT_SECONDS} s "
                         "(dry-run records are never evidence)")
 
 
+def _names(value):
+    return isinstance(value, list) and all(isinstance(x, str) for x in value)
+
+
 def sandbox_failed(results):
     """Owner decision 7: a recorded run whose placeholders_not_empty is not an empty list of names is a sandbox
-    failure. Absent or malformed counts as failed: the protection cannot be shown to have held (fail closed)."""
-    if not isinstance(results, dict) or results.get("recorded") is not True:
+    failure. Absent or malformed counts as failed: the protection cannot be shown to have held (fail closed).
+
+    An unrecorded run (no run-status.json) is a sandbox failure when its placeholders_not_empty is present and is not
+    an empty list (a non-empty list, or a malformed value: fail closed): results_record.py still checks the captured
+    placeholders directly (the GPT review of 6440345..8a6c92a, finding 2). Its block is already
+    infrastructure-invalid (`no_record`); this makes decision 7's STOP hold as well. The field absent there means no
+    captured workspace was there to check, so nothing is claimed."""
+    if not isinstance(results, dict):
         return False
     names = results.get("placeholders_not_empty")
-    return not (isinstance(names, list) and all(isinstance(x, str) for x in names)) or bool(names)
+    if results.get("recorded") is not True:
+        return "placeholders_not_empty" in results and names != []
+    return not _names(names) or bool(names)
 
 
 def _dispatch(run_id, entry):
-    """(schedule_sha256, bundle_sha256, runner_image) of the dispatch that produced an attempt, or None if absent."""
+    """(schedule_sha256, bundle_sha256, runner_image, stop_file) of the dispatch that produced an attempt, or None if
+    absent. stop_file (STORE/sealed/STOP existed when the results record was written) must be a boolean."""
     d = entry.get("dispatch") if isinstance(entry, dict) else None
     if d is None:
         return None
@@ -106,9 +134,11 @@ def _dispatch(run_id, entry):
     if not isinstance(d, dict) or not all(isinstance(d.get(k), str) and SHA256.match(d[k])
                                           for k in ("schedule_sha256", "bundle_sha256")) \
             or not (image is None or (isinstance(image, dict) and set(image) == {"os", "version"}
-                                      and all(v is None or isinstance(v, str) for v in image.values()))):
-        raise ContractError(f"{run_id}: dispatch must carry schedule_sha256, bundle_sha256 and runner_image")
-    return d["schedule_sha256"], d["bundle_sha256"], image
+                                      and all(v is None or isinstance(v, str) for v in image.values()))) \
+            or not isinstance(d.get("stop_file"), bool):
+        raise ContractError(f"{run_id}: dispatch must carry schedule_sha256, bundle_sha256, runner_image and "
+                            "stop_file")
+    return d["schedule_sha256"], d["bundle_sha256"], image, d["stop_file"]
 
 
 def _bool(value):
@@ -290,7 +320,7 @@ def _attempt(run, entry, state, block_cause):
         sandbox_failure=sandbox_failed(results), timeout_seconds=res.get("timeout_seconds"),
         # H6 (amendment A1): the dispatch this attempt came from.
         schedule_sha256=dispatch[0] if dispatch else None, bundle_sha256=dispatch[1] if dispatch else None,
-        runner_image=dispatch[2] if dispatch else None)
+        runner_image=dispatch[2] if dispatch else None, stop_file=dispatch[3] if dispatch else None)
     return rec
 
 
@@ -341,16 +371,53 @@ def _dispatches(attempt_out):
             continue
         d = out.setdefault(a["bundle_sha256"], {"bundle_sha256": a["bundle_sha256"],
                                                 "schedule_sha256": a["schedule_sha256"],
-                                                "runner_image": a["runner_image"], "run_ids": []})
-        if (d["schedule_sha256"], d["runner_image"]) != (a["schedule_sha256"], a["runner_image"]):
-            raise ContractError(f"bundle {a['bundle_sha256'][:12]} is recorded with two schedules or runner images")
+                                                "runner_image": a["runner_image"], "stop_file": a["stop_file"],
+                                                "run_ids": []})
+        if (d["schedule_sha256"], d["runner_image"], d["stop_file"]) != \
+                (a["schedule_sha256"], a["runner_image"], a["stop_file"]):
+            raise ContractError(f"bundle {a['bundle_sha256'][:12]} is recorded with two schedules, runner images or "
+                                "stop files")
         d["run_ids"].append(a["run_id"])
     return sorted(out.values(), key=lambda d: d["run_ids"][0])
 
 
+def _utc(value):
+    """True for an ISO-8601 UTC timestamp ending in Z that names a real instant, e.g. 2026-12-01T10:00:00Z."""
+    match = isinstance(value, str) and UTC_TIMESTAMP.match(value)
+    if not match:
+        return False
+    try:
+        datetime.datetime.strptime(match.group(1), "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return False
+    return True
+
+
+def _check_review(run_id, review):
+    """A sandbox review's own fields (the GPT review of 6440345..8a6c92a, finding 5). Raises ContractError."""
+    if not isinstance(review, dict):
+        raise ContractError(f"{run_id}: a sandbox review must be an object")
+    if not (_str(review.get("reviewer")) and review["reviewer"].strip()):
+        raise ContractError(f"{run_id}: a sandbox review needs reviewer, a non-blank string")
+    if not _utc(review.get("reviewed_utc")):
+        raise ContractError(f"{run_id}: the sandbox review's reviewed_utc must be an ISO-8601 UTC timestamp ending in "
+                            "Z, e.g. 2026-12-01T10:00:00Z")
+    if review.get("conclusion") not in REVIEW_CONCLUSIONS:
+        raise ContractError(f"{run_id}: the sandbox review's conclusion must be one of {list(REVIEW_CONCLUSIONS)}")
+    if not (_str(review.get("notes")) and review["notes"].strip()):
+        raise ContractError(f"{run_id}: a sandbox review needs notes, a non-blank string")
+    if not _names(review.get("placeholders")):
+        raise ContractError(f"{run_id}: the sandbox review does not name the run's placeholders (a list of names)")
+
+
 def _sandbox_stop(attempt_out, reviews):
     """Owner decision 7: STOP holds while any sandbox failure lacks a recorded review that names its run and its
-    placeholders exactly. A review never changes a disposition."""
+    placeholders exactly. A review never changes a disposition.
+
+    A review must state reviewer, reviewed_utc (ISO-8601 UTC ending in Z), conclusion (sandbox_breached or
+    no_breach_found), non-blank notes, and placeholders: a list of names equal to the run's placeholders_not_empty.
+    A run whose placeholders_not_empty is malformed (not a list of names) cannot be cleared by any review: its case
+    stays open, with `review_rejected` saying why (the GPT review of 6440345..8a6c92a, finding 5)."""
     reviews = {} if reviews is None else reviews
     if not isinstance(reviews, dict):
         raise ContractError("sandbox reviews must be an object keyed by run_id")
@@ -360,16 +427,19 @@ def _sandbox_stop(attempt_out, reviews):
         raise ContractError(f"sandbox reviews for runs without a sandbox failure: {stray[:3]}")
     cases = []
     for run_id, a in sorted(failed.items()):
-        review = reviews.get(run_id)
+        review, rejected = reviews.get(run_id), None
         if review is not None:
-            if not isinstance(review, dict) or not all(_str(review.get(k)) and review[k].strip()
-                                                       for k in ("reviewer", "reviewed_utc", "conclusion")):
-                raise ContractError(f"{run_id}: a sandbox review needs reviewer, reviewed_utc and conclusion")
-            if "placeholders" not in review or review["placeholders"] != a["placeholders_not_empty"]:
+            _check_review(run_id, review)
+            if not _names(a["placeholders_not_empty"]):
+                rejected = "the run's placeholders_not_empty is malformed: no review can show what was found"
+            elif review["placeholders"] != a["placeholders_not_empty"]:
                 raise ContractError(f"{run_id}: the sandbox review does not name the run's placeholders")
-        cases.append({"run_id": run_id, "block": a["block"], "placeholders_not_empty": a["placeholders_not_empty"],
-                      "placeholder_findings": a["placeholder_findings"], "reviewed": review is not None,
-                      "review": review})
+        case = {"run_id": run_id, "block": a["block"], "placeholders_not_empty": a["placeholders_not_empty"],
+                "placeholder_findings": a["placeholder_findings"],
+                "reviewed": review is not None and rejected is None, "review": review}
+        if rejected:
+            case["review_rejected"] = rejected
+        cases.append(case)
     open_ = [c["run_id"] for c in cases if not c["reviewed"]]
     return {"required": bool(open_), "reason": STOP_REASON if open_ else None, "run_ids": open_, "cases": cases}
 

@@ -144,7 +144,8 @@ Every v1 field keeps its name and meaning.
 - `score` is the scorer's `hidden-score.json`, checked as `analyze.py` checks it. `score_run.py` writes `fully_correct` and `hidden_pass_fraction` under `primary`; the adapter lifts them to the top level, where the resolver reads them.
 - `review` is the `score.json` that `analyze.py` reads. The two placeholder strings that `blind_packet.py` writes before a verdict is recorded (`"not required"`, `"REQUIRED: none|suspected|confirmed"`) mean "no verdict", as in `analyze.py`.
 - `invocation` is `inspect_invocation.inspect_run` on the run's transcript.
-- Each attempt also carries its `dispatch`: `schedule_sha256`, `bundle_sha256`, `runner_image` and `stop_file` from its results record.
+- Each attempt also carries its `dispatch`: `schedule_sha256`, `bundle_sha256`, `runner_image` and `stop_file` from its results record. The resolver carries `stop_file` (a boolean, required whenever `dispatch` is given) into each attempt and each `dispatches` entry (A1.7).
+- An unrecorded entry (no `run-status.json`) is passed through as `results_record.py` wrote it, with the placeholders it found in the captured workspace (A1.3).
 - **Refused, nothing written:**
   - a results record that is not v2, lacks the encrypted bundle's hash, or does not match its store;
   - a recorded entry without a field `results_record.py` writes;
@@ -153,12 +154,17 @@ Every v1 field keeps its name and meaning.
 
 **A1.2 The timeout guard.**
 - **The rule:** a recorded run whose `timeout_seconds` is not exactly the pre-registered 2700 is refused (`ContractError`, no record written), whatever its validity. This is the guard `analyze.py` applies, so a dry-run record can never become Stage 1 evidence.
-- **The source:** the value comes from the launcher's `run-record.json`.
-- **The one exception:** null is accepted for an invalid run whose reasons include "launcher stopped at step". The launcher stops some runs before it writes `run-record.json`, and such a run is infrastructure and never counts.
+- **The source:** the value comes from the launcher's `run-record.json`, recorded raw: `2700.0`, `"2700"` or `true` stays as written and is refused by the exact-integer check, never turned into null. `run_record_present` is true when `run-record.json` exists, even if it cannot be read.
+- **The one exception:** null is accepted only for an invalid run whose reasons include "launcher stopped at step" **and** whose `run_record_present` is `false`. The launcher stops some runs before it writes `run-record.json`, and such a run is infrastructure and never counts. A null with `run_record_present` true, absent or not a boolean is refused.
 
 **A1.3 A non-empty placeholder is a sandbox failure.** Owner decision 7, verbatim: "A non-empty placeholder means a sandbox failure: the block becomes infrastructure-invalid, and an automatic STOP holds until the case is reviewed."
 - **The attempt:** a recorded attempt whose `placeholders_not_empty` is not an empty list is infrastructure, with cause `sandbox_failure`.
-- **How a placeholder is found:** `results_record.py` checks the 17 names directly in the captured workspace, not only through the post-run findings. Those findings file a symlink under `symlink` and a FIFO or device under `special`, never under `unexpected`, and an empty findings object cannot tell "checked" from "not checked". Found by the independent review of this amendment (finding 1, and finding 2).
+- **How a placeholder is found:** `results_record.py` lists a placeholder in `placeholders_not_empty` when any of these holds:
+  - its name is in the post-run findings' `unexpected` list and it is not a zero-byte regular file in the capture;
+  - its name is in the findings' `symlink` or `special` list, on that finding alone. `manifest.verify` files a symlink there and a FIFO or device there, never under `unexpected`, and `pack_evidence.py` archives regular files only, so after extraction such a placeholder is absent from the capture;
+  - it is present in the captured workspace and is not a zero-byte regular file (checked directly, without following links), because an empty findings object cannot tell "checked" from "not checked".
+  Found by the independent review of this amendment (finding 1, and finding 2), and by the GPT review of 6440345..8a6c92a (A1.7).
+- **An unrecorded run is checked too:** without `run-status.json` the run is `recorded: false` (cause `no_record`), but if its captured workspace exists the direct check still runs. A `placeholders_not_empty` that is present and not an empty list makes it a sandbox failure (`sandbox_failure: true`): its block is already infrastructure-invalid through `no_record`, the other run's cause is `block_invalidated:sandbox_failure`, and the STOP holds. Without a captured workspace the field is absent and nothing is claimed.
 - **The block's cause:** when a block cut by STOP contains a sandbox failure, every slot's cause is `block_invalidated:sandbox_failure`, whichever run had it (review finding 3).
   - An absent or malformed field counts the same way (fail closed).
   - By rule §3.1 its whole block attempt is infrastructure-invalid, even when STOP cut the block.
@@ -166,9 +172,10 @@ Every v1 field keeps its name and meaning.
   - Each case keeps the run's placeholder names.
   - From `results_record.py`, each case also keeps each file's type, size and SHA-256, never its content.
 - **Only a recorded review clears the STOP.** A review is an entry in `--sandbox-reviews`, keyed by the run.
-  - It must name exactly the run's placeholders and state `reviewer`, `reviewed_utc` and `conclusion`.
+  - It must give `placeholders`, a list of names equal to the run's `placeholders_not_empty`; `reviewer`, a non-blank string; `reviewed_utc`, an ISO-8601 UTC timestamp ending in `Z` (for example `2026-12-01T10:00:00Z`); `conclusion`, one of `"sandbox_breached"` or `"no_breach_found"`; and `notes`, a non-blank string.
   - A review never changes a disposition: the block stays infrastructure-invalid.
-  - A review for a run without a sandbox failure, or one that does not match, is refused.
+  - A review for a run without a sandbox failure, or one that does not match or lacks a field, is refused (no record written).
+  - A run whose `placeholders_not_empty` is malformed (not a list of names) cannot be cleared by any review: its case stays open, with `review_rejected` saying why, and the STOP holds.
 - **Limit:** this record is made at analysis time. Halting the next block during the runs is the launcher's job (H4), which must apply the same rule.
 
 **A1.4 Unexpected files (H1; `DESIGN.md` §5 item 2, §7 secondary outcome).**
@@ -180,23 +187,38 @@ Every v1 field keeps its name and meaning.
   - runs whose count was not recorded, which are never read as zero.
 
 **A1.5 Retention (H6).**
-- **Per attempt:** its dispatch's `schedule_sha256`, `bundle_sha256` and `runner_image`.
-- **The record** lists `dispatches`, one per encrypted bundle, with its run IDs. One bundle recorded with two schedules or two runner images is refused.
+- **Per attempt:** its dispatch's `schedule_sha256`, `bundle_sha256`, `runner_image` and `stop_file`.
+- **The record** lists `dispatches`, one per encrypted bundle, with its run IDs and `stop_file`. One bundle recorded with two schedules, two runner images or two `stop_file` values is refused.
 - **`retention_complete`** is true only when every recorded attempt names its bundle.
-- **Encrypted file only:** `results_record.py` hashes only the encrypted file. A `--bundle` whose name does not end in `.gpg`, or that starts like a gzip or tar archive, is refused.
+- **Encrypted file only:** `results_record.py` hashes only the encrypted file, shown positively. The `--bundle` name must end in `.gpg`, and the file must be an OpenPGP message: ASCII-armored (`-----BEGIN PGP MESSAGE-----`), or binary with a first packet that is a complete Public-Key (tag 1) or Symmetric-Key (tag 3) Encrypted Session Key packet of a known version, read from an old-format or new-format header (RFC 4880 §4.2). `gpg --symmetric`, as the workflows run it, writes tag 3. Anything else is refused: plaintext, a gzip or tar archive, another packet first, an indeterminate or partial length, a packet longer than the file.
 - **The runner image:**
   - `runner_image` is `{os, version}` from the runner's `ImageOS` and `ImageVersion`, or null when the environment does not provide them;
   - it is recorded only if `results_record.py` runs on the runner itself, and H4 decides where that happens.
 
 **A1.6 Other fields:**
-- each attempt also carries `timeout_seconds` and `sandbox_failure`;
+- each attempt also carries `timeout_seconds`, `sandbox_failure` and `stop_file`;
+- each recorded results entry also carries `run_record_present`;
 - the summary adds `sandbox_failures`.
+
+**A1.7 Fixes from the GPT review of 6440345..8a6c92a (2026-11-30).** No Stage 1 run exists, so no outcome is known. Each fix has a regression test that failed before it.
+1. **A symlinked or special placeholder lost in packaging** is a sandbox failure on the post-run finding alone; its `placeholder_findings` type comes from that finding when the file is absent from the capture (A1.3).
+2. **A run without `run-status.json`** still has its captured placeholders checked, and a non-empty result makes decision 7's STOP hold (A1.3).
+3. **The bundle check is positive:** an OpenPGP message is required, not just "not gzip or tar" (A1.5).
+4. **The timeout is recorded raw,** with `run_record_present`; the null exception needs that field false (A1.2).
+5. **A sandbox review is checked field by field,** and a malformed placeholder record cannot be cleared (A1.3).
+6. **`stop_file` is carried** into each attempt and dispatch entry, as A1.1 said (A1.1, A1.5).
 
 **Tests:**
 - `live/test_stage1_record.py` has 11 new cases.
 - `live/test_stage1_inputs.py` (10 cases) covers the adapter. It includes an end-to-end case: synthetic stores → `results_record.build` → `stage1_inputs.build` → `stage1_record.resolve`, with the expected dispositions.
 - `live/test_results_record.py` has 4 new cases.
 - **The v1 rehearsal cases are unchanged,** except for two things:
-  - their helper now stamps the two fields a v2 results record always holds (`timeout_seconds` 2700, `placeholders_not_empty` empty);
+  - their helper now stamps the fields a v2 results record always holds (`timeout_seconds` 2700, `placeholders_not_empty` empty, and since A1.7 `run_record_present` true);
   - the command-line case expects schema v2.
 - **18 of the new rules were broken on purpose, one at a time.** Each break made at least one test fail.
+- **A1.7 added 12 cases,** 4 in each of `live/test_results_record.py`, `live/test_stage1_record.py` and `live/test_stage1_inputs.py`; each failed before its fix. Existing cases changed only where A1.7 changes the contract:
+  - fake bundles are now OpenPGP-shaped;
+  - sandbox reviews carry the new fields;
+  - the null-timeout case states `run_record_present` false;
+  - the raw-timeout case expects `"2700"` and `true` kept, not nulled.
+- **25 of the A1.7 rules were broken on purpose, one at a time** (in a scratch copy, running these three test files). Each break made at least one test fail.

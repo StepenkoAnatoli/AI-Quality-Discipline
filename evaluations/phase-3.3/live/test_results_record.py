@@ -201,10 +201,10 @@ class ResultsRecordTests(unittest.TestCase):
     def test_retention_hashes(self):
         bundle = os.path.join(self.store, "aqd-cc-live-pilot.tar.gz.gpg")
         with open(bundle, "wb") as h:
-            h.write(b"encrypted bytes")
+            h.write(self.PGP_SKESK_OLD)  # an OpenPGP message, as gpg --symmetric writes it (review finding 3)
         result = self.build(bundle_path=bundle)
         self.assertEqual(result["bundle_sha256"],
-                         hashlib.sha256(b"encrypted bytes").hexdigest())
+                         hashlib.sha256(self.PGP_SKESK_OLD).hexdigest())
         self.assertEqual(result["schedule_sha256"],
                          "bad87ea676f335e605bf39afcab82c9b0f9f44cc4482ee883d1b079dd0425f16")
         self.assertIsNone(self.build()["bundle_sha256"])
@@ -222,7 +222,9 @@ class ResultsRecordTests(unittest.TestCase):
     def test_the_timeout_comes_from_the_launchers_run_record(self):
         cap = self.cap("NEW-02", "control")
         self.assertIsNone(self.run_rec("NEW-02", "control")["timeout_seconds"])  # the launcher stopped before it
-        for value, expected in ((2700, 2700), (60, 60), ("2700", None), (True, None)):
+        # Recorded raw (the GPT review of 6440345..8a6c92a, finding 4): the resolver's exact-int check refuses a
+        # malformed value; it is never turned into null here.
+        for value, expected in ((2700, 2700), (60, 60), ("2700", "2700"), (True, True)):
             write(os.path.join(cap, "run-record.json"), json.dumps({"timeout_seconds": value}))
             self.assertEqual(self.run_rec("NEW-02", "control")["timeout_seconds"], expected, value)
         with open(os.path.join(LIVE, "..", "..", "phase-3.2", "harness", "launch-run-cc.sh"), encoding="utf-8") as h:
@@ -277,6 +279,98 @@ class ResultsRecordTests(unittest.TestCase):
         self.assertEqual(rr.main(["--store", self.store, "--schedule", SCHEDULE_PATH, "--out",
                                   os.path.join(self.store, "r.json"), "--bundle",
                                   os.path.join(self.store, "bundle.tar.gz")]), 2)
+
+    # --- the GPT review of 6440345..8a6c92a
+    # Finding 1: pack_evidence.py records a symlink but archives only regular files, so after extraction a symlinked
+    # placeholder is ABSENT from project-final; manifest.verify filed it under "symlink" (a FIFO or device under
+    # "special"), never "unexpected". Decision 7 must fire on the findings alone.
+    def test_a_placeholder_filed_as_symlink_or_special_and_absent_after_packaging_is_a_sandbox_failure(self):
+        pf = os.path.join(self.cap("NEW-04", "control"), "project-final")
+        others = sorted(check_smoke.PLACEHOLDERS - {".env", "yarn.lock"})
+        self.make("NEW-04", "control", status__workspace_findings={
+            "unexpected": others, "symlink": [".env", "src/link.py"], "special": ["yarn.lock", "sub/.npmrc"]})
+        os.remove(os.path.join(pf, ".env"))  # as after pack_evidence.py + extraction: the symlink is not archived
+        os.remove(os.path.join(pf, "yarn.lock"))
+        rec = self.run_rec("NEW-04", "control")
+        self.assertEqual(rec["placeholders_not_empty"], [".env", "yarn.lock"])
+        self.assertEqual(rec["placeholder_findings"], [
+            {"name": ".env", "type": "symlink", "size": None, "sha256": None},
+            {"name": "yarn.lock", "type": "special", "size": None, "sha256": None}])
+        self.assertEqual(rec["unexpected_files"], [".env", "yarn.lock"])
+        self.assertEqual((rec["symlink_findings"], rec["special_findings"]), (2, 2))
+        self.assertEqual(rec["placeholders_excluded"], 15)
+        # Filed under "symlink" as well as "unexpected", with a zero-byte file in the capture: the finding wins, and
+        # the placeholder is not also counted as excluded.
+        self.make("NEW-04", "control", status__workspace_findings={
+            "unexpected": sorted(check_smoke.PLACEHOLDERS), "symlink": [".env"]})
+        rec = self.run_rec("NEW-04", "control")
+        self.assertEqual((rec["placeholders_not_empty"], rec["placeholders_excluded"]), ([".env"], 16))
+        self.assertEqual(rec["placeholder_findings"][0]["type"], "file")  # the capture's own type, when present
+
+    # Finding 2: a run without run-status.json still has its captured placeholders checked (decision 7).
+    def test_a_run_without_run_status_still_has_its_placeholders_checked(self):
+        cap = self.cap("NEW-03", "control")
+        os.remove(os.path.join(cap, "run-status.json"))
+        write(os.path.join(cap, "project-final", ".env"), "SECRET=1\n")
+        rec = self.run_rec("NEW-03", "control")
+        self.assertIs(rec["recorded"], False)
+        self.assertEqual(rec["missing_files"], ["run-status.json"])
+        self.assertEqual(rec["placeholders_not_empty"], [".env"])
+        self.assertEqual(rec["placeholder_findings"], [{"name": ".env", "type": "file", "size": 9,
+                                                        "sha256": hashlib.sha256(b"SECRET=1\n").hexdigest()}])
+        self.assertNotIn("valid", rec)
+        cap = self.cap("NEW-02", "control")
+        os.remove(os.path.join(cap, "run-status.json"))
+        rec = self.run_rec("NEW-02", "control")
+        self.assertEqual((rec["recorded"], rec["placeholders_not_empty"], rec["placeholder_findings"]), (False, [], []))
+        shutil.rmtree(os.path.join(cap, "project-final"))  # nothing to check: nothing is claimed
+        self.assertNotIn("placeholders_not_empty", self.run_rec("NEW-02", "control"))
+
+    # Finding 3: the bundle must be positively an OpenPGP message, not just "not gzip or tar".
+    PGP_SKESK_OLD = bytes.fromhex("8c0d0409030a7b02787aaabd75e8ffd2cb4901a0c8e1c887")  # gpg --symmetric AES256
+    PGP_SKESK_NEW = bytes.fromhex("c30d0409030a7b02787aaabd75e8ffd2cb4901a0c8e1c887")
+    PGP_PKESK_OLD = bytes.fromhex("848c03") + bytes(140)  # tag 1, old format, 1-octet length, version 3
+    PGP_PKESK_NEW = bytes.fromhex("c1c06c03") + bytes(299)  # tag 1, new format, 2-octet length (300), version 3
+    ARMORED = b"-----BEGIN PGP MESSAGE-----\n\njA0ECQMKexample\n-----END PGP MESSAGE-----\n"
+
+    def test_the_bundle_must_be_an_openpgp_message(self):
+        accepted = (self.PGP_SKESK_OLD, self.PGP_SKESK_NEW, self.PGP_PKESK_OLD, self.PGP_PKESK_NEW, self.ARMORED)
+        for i, data in enumerate(accepted):
+            path = os.path.join(self.store, f"ok{i}.tar.gz.gpg")
+            with open(path, "wb") as h:
+                h.write(data)
+            self.assertEqual(self.build(bundle_path=path)["bundle_sha256"], hashlib.sha256(data).hexdigest(), i)
+        refused = (b"encrypted bytes", b"plain text that is not encrypted\n", b"",
+                   bytes.fromhex("d20c01") + bytes(12),  # tag 18 (encrypted data) first: no session key packet
+                   bytes.fromhex("8f0d0409030a7b02787aaabd75e8ff"),  # old format, tag 3, indeterminate length
+                   bytes.fromhex("c3e20409030a") + bytes(8),  # new format, tag 3, partial body length
+                   bytes.fromhex("8c0d0409"),  # header claims 13 octets, the file ends first
+                   bytes.fromhex("8c0d0209030a7b02787aaabd75e8ff"),  # tag 3, unknown version 2
+                   bytes.fromhex("848c09") + bytes(140),  # tag 1, unknown version 9
+                   bytes.fromhex("880d0409030a7b02787aaabd75e8ff"),  # tag 2 (signature) first
+                   b"-----BEGIN PGP SIGNATURE-----\n")
+        for i, data in enumerate(refused):
+            path = os.path.join(self.store, f"bad{i}.tar.gz.gpg")
+            with open(path, "wb") as h:
+                h.write(data)
+            with self.assertRaisesRegex(ValueError, "not an OpenPGP", msg=i):
+                self.build(bundle_path=path)
+
+    # Finding 4: the launcher's timeout is recorded raw, with whether run-record.json exists at all.
+    def test_the_launchers_timeout_is_recorded_raw_with_whether_its_record_exists(self):
+        cap = self.cap("NEW-02", "control")
+        rec = self.run_rec("NEW-02", "control")
+        self.assertEqual((rec["timeout_seconds"], rec["run_record_present"]), (None, False))
+        for value in (2700, 60, 2700.0, "2700", True, None):
+            write(os.path.join(cap, "run-record.json"), json.dumps({"timeout_seconds": value}))
+            rec = self.run_rec("NEW-02", "control")
+            self.assertEqual((rec["timeout_seconds"], rec["run_record_present"]), (value, True), value)
+            self.assertIs(type(rec["timeout_seconds"]), type(value))
+        write(os.path.join(cap, "run-record.json"), json.dumps({"run_id": "x"}))  # the field is missing
+        self.assertEqual(self.run_rec("NEW-02", "control")["run_record_present"], True)
+        write(os.path.join(cap, "run-record.json"), "{not json")  # unparsable: still present
+        rec = self.run_rec("NEW-02", "control")
+        self.assertEqual((rec["timeout_seconds"], rec["run_record_present"]), (None, True))
 
     def test_cli(self):
         out = os.path.join(self.store, "results.json")

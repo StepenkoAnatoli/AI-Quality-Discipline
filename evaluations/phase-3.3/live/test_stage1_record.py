@@ -60,8 +60,13 @@ def stamp_v2(entry):
     res = entry.get("results") if isinstance(entry, dict) else None
     if isinstance(res, dict) and res.get("recorded") is True:
         res.setdefault("timeout_seconds", 2700)
+        res.setdefault("run_record_present", True)  # the launcher wrote run-record.json (review finding 4)
         res.setdefault("placeholders_not_empty", [])
     return entry
+
+
+REVIEW = {"reviewer": "owner", "reviewed_utc": "2026-12-01T10:00:00Z", "conclusion": "no_breach_found",
+          "notes": "bind mount failed before the run; fixed"}
 
 
 class Stage1RecordTests(unittest.TestCase):
@@ -361,9 +366,9 @@ class Stage1RecordTests(unittest.TestCase):
             self.resolve([dict(x, block=["b1"]) for x in pair("b1")], {}, {})
 
 
-def dispatched(entry, bundle="b0" * 32, schedule="5c" * 32, image=None):
+def dispatched(entry, bundle="b0" * 32, schedule="5c" * 32, image=None, stop_file=False):
     entry["dispatch"] = {"schedule_sha256": schedule, "bundle_sha256": bundle, "runner_image": image,
-                         "stop_file": False}
+                         "stop_file": stop_file}
     return entry
 
 
@@ -407,10 +412,34 @@ class AmendmentA1Tests(unittest.TestCase):
 
     def test_a_null_timeout_is_accepted_only_for_a_run_stopped_before_its_run_record(self):
         early = invalid("launcher stopped at step 'build-home'")
-        early["results"]["timeout_seconds"] = None
+        early["results"].update(timeout_seconds=None, run_record_present=False)
         r = self.resolve(pair("b1"), {"b1-c": early, "b1-t": ok(True)}, {"b1": done()})
         self.assertEqual(self.slot(r, "b1:control")["cause"], "launcher_stopped")
         self.assertEqual(r["blocks"]["b1"], "infrastructure_invalid")
+
+    # The GPT review of 6440345..8a6c92a, finding 4: null proves nothing unless run-record.json was absent.
+    def test_a_null_timeout_needs_proof_that_the_run_record_is_absent(self):
+        for present in (True, None, "no", 0):
+            early = invalid("launcher stopped at step 'build-home'")
+            early["results"].update(timeout_seconds=None, run_record_present=present)
+            with self.assertRaisesRegex(s1.ContractError, "pre-registered 2700"):
+                self.resolve(pair("b1"), {"b1-c": early, "b1-t": ok(True)}, {"b1": done()})
+        runs = pair("b1")
+        early = self.stamped(runs, "b1-c", invalid("launcher stopped at step 'x'"), v2=False)
+        early["results"].update(timeout_seconds=None, placeholders_not_empty=[])  # run_record_present absent
+        with self.assertRaisesRegex(s1.ContractError, "pre-registered 2700"):
+            s1.resolve({"runs": runs}, {"b1-c": early, "b1-t": self.stamped(runs, "b1-t", ok(True))}, {"b1": done()})
+        # Absent run-record.json, but the run is valid or not launcher-stopped: still refused.
+        for entry in (ok(True), invalid("session ended with a provider/API error (x)")):
+            entry["results"].update(timeout_seconds=None, run_record_present=False)
+            with self.assertRaisesRegex(s1.ContractError, "pre-registered 2700"):
+                self.resolve(pair("b1"), {"b1-c": entry, "b1-t": ok(True)}, {"b1": done()})
+        # A malformed value recorded raw from run-record.json is refused, launcher-stopped or not.
+        for raw in (2700.0, "2700", True):
+            early = invalid("launcher stopped at step 'build-home'")
+            early["results"].update(timeout_seconds=raw, run_record_present=True)
+            with self.assertRaisesRegex(s1.ContractError, "pre-registered 2700"):
+                self.resolve(pair("b1"), {"b1-c": early, "b1-t": ok(True)}, {"b1": done()})
 
     def test_the_cli_writes_nothing_for_a_dry_run_record(self):
         with tempfile.TemporaryDirectory() as d:
@@ -454,8 +483,7 @@ class AmendmentA1Tests(unittest.TestCase):
 
     def test_a_recorded_review_clears_the_stop_but_not_the_invalidity(self):
         runs, attempts = pair("b1"), {"b1-c": ok(True), "b1-t": self.sandbox([".env", "package.json"])}
-        review = {"b1-t": {"placeholders": [".env", "package.json"], "reviewer": "owner",
-                           "reviewed_utc": "2026-12-01T10:00:00Z", "conclusion": "bind mount failed; fixed"}}
+        review = {"b1-t": dict(REVIEW, placeholders=[".env", "package.json"])}
         r = s1.resolve({"runs": runs}, {k: self.stamped(runs, k, v) for k, v in attempts.items()}, {"b1": done()},
                        review)
         self.assertIs(r["stop_required"], False)
@@ -546,6 +574,96 @@ class AmendmentA1Tests(unittest.TestCase):
             self.resolve(pair("b1"), {"b1-c": dispatched(ok(True)), "b1-t": dispatched(ok(True), schedule="5d" * 32)},
                          {"b1": done()})
 
+    # --- the GPT review of 6440345..8a6c92a
+    # Finding 2: a run without run-status.json is unrecorded, but its captured placeholders were still checked.
+    def test_an_unrecorded_run_with_a_non_empty_placeholder_requires_stop(self):
+        lost = {"results": {"recorded": False, "missing_files": ["run-status.json"],
+                            "placeholders_not_empty": [".env"],
+                            "placeholder_findings": [{"name": ".env", "type": "file", "size": 9, "sha256": "ab" * 32}]}}
+        r = self.resolve(pair("b1"), {"b1-c": lost, "b1-t": ok(True)}, {"b1": done()})
+        self.assertEqual(self.slot(r, "b1:control")["cause"], "no_record")
+        self.assertEqual(self.slot(r, "b1:treatment")["cause"], "block_invalidated:sandbox_failure")
+        self.assertEqual(r["blocks"]["b1"], "infrastructure_invalid")
+        self.assertIs(self.attempt(r, "b1-c")["sandbox_failure"], True)
+        self.assertEqual((r["stop_required"], r["stop"]["run_ids"]), (True, ["b1-c"]))
+        self.assertEqual(r["stop"]["cases"][0]["placeholder_findings"][0]["size"], 9)
+        self.assertEqual(r["summary"]["sandbox_failures"], 1)
+        runs = pair("b1")
+        r = s1.resolve({"runs": runs}, {"b1-c": lost, "b1-t": self.stamped(runs, "b1-t", ok(True))}, {"b1": done()},
+                       {"b1-c": dict(REVIEW, placeholders=[".env"])})
+        self.assertIs(r["stop_required"], False)  # a recorded review clears it; the block stays invalid
+        self.assertEqual(r["blocks"]["b1"], "infrastructure_invalid")
+        # Unrecorded with nothing found, or with nothing checked (no capture): no sandbox failure is claimed.
+        for results in ({"recorded": False, "missing_files": ["run-status.json"], "placeholders_not_empty": []},
+                        {"recorded": False, "missing_files": ["capture"]}):
+            r = self.resolve(pair("b1"), {"b1-c": {"results": results}, "b1-t": ok(True)}, {"b1": done()})
+            self.assertEqual((self.slot(r, "b1:control")["cause"], r["stop_required"]), ("no_record", False))
+            self.assertEqual(self.slot(r, "b1:treatment")["cause"], "block_invalidated:no_record")
+        # Present but malformed fails closed, as for a recorded run.
+        for value in (".env", None, {"a": 1}):
+            results = {"recorded": False, "missing_files": ["run-status.json"], "placeholders_not_empty": value}
+            r = self.resolve(pair("b1"), {"b1-c": {"results": results}, "b1-t": ok(True)}, {"b1": done()})
+            self.assertIs(r["stop_required"], True, value)
+
+    # Finding 5: a review must say when, what was concluded and why, and name exactly the run's placeholders.
+    def test_a_sandbox_review_must_be_complete_and_well_formed(self):
+        runs, attempts = pair("b1"), {"b1-c": ok(True), "b1-t": self.sandbox([".env", "package.json"])}
+
+        def resolve(review):
+            return s1.resolve({"runs": runs}, {k: self.stamped(runs, k, v) for k, v in attempts.items()},
+                              {"b1": done()}, {"b1-t": review})
+        good = dict(REVIEW, placeholders=[".env", "package.json"])
+        for conclusion in ("sandbox_breached", "no_breach_found"):
+            for utc in ("2026-12-01T10:00:00Z", "2026-12-01T10:00:00.123Z"):
+                self.assertIs(resolve(dict(good, conclusion=conclusion, reviewed_utc=utc))["stop_required"], False)
+        bad = [(dict(good, reviewed_utc=v), "reviewed_utc") for v in
+               ("2026-12-01", "2026-12-01T10:00:00", "2026-12-01T10:00:00+00:00", "2026-13-01T10:00:00Z",
+                "2026-12-01 10:00:00Z", "yesterday", 20261201, None)]
+        bad += [(dict(good, conclusion=v), "conclusion") for v in ("reviewed", "fixed", "", None)]
+        bad += [(dict(good, notes=v), "notes") for v in (" ", "", None, ["x"])]
+        bad += [({k: v for k, v in good.items() if k != "notes"}, "notes"),
+                (dict(good, reviewer=" "), "reviewer"),
+                (dict(good, placeholders=".env"), "does not name"),
+                (dict(good, placeholders=[".env", 1]), "does not name"),
+                (dict(good, placeholders=["package.json", ".env"]), "does not name")]
+        for review, message in bad:
+            with self.assertRaisesRegex(s1.ContractError, message, msg=review):
+                resolve(review)
+        # A run whose placeholder record is malformed cannot be cleared by any review: STOP stays.
+        for value in ("package.json", None, [1]):
+            entry = self.sandbox()
+            entry["results"]["placeholders_not_empty"] = value
+            attempts = {"b1-c": ok(True), "b1-t": entry}
+            r = resolve(dict(good, placeholders=["package.json"]))
+            self.assertIs(r["stop_required"], True, value)
+            self.assertEqual(r["stop"]["run_ids"], ["b1-t"])
+            self.assertIs(r["stop"]["cases"][0]["reviewed"], False)
+
+    # Finding 6: the dispatch's stop_file (STORE/sealed/STOP) is carried, as §7 A1.1 says.
+    def test_the_stop_file_is_carried_per_attempt_and_per_dispatch(self):
+        r = self.resolve(pair("b1") + pair("b2", rep=2),
+                         {"b1-c": dispatched(ok(True), stop_file=True), "b1-t": dispatched(ok(True), stop_file=True),
+                          "b2-c": dispatched(ok(True), bundle="b1" * 32),
+                          "b2-t": dispatched(ok(True), bundle="b1" * 32)},
+                         {"b1": done(), "b2": done()})
+        self.assertIs(self.attempt(r, "b1-t")["stop_file"], True)
+        self.assertIs(self.attempt(r, "b2-t")["stop_file"], False)
+        self.assertEqual([(d["bundle_sha256"], d["stop_file"]) for d in r["dispatches"]],
+                         [("b0" * 32, True), ("b1" * 32, False)])
+        r = self.resolve(pair("b1"), {"b1-c": ok(True), "b1-t": ok(True)}, {"b1": done()})
+        self.assertIsNone(self.attempt(r, "b1-c")["stop_file"])
+        for value in (None, "yes", 1):
+            with self.assertRaisesRegex(s1.ContractError, "dispatch must carry"):
+                self.resolve(pair("b1"), {"b1-c": dispatched(ok(True), stop_file=value), "b1-t": ok(True)},
+                             {"b1": done()})
+        entry = dispatched(ok(True))
+        del entry["dispatch"]["stop_file"]
+        with self.assertRaisesRegex(s1.ContractError, "dispatch must carry"):
+            self.resolve(pair("b1"), {"b1-c": entry, "b1-t": ok(True)}, {"b1": done()})
+        with self.assertRaisesRegex(s1.ContractError, "stop files"):
+            self.resolve(pair("b1"), {"b1-c": dispatched(ok(True)), "b1-t": dispatched(ok(True), stop_file=True)},
+                         {"b1": done()})
+
     def test_the_cli_reads_sandbox_reviews_and_reports_stop(self):
         with tempfile.TemporaryDirectory() as d:
             entry = stamp_v2(self.sandbox())
@@ -555,8 +673,7 @@ class AmendmentA1Tests(unittest.TestCase):
             paths = {}
             for name, data in (("s", {"runs": pair("b1")}), ("a", {"b1-c": entry, "b1-t": twin}),
                                ("b", {"b1": done()}),
-                               ("r", {"b1-c": {"placeholders": ["package.json"], "reviewer": "owner",
-                                               "reviewed_utc": "2026-12-01", "conclusion": "reviewed"}})):
+                               ("r", {"b1-c": dict(REVIEW, placeholders=["package.json"])})):
                 paths[name] = os.path.join(d, name + ".json")
                 with open(paths[name], "w") as h:
                     json.dump(data, h)

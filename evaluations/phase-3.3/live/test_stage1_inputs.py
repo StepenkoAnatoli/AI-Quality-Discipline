@@ -73,7 +73,11 @@ class Store:
         write(self.schedule_path, json.dumps(self.schedule, indent=2))
         self.bundle = os.path.join(root, f"aqd-{name}.tar.gz.gpg")
         with open(self.bundle, "wb") as h:
-            h.write(b"\x8c\x0d\x04\x09\x03\x02" + name.encode())  # an OpenPGP symmetric-key packet header
+            # A complete OpenPGP Symmetric-Key Encrypted Session Key packet as gpg --symmetric --cipher-algo AES256
+            # writes it (old format, tag 3, 13 octets: v4, AES256, iterated-salted S2K, SHA-512, salt, count), then
+            # bytes that make each store's bundle hash distinct.
+            h.write(b"\x8c\x0d\x04\x09\x03\x0a" + hashlib.sha256(name.encode()).digest()[:8] + b"\xff"
+                    + b"\xd2" + name.encode())
         for run in self.schedule["runs"]:
             self.make(run)
 
@@ -199,7 +203,9 @@ class Stage1InputsTests(unittest.TestCase):
         # A recorded review clears the STOP; the block stays infrastructure-invalid.
         failed = b.run("H6", 1, "control")["run_id"]
         record = self.resolve(self.inputs(), {failed: {"placeholders": ["package.json"], "reviewer": "owner",
-                                                       "reviewed_utc": "2026-12-01", "conclusion": "reviewed"}})
+                                                       "reviewed_utc": "2026-12-01T10:00:00Z",
+                                                       "conclusion": "no_breach_found",
+                                                       "notes": "fixture write; sandbox mount intact"}})
         self.assertIs(record["stop_required"], False)
         self.assertEqual(self.slot(record, b, "H6", 1, "control")["cause"], "sandbox_failure")
 
@@ -234,6 +240,63 @@ class Stage1InputsTests(unittest.TestCase):
         os.remove(os.path.join(a.cap(a.run("H1", 1, "control")), "run-record.json"))
         record = self.resolve(self.inputs())
         self.assertEqual(self.slot(record, a, "H1", 1, "control")["cause"], "launcher_stopped")
+
+    # ------------------------------------------------------------------ the GPT review of 6440345..8a6c92a
+    def test_an_unrecorded_run_with_a_written_placeholder_stops_end_to_end(self):
+        # Finding 2: no run-status.json, so the run is unrecorded; its captured placeholders are still checked, the
+        # adapter passes the entry through, and decision 7's STOP fires.
+        b = self.b
+        lost = b.run("H6", 1, "treatment")
+        cap = b.cap(lost)
+        os.remove(os.path.join(cap, "run-status.json"))
+        write(os.path.join(cap, "project-final", ".npmrc"), "//registry/:_authToken=x\n")
+        attempts = self.inputs()
+        res = attempts[lost["run_id"]]["results"]
+        self.assertEqual((res["recorded"], res["placeholders_not_empty"]), (False, [".npmrc"]))
+        record = self.resolve(attempts)
+        self.assertEqual(self.slot(record, b, "H6", 1, "treatment")["cause"], "no_record")
+        self.assertEqual(self.slot(record, b, "H6", 1, "control")["cause"], "block_invalidated:sandbox_failure")
+        self.assertEqual((record["stop_required"], record["stop"]["run_ids"]), (True, [lost["run_id"]]))
+        self.assertEqual(record["stop"]["cases"][0]["placeholder_findings"][0]["size"], 25)
+        record = self.resolve(attempts, {lost["run_id"]: {
+            "placeholders": [".npmrc"], "reviewer": "owner", "reviewed_utc": "2026-12-01T10:00:00Z",
+            "conclusion": "sandbox_breached", "notes": "the placeholder bind mount was missing"}})
+        self.assertIs(record["stop_required"], False)
+
+    def test_a_symlinked_placeholder_lost_in_packaging_stops_end_to_end(self):
+        # Finding 1, the realistic path: manifest.verify filed .env under "symlink", and pack_evidence.py did not
+        # archive it, so it is absent from the decrypted capture.
+        a = self.a
+        run = a.run("H1", 2, "control")
+        a.make(run, status={"workspace_findings": {"unexpected": sorted(rr.PLACEHOLDERS - {".env"}),
+                                                   "symlink": [".env"]}})
+        os.remove(os.path.join(a.cap(run), "project-final", ".env"))
+        record = self.resolve(self.inputs())
+        self.assertEqual(self.slot(record, a, "H1", 2, "control")["cause"], "sandbox_failure")
+        self.assertEqual(record["stop"]["cases"][0]["placeholder_findings"],
+                         [{"name": ".env", "type": "symlink", "size": None, "sha256": None}])
+        self.assertIs(record["stop_required"], True)
+
+    def test_a_malformed_launcher_timeout_is_refused_not_nulled(self):
+        # Finding 4: "2700" or 2700.0 in run-record.json used to become null and pass as "stopped early".
+        a = self.a
+        early = {"valid": False, "invalid_reasons": ["launcher stopped at step 'build-home'"]}
+        for value in ("2700", 2700.0, True):
+            a.make(a.run("H1", 1, "control"), status=early, record={"timeout_seconds": value})
+            with self.assertRaisesRegex(s1.ContractError, "pre-registered 2700"):
+                self.inputs()
+        a.make(a.run("H1", 1, "control"), status=early)
+        write(os.path.join(a.cap(a.run("H1", 1, "control")), "run-record.json"), "{truncated")
+        with self.assertRaisesRegex(s1.ContractError, "pre-registered 2700"):
+            self.inputs()  # present but unreadable: absence is not proven
+
+    def test_the_stop_file_reaches_each_attempt_and_dispatch(self):
+        # Finding 6: STORE/sealed/STOP, recorded by results_record.py, is carried through the adapter and resolver.
+        write(os.path.join(self.b.root, "sealed", "STOP"), "")
+        record = self.resolve(self.inputs())
+        self.assertEqual([d["stop_file"] for d in record["dispatches"]], [False, True])
+        self.assertIs(self.attempt(record, self.b, "H6", 1, "control")["stop_file"], True)
+        self.assertIs(self.attempt(record, self.a, "H1", 1, "control")["stop_file"], False)
 
     # ------------------------------------------------------------------ derived from the code that writes the fields
     def test_the_score_is_lifted_from_the_scorers_primary_block(self):
