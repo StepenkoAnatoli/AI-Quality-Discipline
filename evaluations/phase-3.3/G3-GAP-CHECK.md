@@ -1,0 +1,92 @@
+# Gate G3: gap check before Stage 1 (2026-11-30)
+
+**Status:** a read-only check of branch `ccr-9debe5c3-6udhlu` at `6a87f27`. Nothing was changed, run live or dispatched.
+- **Tests:** all offline tests pass (Phase 3.3 `live/` 197; Phase 3.2 `test_harness` 68, `test_scoring` 49, `test_difficulty` 69). `test_sandbox` needs Docker and was not run here.
+- **The gate itself** (`STAGE0-PLAN.md` §5, G3): every harness item of §4 merged with green CI and mock rehearsals, and the `DESIGN.md` §9 freeze recorded, before any Stage 1 run.
+- **The finding:** G3 is not met. The 28-task benchmark is frozen (`D2-BUILD.md` §7), but the harness path that Stage 1 would run does not exist yet.
+
+The names H1–H6 below are the **harness items** of `STAGE0-PLAN.md` §4, not the benchmark tasks with the same names.
+
+## 0. A cost risk to close now, independent of G3
+
+`.github/workflows/phase3-ab-run.yml` on `main` is the Phase 3.2 A/B run.
+- **What it uses:** **repository** secrets `ANTHROPIC_API_KEY`, `AQD_NEW04_HIDDEN_B64` and `AQD_RESULTS_PASSPHRASE` (lines 478–480, 589, 659, 722–723).
+- **Its only guards:** a manual dispatch from `main`, attempt 1, and typing `RUN-NEW04-AB` (lines 483–486). It has no environment, no required reviewer and no single-use check.
+- **The risk:** if those secrets still exist, one dispatch spends API money. Their existence cannot be checked from here.
+- **The owner's step:** in the repository's Settings → Secrets and variables → Actions, delete `ANTHROPIC_API_KEY`, and the other two if Phase 3.2 is finished.
+- **The code step:** retire the workflow file in a reviewed PR.
+
+## 1. Harness items (`STAGE0-PLAN.md` §4)
+
+| Item | Status | What exists | What is missing | Effort |
+|---|---|---|---|---|
+| **H1** unexpected files as an outcome | partial | `live/results_record.py` excludes the 17 zero-byte placeholders by name, size and file type, and lists everything else; tested | Nothing calls `results_record.py`. `stage1_record.py` and the analysis drop the field, so it is not reported per arm (`DESIGN.md` §7). What a non-empty placeholder means in Stage 1 is undecided | small |
+| **H2** scope violation as an outcome, `strictly_correct` | partial | The Stage 1 resolver (`stage1_record.py`) and `difficulty.py` treat it as a 0 for the arm, and compute `strictly_correct`; tested with synthetic inputs | `run_status.py` still makes every scope violation INVALID; `score-all.sh` skips invalid runs, so such a run is never scored. The "valid run with a scope violation" case can therefore never arise. `analyze.py` has no `strictly_correct`. Needs a versioned validity mode that leaves Phase 3.2 unchanged | medium |
+| **H3** control-only calibration schedule kind | missing | `schedule.py --counterbalance` makes paired blocks only | No control-only kind; no `kind`, `tier` or `replaces_block` fields. `KNOWN_TASKS` holds only the Phase 3.2 IDs, so it cannot schedule any of the 28 tasks. Its output is refused by `stage1_record.py`. The native preflight also accepts pairs only | medium |
+| **H4** multi-run live dispatch | missing | Three single-list live jobs (probe, SMOKE, pilot), each with: a typed-confirmation guard, an approval-commit check, environment verification, a single-use environment, a step-scoped token and encrypted evidence. The offline resolver `stage1_record.py` | **Every requirement is missing:** per-block dispatch under 6 h; one stage approval listing every run ID; a server-side "each run ID at most once" ledger (the current single-use check would refuse the second block); a STOP that survives the runner; usage-limit detection in the launcher. **Also missing:** its own security audit, and the mock rehearsal of `STAGE1-RECORD.md` (block cancellation, replacement, timeout, scope violation, replay refused) | **large** |
+| **H5** private task delivery | partial | The task list (`AQD_TASKS`); the consumer side of the hidden-pack layout in `score-all.sh`; a Phase 3.2 precedent (`hidden_pack.py` in the A/B workflow: pinned per-file hashes, safe extraction, decode only after the agent account is locked) | `AQD_TASK_ROOT`; the 28 IDs in `KNOWN_TASKS`; a pack tool and a verifier against the freeze manifest; a transport; tests and a rehearsal. No live job has ever scored | medium |
+| **H6** retention | partial | `results_record.py` hashes a bundle and the schedule; tested | Archiving is manual: artifacts are kept 1 day, and the hashes were copied by hand for the probe, SMOKE and pilot. `pack_evidence.py` has no Stage 1 kind. The Stage 1 record carries no bundle hashes. Hashing must happen before decryption, because Stage 1 bundles stay sealed until the confirmatory analysis | small–medium |
+
+**A missing link across H1, H2 and H6:**
+- No tool builds the per-run input that `stage1_record.py` expects.
+- The scorer writes `fully_correct` and `hidden_pass_fraction` under `primary`, and the resolver reads them at the top level.
+- An adapter with tests is needed (small).
+
+## 2. The freeze record (`DESIGN.md` §9)
+
+| Item | Tooling | State |
+|---|---|---|
+| Rubric, ratings and plan frozen, pinned by SHA-256; `status: frozen`, confirmatory inference sets | `difficulty.load_plan` enforces all three | Not done. The only plan is `analysis-plan-historical.json` (draft). How a public plan pins private rating files is unresolved |
+| Private hashes | | **Done**: `D2-BUILD.md` §7 |
+| Skill SHA-256, model ID and variant, CLI version, sandbox image digest | The pins exist in the workflow, the approvals and `score-all.sh` | Not collected in a freeze record. `DESIGN.md` §9 still says "OpenCode version"; Stage 1 uses the Claude Code CLI |
+| Thresholds, purpose, power, stop rules | Plan fields are checked. The stop rule is hard-coded in `stage1_record.py` | Waits for the owner's choice (§4 below) |
+| Seeded counterbalanced schedule | `--counterbalance` exists and is tested | Blocked by H3 |
+| S/D variant draw | none | Missing (small) |
+| Sealed calibration/confirmatory draw | none; `difficulty.py` only reads each task's set | Missing (small) |
+
+## 3. Review items still open
+
+| Source | Item | Blocks Stage 1? |
+|---|---|---|
+| Finding 3 (`REVIEW-2026-11-26.md`) | End-to-end rehearsal of the Stage 1 record | Yes. Waits for the H4 rehearsal |
+| Finding 4 | The "semantic check-to-obligation review" is still open in the review table. The coverage audits (`D2-BUILD.md` §3) do this work; close it explicitly | Record-keeping only |
+| Finding 13 | The sensitivity analysis that includes failed original blocks. The data is kept; no analysis reads it | Yes, before the plan freezes |
+| Finding 14 | Per-turn usage for interrupted sessions | Yes; built with the H4 instrumentation |
+| Finding 15 | The stop-rule design | Owner decision |
+| Finding 17 | The qualified G1 timing claim | No |
+| `STAGE1-RECORD.md` §6 | Ratify the rerun rule; `replaces_block` in `schedule.py`; `analyze.py` reads slots through the resolver | Yes |
+| `INTEGRATION-DRYRUN.md` | The analysis guard that rejects any timeout other than 2700 s | Yes (small) |
+| `PRE-LIVE-AUDIT.md` | Its accepted residual risks (self-approval; an approval file binds values but does not prove identity; token revocation cannot be verified) | Re-assess in the H4 audit, since multi-dispatch makes them more serious |
+
+## 4. Decisions for the owner
+
+1. **The cost risk in §0:** delete the repository secrets, and retire the A/B workflow.
+2. **The Stage 1 stop-rule design** (finding 15): keep 2 tasks × 4 repetitions with the clustered table, or 4 hard calibration tasks × 2.
+3. **How Stage 1 runs are paid for.** `DESIGN.md` §10 estimates about $29, with a $60 cap. Nothing runs without written approval of the model, the run count and the cap.
+4. **Public or private prompts.** `DESIGN.md` §11 says prompts are public by design. `G2-BUILD.md` and `D2-BUILD.md` keep prompts and projects private until the runs are complete. This decides whether H5 must deliver the projects and prompts as well as the hidden tests.
+5. **The rerun rule** of `STAGE1-RECORD.md`: ratify it as written, or narrow it.
+6. **The run ledger design for H4:**
+   - (a) one shared stage environment, with a ledger that maps each deployment to its block; this relies on GitHub behaviour that must first be verified;
+   - (b) one environment per block, about 32, which reuses the proven single-use check but means heavier set-up.
+7. **The H5 transport:**
+   - an environment-scoped secret per task pack;
+   - a read-only, step-scoped credential to the private repository at the frozen commit;
+   - scoring offline in the pinned container on the owner's machine (which needs a cgroup v2 host).
+8. **A non-empty placeholder file in Stage 1:** a flag in the results, or an invalid run.
+
+## 5. Suggested order of work (all offline, each a reviewed PR)
+
+1. **§0:** the owner's step takes minutes; the PR retiring the workflow is small.
+2. **Small items:**
+   - the per-run adapter for the scorer's output;
+   - H1 carried into the Stage 1 record;
+   - H6 hashing;
+   - the 28 IDs in the scheduler;
+   - the two sealed draws;
+   - the timeout guard.
+3. **H2 and H3** (medium each), with `replaces_block`.
+4. **H5** (medium), once decisions 4 and 7 are made.
+5. **H4** (large), once decisions 2, 5 and 6 are made, with its own security audit and the full mock rehearsal, which also closes finding 3.
+6. **The freeze record and the frozen plan** (§2). Then G3 can be assessed.
+
+**Rough total:** one to two weeks of agent work including review cycles, plus the owner's decisions and environment set-up. No model run, no spending and no live dispatch is needed for any of it.
