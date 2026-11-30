@@ -6,14 +6,16 @@
 
 Schema v2 (2026-11-30, STAGE1-RECORD.md amendment A1) adds `timeout_seconds`, `run_record_present` and
 `placeholder_findings` per run and `runner_image` per dispatch; every v1 field is unchanged. The fixes from the GPT
-review of 6440345..8a6c92a (findings 1 to 4, STAGE1-RECORD.md §7 A1.7) are described below where they apply.
+review of 6440345..8a6c92a (findings 1 to 4, STAGE1-RECORD.md §7 A1.7) and from the GPT review of PR #21 (findings
+1 to 3, §7 A1.8) are described below where they apply.
 
 One record file per store, that is per dispatch: one sealed schedule, one encrypted bundle. --schedule must be
 byte-identical to STORE/sealed/schedule.json, or the tool refuses (a wrong schedule would otherwise record every run
 as missing).
 
 Reads only the harness's own per-run records under STORE/captures/<run>/ (run-status.json, export-checks.json,
-run-record.json) and, for the placeholder size check, STORE/captures/<run>/project-final/<name>. Writes one
+run-record.json), for the placeholder size check STORE/captures/<run>/project-final/<name>, and pack_evidence.py's
+STORE/evidence-manifest.json (the archive root, after extraction) when the store has one. Writes one
 machine-readable record per scheduled run: validity with the harness's invalid reasons, arm, invocation (`invoked` = a Skill call was issued;
 `loaded` = the skill text reached the session, PILOT-G1-AUDIT.md A1), tokens, duration and workspace findings.
 Never code, diffs, transcripts or file contents: names, counts, booleans, ids and the harness's reason strings.
@@ -22,15 +24,16 @@ counts only.
 
 A run aborted before its export was analysed (for example at the auth check) still has run-status.json: its verdict
 and reasons are kept, with export-checks.json listed in `missing_files` and the export fields null. A run with no
-run-status.json is `recorded: false`; no verdict is guessed. If its captured workspace (project-final) exists, the
-17 placeholders are still checked directly in it and the entry carries `placeholders_not_empty` and
-`placeholder_findings` (review finding 2): stage1_record.py treats a non-empty list there as a sandbox failure.
+run-status.json is `recorded: false`; no verdict is guessed. Its placeholders are still checked: directly in its
+captured workspace (project-final) if that exists, and through the evidence manifest. When either was there to
+check, the entry carries `placeholders_not_empty` and `placeholder_findings` (review finding 2; PR #21 review finding
+3): stage1_record.py treats a non-empty list there as a sandbox failure.
 
 H1, unexpected files as an outcome:
   * the 17 known sandbox placeholders (the same names as check_smoke.PLACEHOLDERS) are excluded only when captured
     as regular files of exactly 0 bytes;
   * a placeholder name that is not such a file stays in `unexpected_files` and is also listed in
-    `placeholders_not_empty`. Three sources are read, because manifest.verify files a symlink under "symlink" and a
+    `placeholders_not_empty`. Four sources are read, because manifest.verify files a symlink under "symlink" and a
     FIFO or device under "special", never under "unexpected", and run_status.py drops empty finding lists, so an
     empty `workspace_findings` cannot mean "checked and clean":
       - a placeholder name in the findings' "unexpected" list that is not a zero-byte regular file in the capture
@@ -39,23 +42,31 @@ H1, unexpected files as an outcome:
         pack_evidence.py archives regular files only, so after extraction such a placeholder is absent from the
         capture and a direct check would see nothing;
       - a placeholder present in the captured workspace that is not a zero-byte regular file (lstat, never
-        followed); one absent from the capture and from the findings is not listed;
+        followed); one absent from the capture, the findings and the evidence manifest is not listed;
+      - a placeholder that STORE/evidence-manifest.json records with a problem (entry path
+        captures/<run>/project-final/<name>, problem not null): pack_evidence.py did not archive it cleanly. This
+        holds with or without run-status.json (PR #21 review, finding 3). A store without a manifest adds nothing;
+        a manifest that cannot be read or has no list of entries with string paths is refused;
   * every other unexpected file is listed by name;
   * for each placeholder that is not such a file, `placeholder_findings` keeps its type, size and SHA-256, never its
     content (owner decision 7, G3-GAP-CHECK.md §6: a non-empty placeholder is a sandbox failure, reviewed by hand).
     The type comes from the capture (file, symlink, directory, special); when the file is absent from the capture it
-    is the findings' kind ("symlink" or "special") if the post-run check filed it there, else "missing".
+    is the findings' kind ("symlink" or "special") if the post-run check filed it there, else the manifest's
+    ("symlink" for "symlink (not followed)", "special" for "not a regular file", "not_archived" for any other
+    problem), else "missing".
 
 D3, tokens: `total_prompt_tokens` = input + cache_read + cache_write from the session's final usage record, the prompt
 tokens processed whatever the cache state. It is null when any part is missing, never a partial sum, and
 `tokens_missing_reason` says why (a timed-out session has no final usage record).
 
 H6, retention (partial): `bundle_sha256` is computed from the encrypted bundle file given, and `schedule_sha256` from
-the schedule's bytes. The bundle must be the encrypted file, shown positively (review finding 3): its name ends in
-.gpg and it is an OpenPGP message, either ASCII-armored ("-----BEGIN PGP MESSAGE-----") or binary with a first packet
-that is a complete Public-Key (tag 1) or Symmetric-Key (tag 3) Encrypted Session Key packet of a known version, read
-from an old-format or new-format header (RFC 4880 §4.2; gpg --symmetric writes tag 3). Anything else is refused, a
-gzip or tar archive (a decrypted bundle) with its own message. `runner_image` is the GitHub-hosted runner image
+the schedule's bytes. The bundle must be the encrypted file, shown positively (review finding 3; PR #21 review,
+findings 1 and 2): its name ends in .gpg and it is exactly one encrypted OpenPGP message (openpgp_encrypted_message:
+every packet walked; one or more session key packets, tag 1 or 3, then one encrypted-data packet, tag 9, 18 or 20,
+ending the file, the lengths consuming it exactly), binary or ASCII-armored (_dearmor: BEGIN line, armor headers to
+a blank line, strict base64, optional CRC24 line, END line, then only whitespace; the decoded bytes pass the same
+check). gpg --symmetric writes tag 3 then tag 18. Anything else is refused, a gzip or tar archive (a decrypted
+bundle) with its own message. `runner_image` is the GitHub-hosted runner image
 (ImageOS, ImageVersion) when the environment provides it, null otherwise: a hosted image cannot be pinned by digest,
 so it is recorded per dispatch (FREEZE-RECORD.md, live agent sandbox). Scores are joined by stage1_inputs.py.
 
@@ -71,7 +82,9 @@ Scope violation (detection only; H2 scoring is separate): `scope_violation` is t
 This is a record, not a verdict: exit 0 when written, 2 when refused.
 """
 import argparse
+import base64
 import hashlib
+import io
 import json
 import os
 import re
@@ -190,10 +203,55 @@ def _finding_names(findings, kind):
     return [str(n) for n in value] if isinstance(value, list) else []
 
 
-def record_run(cap, run_id, task, group):
+MANIFEST = "evidence-manifest.json"  # pack_evidence.py writes it at the archive root: STORE/ after extraction
+MANIFEST_KINDS = {"symlink (not followed)": "symlink", "not a regular file": "special"}  # pack_evidence.py problems
+
+
+def packed_placeholders(store):
+    """{run_id: {placeholder: kind}} for each placeholder that pack_evidence.py recorded with a problem in
+    STORE/evidence-manifest.json (entry path captures/<run>/project-final/<name>, problem not null), so it was not
+    archived cleanly: "symlink (not followed)" gives "symlink", "not a regular file" gives "special", any other problem
+    "not_archived". {} when the store has no manifest (a store that was never packaged); a manifest that cannot be read
+    or has no list of entries with string paths is refused (the GPT review of PR #21, finding 3)."""
+    path = os.path.join(store, MANIFEST)
+    if not os.path.lexists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as h:
+            data = json.load(h)
+    except (OSError, ValueError):
+        raise ValueError(f"{MANIFEST} in the store is unreadable or malformed")
+    files = data.get("files") if isinstance(data, dict) else None
+    if not isinstance(files, list) or not all(isinstance(e, dict) and isinstance(e.get("path"), str) for e in files):
+        raise ValueError(f"{MANIFEST} in the store has no list of entries with string paths")
+    out = {}
+    for entry in files:
+        parts = entry["path"].split("/")
+        if len(parts) == 4 and parts[0] == "captures" and parts[2] == "project-final" and parts[3] in PLACEHOLDERS \
+                and entry.get("problem") is not None:
+            out.setdefault(parts[1], {})[parts[3]] = MANIFEST_KINDS.get(str(entry["problem"]), "not_archived")
+    return out
+
+
+def _unrecorded_placeholders(rec, cap, packed):
+    """Decision 7 without run-status.json: the captured placeholders (checked directly) and those the evidence
+    manifest did not archive. The fields are set only when there was something to check."""
+    bad = set(packed)
+    if os.path.isdir(os.path.join(cap, "project-final")):
+        bad.update(placeholders_in_capture(cap))
+    elif not packed:
+        return
+    rec.update(placeholders_not_empty=sorted(bad),
+               placeholder_findings=[placeholder_finding(cap, n, packed.get(n)) for n in sorted(bad)])
+
+
+def record_run(cap, run_id, task, group, packed=None):
+    """One run's record. `packed`: {placeholder: kind} from the evidence manifest (packed_placeholders)."""
+    packed = packed or {}
     rec = {"run_id": run_id, "task": task, "group": group}
     if not os.path.isdir(cap):
         rec.update(recorded=False, missing_files=["capture"])
+        _unrecorded_placeholders(rec, cap, packed)
         return rec
     status = _load(os.path.join(cap, "run-status.json"))
     checks = _load(os.path.join(cap, "export-checks.json"))
@@ -202,10 +260,9 @@ def record_run(cap, run_id, task, group):
     if status is None:
         # Without run-status.json there is no verdict at all; nothing is guessed. The captured placeholders are still
         # checked (the GPT review of 6440345..8a6c92a, finding 2): decision 7 must not wait for a verdict file.
+        # The evidence manifest counts too (the GPT review of PR #21, finding 3).
         rec["recorded"] = False
-        if os.path.isdir(os.path.join(cap, "project-final")):
-            bad = placeholders_in_capture(cap)
-            rec.update(placeholders_not_empty=bad, placeholder_findings=[placeholder_finding(cap, n) for n in bad])
+        _unrecorded_placeholders(rec, cap, packed)
         return rec
     checks = checks or {}
     reasons = [str(r) for r in (status.get("invalid_reasons") or [])]
@@ -216,11 +273,15 @@ def record_run(cap, run_id, task, group):
     # files only, so such a placeholder is ABSENT from the decrypted capture: a placeholder name the post-run check
     # filed under "symlink" or "special" is a sandbox failure on that finding alone (the GPT review of
     # 6440345..8a6c92a, finding 1).
+    # pack_evidence.py's manifest records the same placeholders when it does not archive them (the GPT review of
+    # PR #21, finding 3).
     reported = {}
     for kind in ("symlink", "special"):
         for name in _finding_names(findings, kind):
             if name in PLACEHOLDERS:
                 reported.setdefault(name, kind)
+    for name, kind in packed.items():
+        reported.setdefault(name, kind)
     for name in sorted(reported):
         if name in excluded:
             excluded.remove(name)
@@ -283,61 +344,144 @@ def _sha256_file(path):
     return h.hexdigest()
 
 
-def openpgp_session_key_packet(head, size):
-    """True when `head` (the file's first octets; `size` its length) starts with a complete OpenPGP Public-Key (tag 1)
-    or Symmetric-Key (tag 3) Encrypted Session Key packet of a known version: 3 or 6 for tag 1, 4, 5 or 6 for tag 3
-    (RFC 4880 §4.2, §5.1, §5.3; versions 5 and 6 are RFC 9580's). Old-format headers: tag in bits 5-2, length type
-    0/1/2 (1, 2 or 4 octets); length type 3 (indeterminate) is refused. New-format headers: tag in bits 5-0, one-,
-    two- or five-octet length; a partial body length is refused (RFC 4880 §4.2.2.4: never for a session key packet).
-    The body must be at least 2 octets and fit in the file."""
-    if len(head) < 2 or not head[0] & 0x80:
-        return False
-    if head[0] & 0x40:  # new format
-        tag, first = head[0] & 0x3F, head[1]
-        if first < 192:
-            length, offset = first, 2
-        elif first < 224:
-            if len(head) < 3:
-                return False
-            length, offset = ((first - 192) << 8) + head[2] + 192, 3
-        elif first == 255:
-            if len(head) < 6:
-                return False
-            length, offset = int.from_bytes(head[2:6], "big"), 6
-        else:
-            return False  # partial body length
-    else:  # old format
-        tag, length_type = (head[0] >> 2) & 0x0F, head[0] & 0x03
+ESK_VERSIONS = {1: (3, 6), 3: (4, 5, 6)}  # Public-Key / Symmetric-Key Encrypted Session Key (RFC 4880, RFC 9580)
+DATA_VERSIONS = {9: None, 18: (1, 2), 20: (1,)}  # SED (no version octet), SEIPD, AEAD Encrypted Data
+ARMOR_BEGIN, ARMOR_END = b"-----BEGIN PGP MESSAGE-----", b"-----END PGP MESSAGE-----"
+
+
+def _octets(handle, n):
+    data = handle.read(n)
+    if len(data) != n:
+        raise ValueError("truncated")
+    return data
+
+
+def _skip(handle, n, size):
+    start = handle.tell()
+    if start + n > size:
+        raise ValueError("truncated")
+    handle.seek(start + n)
+
+
+def _packet(handle, size):
+    """Reads one packet header at the handle's position and skips its body. Returns (tag, first body octet or None,
+    body length). Raises ValueError for a truncated packet, an indeterminate length, or partial lengths on a packet
+    that may not use them (RFC 4880 §4.2)."""
+    ctb = _octets(handle, 1)[0]
+    if not ctb & 0x80:
+        raise ValueError("not a packet header")
+    lengths, body_start = [], None
+    if ctb & 0x40:  # new format: tag in bits 5-0
+        tag = ctb & 0x3F
+        while True:
+            first = _octets(handle, 1)[0]
+            if first < 192:
+                length, final = first, True
+            elif first < 224:
+                length, final = ((first - 192) << 8) + _octets(handle, 1)[0] + 192, True
+            elif first == 255:
+                length, final = int.from_bytes(_octets(handle, 4), "big"), True
+            else:
+                # A partial body length: only for data packets, the first one at least 512 octets (§4.2.2.4).
+                length, final = 1 << (first & 0x1F), False
+                if tag not in DATA_VERSIONS or (not lengths and length < 512):
+                    raise ValueError("partial body length")
+            if body_start is None:
+                body_start = handle.tell()
+            lengths.append(length)
+            _skip(handle, length, size)
+            if final:
+                break
+    else:  # old format: tag in bits 5-2, length type in bits 1-0
+        tag, length_type = (ctb >> 2) & 0x0F, ctb & 0x03
         if length_type == 3:
-            return False  # indeterminate length
-        width = 1 << length_type
-        if len(head) < 1 + width:
-            return False
-        length, offset = int.from_bytes(head[1:1 + width], "big"), 1 + width
-    versions = {1: (3, 6), 3: (4, 5, 6)}.get(tag)
-    return versions is not None and length >= 2 and offset + length <= size and len(head) > offset \
-        and head[offset] in versions
+            raise ValueError("indeterminate length")
+        lengths.append(int.from_bytes(_octets(handle, 1 << length_type), "big"))
+        body_start = handle.tell()
+        _skip(handle, lengths[0], size)
+    end, lead = handle.tell(), None
+    if sum(lengths):
+        handle.seek(body_start)
+        lead = _octets(handle, 1)[0]
+        handle.seek(end)
+    return tag, lead, sum(lengths)
 
 
-ARMOR = re.compile(rb"^-----BEGIN PGP MESSAGE-----\r?\n")
+def openpgp_encrypted_message(handle, size):
+    """True when the `size` octets readable from `handle` are exactly one encrypted OpenPGP message: one or more
+    Public-Key (tag 1) or Symmetric-Key (tag 3) Encrypted Session Key packets of a known version, then exactly one
+    encrypted-data packet (tag 9, 18 or 20; SEIPD version 1 or 2, AEAD version 1) that ends the file. Every packet is
+    walked from the first octet, with old-format (tag in bits 5-2; 1-, 2- or 4-octet length) or new-format headers
+    (tag in bits 5-0; 1-, 2- or 5-octet length, or partial body lengths for the data packet only, the first at least
+    512 octets, closed by a final length). The lengths must consume the file exactly: no truncation, no trailing
+    octet. An indeterminate (old-format type 3) length is refused (RFC 4880 §4.2)."""
+    tags = []
+    try:
+        while handle.tell() < size:
+            tag, lead, length = _packet(handle, size)
+            if tag in ESK_VERSIONS:
+                if tags and tags[-1] not in ESK_VERSIONS or length < 2 or lead not in ESK_VERSIONS[tag]:
+                    return False
+            elif tag in DATA_VERSIONS:
+                if not tags or tags[-1] not in ESK_VERSIONS or length < 2 \
+                        or (DATA_VERSIONS[tag] is not None and lead not in DATA_VERSIONS[tag]):
+                    return False
+            else:
+                return False
+            tags.append(tag)
+    except ValueError:
+        return False
+    return handle.tell() == size and len(tags) >= 2 and tags[-1] in DATA_VERSIONS
+
+
+def _dearmor(data):
+    """The binary message inside ASCII armor (RFC 4880 §6.2), or None. The BEGIN line, armor headers up to the
+    blank line, base64 lines, an optional CRC24 line starting with "=" (not checked), the END line and nothing but
+    whitespace after it."""
+    lines = data.replace(b"\r\n", b"\n").split(b"\n")
+    if lines[0].rstrip() != ARMOR_BEGIN:
+        return None
+    try:
+        blank = next(i for i, line in enumerate(lines) if i > 0 and not line.strip())
+        end = next(i for i, line in enumerate(lines) if line.rstrip() == ARMOR_END)
+    except StopIteration:
+        return None
+    if blank > end or any(line.strip() for line in lines[end + 1:]) \
+            or not all(b": " in line for line in lines[1:blank]):
+        return None
+    body = [line.strip() for line in lines[blank + 1:end]]
+    if body and body[-1].startswith(b"="):
+        body = body[:-1]
+    try:
+        return base64.b64decode(b"".join(body), validate=True)
+    except ValueError:
+        return None
 
 
 def bundle_sha256(path):
-    """SHA-256 of the ENCRYPTED bundle. The file must be named .gpg and be an OpenPGP message: ASCII-armored
-    ("-----BEGIN PGP MESSAGE-----") or binary whose first packet is a Public-Key or Symmetric-Key Encrypted Session
-    Key packet (gpg --symmetric writes tag 3; the GPT review of 6440345..8a6c92a, finding 3). Anything else is refused,
-    a decrypted bundle (gzip or tar) by name, so the recorded hash is always of the sealed file (G3-GAP-CHECK.md H6:
-    Stage 1 bundles stay sealed until analysis)."""
+    """SHA-256 of the ENCRYPTED bundle. The file must be named .gpg and be one complete encrypted OpenPGP message
+    (openpgp_encrypted_message): binary, or ASCII-armored with that binary message inside (the GPT review of
+    6440345..8a6c92a, finding 3; the GPT review of PR #21, findings 1 and 2). Anything else is refused, a decrypted
+    bundle (gzip or tar) by name, so the recorded hash is always of the sealed file (G3-GAP-CHECK.md H6: Stage 1
+    bundles stay sealed until analysis)."""
     if not os.path.basename(path).endswith(".gpg"):
         raise ValueError("--bundle must be the encrypted .gpg bundle")
     with open(path, "rb") as h:
         head = h.read(512)
         size = os.fstat(h.fileno()).st_size
-    if head[:2] == b"\x1f\x8b" or head[257:262] == b"ustar":
-        raise ValueError("--bundle is a gzip or tar archive, not the encrypted bundle")
-    if not (ARMOR.match(head) or openpgp_session_key_packet(head, size)):
-        raise ValueError("--bundle is not an OpenPGP encrypted message (no armor header and no public-key or "
-                         "symmetric-key encrypted session key packet first)")
+        if head[:2] == b"\x1f\x8b" or head[257:262] == b"ustar":
+            raise ValueError("--bundle is a gzip or tar archive, not the encrypted bundle")
+        if head.startswith(ARMOR_BEGIN):
+            h.seek(0)
+            binary = _dearmor(h.read())
+            ok = binary is not None and openpgp_encrypted_message(io.BytesIO(binary), len(binary))
+        else:
+            h.seek(0)
+            ok = openpgp_encrypted_message(h, size)
+    if not ok:
+        raise ValueError("--bundle is not an OpenPGP encrypted message (one or more public-key or symmetric-key "
+                         "encrypted session key packets, then one encrypted data packet ending the file; binary or "
+                         "armored)")
     return _sha256_file(path)
 
 
@@ -366,12 +510,13 @@ def build(store, schedule_path, bundle_path=None, environ=None):
     runs = schedule.get("runs") if isinstance(schedule, dict) else None
     if not isinstance(runs, list) or not runs:
         raise ValueError("the schedule has no runs")
-    records = []
+    records, packed = [], packed_placeholders(store)
     for r in sorted(runs, key=lambda r: r.get("order", 0)):
         run_id = r.get("run_id")
         if not isinstance(run_id, str) or not re.match(r"^r-[0-9a-f]{10}$", run_id):
             raise ValueError("a scheduled run has a malformed run_id")
-        records.append(record_run(os.path.join(store, "captures", run_id), run_id, r.get("task"), r.get("group")))
+        records.append(record_run(os.path.join(store, "captures", run_id), run_id, r.get("task"), r.get("group"),
+                                  packed.get(run_id)))
     return {"schema": SCHEMA, "schedule_sha256": hashlib.sha256(raw).hexdigest(),
             "bundle_sha256": bundle_sha256(bundle_path) if bundle_path else None,
             "runner_image": runner_image(os.environ if environ is None else environ),

@@ -12,9 +12,9 @@ stage1_record.py: {run_id: {"results", "score", "review", "invocation", "dispatc
 
 Where each part comes from, field names taken from the code that writes them:
   results     the run's entry in the results record, unchanged. An unrecorded entry (no run-status.json) is passed
-              through as written, with the placeholders_not_empty and placeholder_findings results_record.py found by
-              checking the captured workspace directly, so stage1_record.py can apply decision 7's STOP to it (the
-              GPT review of 6440345..8a6c92a, finding 2);
+              through as written, with the placeholders_not_empty and placeholder_findings results_record.py found in
+              the captured workspace and the evidence manifest, so stage1_record.py can apply decision 7's STOP to it
+              (the GPT review of 6440345..8a6c92a, finding 2; the GPT review of PR #21, finding 3);
   score       STORE/captures/<run>/hidden-score.json (score_run.py), checked with analyze.check_hidden_score as
               analyze.py checks it. score_run.py nests the outcome under `primary`; it is lifted to the top level,
               where stage1_record.run_cause and _outcome read it: evaluation_status, fully_correct,
@@ -30,7 +30,8 @@ Where each part comes from, field names taken from the code that writes them:
   dispatch    schedule_sha256, bundle_sha256, runner_image and stop_file of the results record (H6).
 
 Fail closed. Refused, nothing written (exit 2): a results record that is not schema v2, has no 64-hex schedule or
-ENCRYPTED-bundle hash, or does not match the store's sealed schedule; a run listed twice or missing from its record;
+ENCRYPTED-bundle hash, has no boolean stop_file (never defaulted; the GPT review of PR #21, finding 5), or does not
+match the store's sealed schedule; a run listed twice or missing from its record;
 a recorded entry without a field results_record.py writes (`run_record_present` included); a timeout other than the
 integer 2700, unless null for an invalid launcher-stopped run without run-record.json (stage1_record.check_timeout);
 a hidden-score.json or score.json that analyze.py would refuse (malformed, for another task, a different inventory
@@ -106,6 +107,8 @@ def _dispatch_info(results, store, path):
     image = results.get("runner_image")
     if not (image is None or (isinstance(image, dict) and set(image) == {"os", "version"})):
         raise ContractError(f"{path}: runner_image is malformed")
+    if not isinstance(results.get("stop_file"), bool):  # never defaulted (the GPT review of PR #21, finding 5)
+        raise ContractError(f"{path}: stop_file must be present and a boolean")
     try:
         with open(os.path.join(store, "sealed", "schedule.json"), "rb") as h:
             raw = h.read()
@@ -121,7 +124,7 @@ def _dispatch_info(results, store, path):
     if not isinstance(runs, list) or not all(isinstance(r, dict) for r in runs):
         raise ContractError(f"{store}: the sealed schedule has no runs")
     dispatch = {"schedule_sha256": results["schedule_sha256"], "bundle_sha256": results["bundle_sha256"],
-                "runner_image": image, "stop_file": results.get("stop_file") is True}
+                "runner_image": image, "stop_file": results["stop_file"]}
     return dispatch, {r.get("run_id"): r for r in runs}
 
 

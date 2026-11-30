@@ -664,6 +664,31 @@ class AmendmentA1Tests(unittest.TestCase):
             self.resolve(pair("b1"), {"b1-c": dispatched(ok(True)), "b1-t": dispatched(ok(True), stop_file=True)},
                          {"b1": done()})
 
+    # The GPT review of PR #21, finding 4: only the 17 placeholder names can be named, in the run and in the review.
+    def test_a_review_names_only_known_placeholders(self):
+        import results_record
+        self.assertEqual(s1.PLACEHOLDERS, results_record.PLACEHOLDERS)
+        runs = pair("b1")
+
+        def resolve(run_names, review_names):
+            entry = self.sandbox(["package.json"])
+            entry["results"]["placeholders_not_empty"] = run_names
+            return s1.resolve({"runs": runs}, {"b1-c": self.stamped(runs, "b1-c", ok(True)),
+                                               "b1-t": self.stamped(runs, "b1-t", entry)},
+                              {"b1": done()}, {"b1-t": dict(REVIEW, placeholders=review_names)})
+        self.assertIs(resolve([".env"], [".env"])["stop_required"], False)
+        # A run whose list holds an unknown name is malformed: no review clears its STOP.
+        for names in (["package.json", "secrets.txt"], ["src/.env"], [""]):
+            r = resolve(names, ["package.json"])
+            self.assertIs(r["stop_required"], True, names)
+            self.assertIs(r["stop"]["cases"][0]["reviewed"], False)
+            self.assertIn("review_rejected", r["stop"]["cases"][0])
+            # A review that repeats the unknown names is refused outright.
+            with self.assertRaisesRegex(s1.ContractError, "17 placeholder names"):
+                resolve(names, names)
+        with self.assertRaisesRegex(s1.ContractError, "does not name"):
+            resolve([".env"], [".env", "notes.md"])
+
     def test_the_cli_reads_sandbox_reviews_and_reports_stop(self):
         with tempfile.TemporaryDirectory() as d:
             entry = stamp_v2(self.sandbox())

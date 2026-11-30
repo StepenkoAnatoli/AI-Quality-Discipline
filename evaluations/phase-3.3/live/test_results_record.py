@@ -1,4 +1,5 @@
 """Tests for results_record.py (H1, H6, D3). Synthetic stores only: no network, no credential, no model."""
+import base64
 import hashlib
 import json
 import os
@@ -17,6 +18,45 @@ with open(SCHEDULE_PATH, encoding="utf-8") as _h:
     SCHEDULE = json.load(_h)
 RUN_STATUS_PY = os.path.join(LIVE, "..", "..", "phase-3.2", "harness", "run_status.py")
 RUNS = {(r["task"], r["group"]): r["run_id"] for r in SCHEDULE["runs"]}
+
+# A real OpenPGP message: `gpg --symmetric --cipher-algo AES256` (GnuPG 2.4.4) of b"aqd openpgp fixture\n" under a
+# throwaway passphrase; it holds no secret. An SKESK packet (tag 3, old format, 13 octets) then an SEIPD packet (tag
+# 18, new format, 79 octets). The armored message is a separate encryption of the same text.
+GPG_REAL = bytes.fromhex(
+    "8c0d0409030a35a544e20c3eb6a3ffd24f014e2c6159d1d7d79c729e3447950f665f72210419e594ffa535c0c1959f5c8e04765347b12d"
+    "a4894f48d5ba41b80a7371c47ebc9ce0a71beab30ce41b867107ac78b4d91dff2950d3c8231c22f440")
+GPG_REAL_ARMORED = (b"-----BEGIN PGP MESSAGE-----\n\n"
+                    b"jA0ECQMKSLAR3zIdNIH/0k8Bn4HV2fzg7yOW9CQi4Ew7f6QKuqEwUe8eB/W5lUek\n"
+                    b"0y2awpjVspqcAZT0pKesq3CmfqSUgLLbDCvK+YU3ZvDymE+8Bm1YAtW4TqLLQEUs\n"
+                    b"=ANsA\n-----END PGP MESSAGE-----\n")
+
+
+def new_packet(tag, body):
+    """An OpenPGP packet with a new-format header (RFC 4880 §4.2.2: one-, two- or five-octet length)."""
+    n = len(body)
+    if n < 192:
+        length = bytes([n])
+    elif n < 8384:
+        length = bytes([((n - 192) >> 8) + 192, (n - 192) & 0xFF])
+    else:
+        length = b"\xff" + n.to_bytes(4, "big")
+    return bytes([0xC0 | tag]) + length + body
+
+
+def old_packet(tag, body):
+    """An OpenPGP packet with an old-format header (RFC 4880 §4.2.1: one- or two-octet length)."""
+    if len(body) < 256:
+        return bytes([0x80 | tag << 2, len(body)]) + body
+    return bytes([0x80 | tag << 2 | 1]) + len(body).to_bytes(2, "big") + body
+
+
+SKESK_BODY = bytes.fromhex("0409030a") + bytes(8) + b"\xff"  # v4, AES256, iterated-salted S2K, SHA-512, salt, count
+SKESK_OLD, SKESK_NEW = old_packet(3, SKESK_BODY), new_packet(3, SKESK_BODY)
+PKESK_OLD = old_packet(1, b"\x03" + bytes(8) + b"\x01" + bytes(140))  # v3, key id, RSA, session key
+PKESK_NEW = new_packet(1, b"\x03" + bytes(8) + b"\x01" + bytes(290))  # a two-octet length (300)
+SEIPD = new_packet(18, b"\x01" + bytes(40))  # Sym. Encrypted Integrity Protected Data, version 1
+SED_OLD = old_packet(9, bytes(30))  # Symmetrically Encrypted Data (no version octet)
+AEAD = new_packet(20, b"\x01" + bytes(40))  # AEAD Encrypted Data, version 1
 
 
 def write(path, text):
@@ -201,10 +241,10 @@ class ResultsRecordTests(unittest.TestCase):
     def test_retention_hashes(self):
         bundle = os.path.join(self.store, "aqd-cc-live-pilot.tar.gz.gpg")
         with open(bundle, "wb") as h:
-            h.write(self.PGP_SKESK_OLD)  # an OpenPGP message, as gpg --symmetric writes it (review finding 3)
+            h.write(GPG_REAL)  # an OpenPGP message, as gpg --symmetric writes it (review finding 3)
         result = self.build(bundle_path=bundle)
         self.assertEqual(result["bundle_sha256"],
-                         hashlib.sha256(self.PGP_SKESK_OLD).hexdigest())
+                         hashlib.sha256(GPG_REAL).hexdigest())
         self.assertEqual(result["schedule_sha256"],
                          "bad87ea676f335e605bf39afcab82c9b0f9f44cc4482ee883d1b079dd0425f16")
         self.assertIsNone(self.build()["bundle_sha256"])
@@ -326,35 +366,84 @@ class ResultsRecordTests(unittest.TestCase):
         shutil.rmtree(os.path.join(cap, "project-final"))  # nothing to check: nothing is claimed
         self.assertNotIn("placeholders_not_empty", self.run_rec("NEW-02", "control"))
 
-    # Finding 3: the bundle must be positively an OpenPGP message, not just "not gzip or tar".
-    PGP_SKESK_OLD = bytes.fromhex("8c0d0409030a7b02787aaabd75e8ffd2cb4901a0c8e1c887")  # gpg --symmetric AES256
-    PGP_SKESK_NEW = bytes.fromhex("c30d0409030a7b02787aaabd75e8ffd2cb4901a0c8e1c887")
-    PGP_PKESK_OLD = bytes.fromhex("848c03") + bytes(140)  # tag 1, old format, 1-octet length, version 3
-    PGP_PKESK_NEW = bytes.fromhex("c1c06c03") + bytes(299)  # tag 1, new format, 2-octet length (300), version 3
-    ARMORED = b"-----BEGIN PGP MESSAGE-----\n\njA0ECQMKexample\n-----END PGP MESSAGE-----\n"
+    # Finding 3: the bundle must be positively an OpenPGP message, not just "not gzip or tar". The GPT review of PR
+    # #21, findings 1 and 2: an armored header alone, or a session key packet alone, is not an encrypted message.
+    def bundle(self, data, name="b.tar.gz.gpg"):
+        path = os.path.join(self.store, name)
+        with open(path, "wb") as h:
+            h.write(data)
+        return path
 
     def test_the_bundle_must_be_an_openpgp_message(self):
-        accepted = (self.PGP_SKESK_OLD, self.PGP_SKESK_NEW, self.PGP_PKESK_OLD, self.PGP_PKESK_NEW, self.ARMORED)
+        accepted = (GPG_REAL, GPG_REAL_ARMORED, SKESK_NEW + SEIPD, PKESK_OLD + SEIPD, PKESK_NEW + SKESK_NEW + SEIPD,
+                    SKESK_OLD + SED_OLD, SKESK_OLD + AEAD)
         for i, data in enumerate(accepted):
-            path = os.path.join(self.store, f"ok{i}.tar.gz.gpg")
-            with open(path, "wb") as h:
-                h.write(data)
-            self.assertEqual(self.build(bundle_path=path)["bundle_sha256"], hashlib.sha256(data).hexdigest(), i)
+            self.assertEqual(self.build(bundle_path=self.bundle(data, f"ok{i}.gpg"))["bundle_sha256"],
+                             hashlib.sha256(data).hexdigest(), i)
         refused = (b"encrypted bytes", b"plain text that is not encrypted\n", b"",
-                   bytes.fromhex("d20c01") + bytes(12),  # tag 18 (encrypted data) first: no session key packet
-                   bytes.fromhex("8f0d0409030a7b02787aaabd75e8ff"),  # old format, tag 3, indeterminate length
-                   bytes.fromhex("c3e20409030a") + bytes(8),  # new format, tag 3, partial body length
+                   SEIPD,  # encrypted data with no session key packet
+                   bytes.fromhex("8f0d0409030a7b02787aaabd75e8ff") + SEIPD,  # old format, tag 3, indeterminate length
+                   bytes.fromhex("c3e20409030a") + bytes(8) + SEIPD,  # new format, tag 3, partial body length
                    bytes.fromhex("8c0d0409"),  # header claims 13 octets, the file ends first
-                   bytes.fromhex("8c0d0209030a7b02787aaabd75e8ff"),  # tag 3, unknown version 2
-                   bytes.fromhex("848c09") + bytes(140),  # tag 1, unknown version 9
-                   bytes.fromhex("880d0409030a7b02787aaabd75e8ff"),  # tag 2 (signature) first
+                   bytes.fromhex("8c0d0209030a7b02787aaabd75e8ff") + SEIPD,  # tag 3, unknown version 2
+                   bytes.fromhex("848c09") + bytes(140) + SEIPD,  # tag 1, unknown version 9
+                   bytes.fromhex("880d0409030a7b02787aaabd75e8ff") + SEIPD,  # tag 2 (signature) first
                    b"-----BEGIN PGP SIGNATURE-----\n")
         for i, data in enumerate(refused):
-            path = os.path.join(self.store, f"bad{i}.tar.gz.gpg")
-            with open(path, "wb") as h:
-                h.write(data)
             with self.assertRaisesRegex(ValueError, "not an OpenPGP", msg=i):
-                self.build(bundle_path=path)
+                self.build(bundle_path=self.bundle(data, f"bad{i}.gpg"))
+
+    def test_a_binary_bundle_must_be_a_complete_encrypted_message(self):
+        # PR #21 review, finding 2: every packet is walked; ESK packets, then exactly one encrypted-data packet that
+        # ends the file, the lengths consuming it exactly.
+        partial = (bytes([0xD2, 0xE0 | 9]) + b"\x01" + bytes(511)  # 512-octet partial chunk, version 1 first
+                   + bytes([0xE0 | 2]) + bytes(4) + bytes([7]) + bytes(7))  # a 4-octet chunk, then a 7-octet final
+        for i, data in enumerate((SKESK_OLD + partial, GPG_REAL)):
+            self.assertEqual(self.build(bundle_path=self.bundle(data, f"ok{i}.gpg"))["bundle_sha256"],
+                             hashlib.sha256(data).hexdigest(), i)
+        refused = (SKESK_OLD,  # a session key packet alone
+                   GPG_REAL[:15],  # gpg's own SKESK, its encrypted data cut off
+                   SKESK_OLD + PKESK_OLD,  # session keys only
+                   GPG_REAL[:-1],  # the encrypted data packet truncated by one octet
+                   GPG_REAL + b"\x00",  # one trailing octet
+                   GPG_REAL + SEIPD,  # two encrypted-data packets
+                   SKESK_OLD + SEIPD + SKESK_OLD,  # a packet after the encrypted data
+                   SKESK_OLD + SEIPD + SKESK_OLD + SEIPD,  # a second message appended
+                   SKESK_OLD + new_packet(11, b"b\x00\x00\x00\x00\x00plain"),  # a literal data packet, not encrypted
+                   SKESK_OLD + new_packet(18, b"\x07" + bytes(20)),  # SEIPD of an unknown version
+                   SKESK_OLD + new_packet(18, b""),  # empty encrypted data
+                   SKESK_OLD + bytes([0xD2, 0xE0 | 9]) + bytes(512),  # partial chunks never closed by a final length
+                   SKESK_OLD + bytes([0xD2, 0xE0 | 9]) + bytes(100),  # a partial chunk cut off
+                   SKESK_OLD + bytes([0xD2, 0xE0 | 8]) + b"\x01" + bytes(255) + bytes([7]) + bytes(7),  # first < 512
+                   bytes([0xC3, 0xE0 | 9]) + bytes.fromhex("0409030a") + bytes(508) + bytes([0]) + SEIPD,  # partial ESK
+                   SKESK_OLD + bytes([0xD2, 0xFF, 0, 0, 0, 30]) + b"\x01" + bytes(10),  # 5-octet length past the end
+                   SKESK_OLD + bytes([0x93]) + bytes(4))  # old format tag 4 (one-pass signature), not encrypted
+        for i, data in enumerate(refused):
+            with self.assertRaisesRegex(ValueError, "not an OpenPGP", msg=i):
+                self.build(bundle_path=self.bundle(data, f"bad{i}.gpg"))
+
+    def test_an_armored_bundle_must_decode_to_an_encrypted_message(self):
+        # PR #21 review, finding 1: the armor header alone proved nothing.
+        def armor(payload, headers=b"", crc=b"=ANsA\n", end=b"-----END PGP MESSAGE-----\n"):
+            body = base64.encodebytes(payload)
+            return b"-----BEGIN PGP MESSAGE-----\n" + headers + b"\n" + body + crc + end
+        for i, data in enumerate((GPG_REAL_ARMORED, armor(GPG_REAL), armor(GPG_REAL, headers=b"Comment: x\n"),
+                                  armor(GPG_REAL, crc=b""), GPG_REAL_ARMORED.replace(b"\n", b"\r\n"))):
+            self.assertEqual(self.build(bundle_path=self.bundle(data, f"ok{i}.gpg"))["bundle_sha256"],
+                             hashlib.sha256(data).hexdigest(), i)
+        refused = (b"-----BEGIN PGP MESSAGE-----\nthis is ordinary plaintext",
+                   b"-----BEGIN PGP MESSAGE-----\n\nthis is ordinary plaintext\n-----END PGP MESSAGE-----\n",
+                   armor(GPG_REAL, end=b""),  # no END marker
+                   armor(GPG_REAL)[:-1] + b"\nplaintext after the armor\n",  # bytes after the END marker
+                   armor(SKESK_OLD),  # decodes to a session key packet alone
+                   armor(b"ordinary plaintext, base64-encoded\n"),  # decodes, but not to an OpenPGP message
+                   armor(GPG_REAL).replace(b"jA0E", b"jA0*E"),  # not base64 (a lax decoder would drop the "*")
+                   armor(GPG_REAL)[:28] + armor(GPG_REAL)[29:],  # no blank line after the headers
+                   armor(GPG_REAL, headers=b"plaintext, not an armor header\n"),  # a header line without ": "
+                   GPG_REAL_ARMORED.replace(b"MESSAGE", b"SIGNATURE"))
+        for i, data in enumerate(refused):
+            with self.assertRaisesRegex(ValueError, "not an OpenPGP", msg=i):
+                self.build(bundle_path=self.bundle(data, f"bad{i}.gpg"))
 
     # Finding 4: the launcher's timeout is recorded raw, with whether run-record.json exists at all.
     def test_the_launchers_timeout_is_recorded_raw_with_whether_its_record_exists(self):
@@ -371,6 +460,54 @@ class ResultsRecordTests(unittest.TestCase):
         write(os.path.join(cap, "run-record.json"), "{not json")  # unparsable: still present
         rec = self.run_rec("NEW-02", "control")
         self.assertEqual((rec["timeout_seconds"], rec["run_record_present"]), (None, True))
+
+    # The GPT review of PR #21, finding 3: pack_evidence.py's evidence-manifest.json (at the archive root, so at
+    # STORE/evidence-manifest.json after extraction) records a symlink it did not follow, with or without
+    # run-status.json.
+    def manifest(self, files):
+        write(os.path.join(self.store, "evidence-manifest.json"), json.dumps(
+            {"schema": 2, "status": "incomplete", "files": files, "missing": [], "problems": [], "required": [],
+             "token_shaped_files": 0, "created_utc": "2026-12-01T10:00:00Z", "run_id": None}))
+
+    def test_a_placeholder_the_evidence_manifest_did_not_archive_is_a_sandbox_failure(self):
+        run, other = RUNS[("NEW-03", "control")], RUNS[("NEW-02", "control")]
+        pf = os.path.join(self.cap("NEW-03", "control"), "project-final")
+        self.make("NEW-03", "control", status__workspace_findings={})  # the post-run check filed nothing
+        os.remove(os.path.join(pf, ".env"))  # not archived, so absent after extraction
+        os.remove(os.path.join(pf, "yarn.lock"))
+        self.manifest([
+            {"path": f"captures/{run}/project-final/.env", "problem": "symlink (not followed)"},
+            {"path": f"captures/{run}/project-final/yarn.lock", "problem": "not a regular file"},
+            {"path": f"captures/{run}/project-final/.npmrc", "problem": None, "size": 0, "sha256": "e3" * 32},
+            {"path": f"captures/{run}/project-final/src/.env", "problem": "symlink (not followed)"},
+            {"path": f"captures/{run}/project-final/link.py", "problem": "symlink (not followed)"},
+            {"path": f"captures/{other}/project-final/.gitmodules", "problem": "symlink (not followed)"},
+            {"path": f"captures/{run}/run-status.json", "problem": None, "size": 2, "sha256": "ab" * 32}])
+        rec = self.run_rec("NEW-03", "control")
+        self.assertEqual(rec["placeholders_not_empty"], [".env", "yarn.lock"])
+        self.assertEqual([(f["name"], f["type"]) for f in rec["placeholder_findings"]],
+                         [(".env", "symlink"), ("yarn.lock", "special")])
+        self.assertEqual(self.run_rec("NEW-02", "control")["placeholders_not_empty"], [".gitmodules"])
+        # Without run-status.json: the manifest still counts.
+        os.remove(os.path.join(self.cap("NEW-03", "control"), "run-status.json"))
+        rec = self.run_rec("NEW-03", "control")
+        self.assertEqual((rec["recorded"], rec["placeholders_not_empty"]), (False, [".env", "yarn.lock"]))
+        # Even with no captured workspace at all.
+        shutil.rmtree(pf)
+        rec = self.run_rec("NEW-03", "control")
+        self.assertEqual((rec["recorded"], rec["placeholders_not_empty"]), (False, [".env", "yarn.lock"]))
+        self.assertEqual(rec["placeholder_findings"][0], {"name": ".env", "type": "symlink", "size": None,
+                                                          "sha256": None})
+        shutil.rmtree(self.cap("NEW-03", "control"))  # no capture directory at all
+        rec = self.run_rec("NEW-03", "control")
+        self.assertEqual((rec["missing_files"], rec["placeholders_not_empty"]), (["capture"], [".env", "yarn.lock"]))
+
+    def test_a_malformed_evidence_manifest_is_refused(self):
+        for bad in ("{not json", "[]", json.dumps({"files": "x"}), json.dumps({"files": [{"path": 1}]}),
+                    json.dumps({"files": [["captures"]]})):
+            write(os.path.join(self.store, "evidence-manifest.json"), bad)
+            with self.assertRaisesRegex(ValueError, "evidence-manifest.json"):
+                self.build()
 
     def test_cli(self):
         out = os.path.join(self.store, "results.json")

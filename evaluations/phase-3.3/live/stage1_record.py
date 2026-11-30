@@ -36,14 +36,17 @@ Amendment A1 (2026-11-30, contract v2; STAGE1-RECORD.md §7):
     placeholders_not_empty is present and not an empty list is a sandbox failure too: its block is already
     infrastructure-invalid, and the STOP holds the same way. A review must give reviewer, reviewed_utc (ISO-8601
     UTC ending in Z), conclusion (sandbox_breached or no_breach_found), non-blank notes and the run's exact list of
-    placeholders; a run whose list is malformed cannot be cleared. A review clears the STOP, never the invalidity;
+    placeholders; every name, in the run's list and the review's, must be one of the 17 placeholders. A run whose
+    list is malformed (not a list of those names) cannot be cleared. A review clears the STOP, never the invalidity.
+    The tool checks the review's form, placeholders and date; its substance is the owner's, recorded in git;
   * unexpected files (H1) are carried per attempt and reported per arm, as a secondary outcome;
   * each attempt carries its dispatch's schedule and encrypted-bundle SHA-256, runner image and stop_file (H6), and
     the record lists the dispatches.
 
 The fixes from the GPT review of 6440345..8a6c92a (STAGE1-RECORD.md §7 A1.7): the null-timeout exception needs
 `run_record_present` false (finding 4); unrecorded runs with a non-empty placeholder stop (finding 2); the review's
-fields are checked (finding 5); stop_file is carried (finding 6).
+fields are checked (finding 5); stop_file is carried (finding 6). From the GPT review of PR #21 (§7 A1.8): only the
+17 placeholder names are accepted in a run's or a review's list (finding 4).
 
 The output holds treatment results, so under STAGE0-SOLO.md §2.5 it is produced only at analysis time; task
 authors see only the control-only calibration feedback. Exit 0 when written, 2 when refused (an input breaks the
@@ -72,6 +75,11 @@ INFRA_LIMIT = 0.10  # DESIGN.md §6; STAGE0-SOLO.md D4
 COUNTED = ("counted", "agent")
 TIMEOUT_SECONDS = 2700  # pre-registered (lib.sh, cc_adapter.PRE_REGISTERED_TIMEOUT_SECONDS); analyze.py refuses others
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
+# The 17 sandbox placeholders (results_record.PLACEHOLDERS, check_smoke.PLACEHOLDERS; a test pins the equality).
+PLACEHOLDERS = frozenset((
+    ".env", ".env.development", ".env.development.local", ".env.local", ".env.production", ".env.production.local",
+    ".env.test", ".env.test.local", ".gitmodules", ".npmrc", ".yarnrc", ".yarnrc.yml", "bunfig.toml",
+    "package-lock.json", "package.json", "pnpm-lock.yaml", "yarn.lock"))
 REVIEW_CONCLUSIONS = ("sandbox_breached", "no_breach_found")  # a sandbox review's conclusion (decision 7)
 UTC_TIMESTAMP = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d{1,9})?Z$", re.ASCII)
 STOP_REASON = ("owner decision 7 (G3-GAP-CHECK.md §6): a non-empty placeholder means a sandbox failure; the block is "
@@ -104,7 +112,9 @@ def check_timeout(run_id, results):
 
 
 def _names(value):
-    return isinstance(value, list) and all(isinstance(x, str) for x in value)
+    """A list of the known placeholder names (an unknown name makes the list malformed; the GPT review of PR #21,
+    finding 4)."""
+    return isinstance(value, list) and all(isinstance(x, str) and x in PLACEHOLDERS for x in value)
 
 
 def sandbox_failed(results):
@@ -407,7 +417,8 @@ def _check_review(run_id, review):
     if not (_str(review.get("notes")) and review["notes"].strip()):
         raise ContractError(f"{run_id}: a sandbox review needs notes, a non-blank string")
     if not _names(review.get("placeholders")):
-        raise ContractError(f"{run_id}: the sandbox review does not name the run's placeholders (a list of names)")
+        raise ContractError(f"{run_id}: the sandbox review does not name the run's placeholders (a list of the "
+                            "17 placeholder names)")
 
 
 def _sandbox_stop(attempt_out, reviews):
@@ -415,9 +426,10 @@ def _sandbox_stop(attempt_out, reviews):
     placeholders exactly. A review never changes a disposition.
 
     A review must state reviewer, reviewed_utc (ISO-8601 UTC ending in Z), conclusion (sandbox_breached or
-    no_breach_found), non-blank notes, and placeholders: a list of names equal to the run's placeholders_not_empty.
-    A run whose placeholders_not_empty is malformed (not a list of names) cannot be cleared by any review: its case
-    stays open, with `review_rejected` saying why (the GPT review of 6440345..8a6c92a, finding 5)."""
+    no_breach_found), non-blank notes, and placeholders: a list of the 17 placeholder names equal to the run's
+    placeholders_not_empty. A run whose placeholders_not_empty is malformed (not a list of those names) cannot be
+    cleared by any review: its case stays open, with `review_rejected` saying why (the GPT review of
+    6440345..8a6c92a, finding 5; the GPT review of PR #21, finding 4)."""
     reviews = {} if reviews is None else reviews
     if not isinstance(reviews, dict):
         raise ContractError("sandbox reviews must be an object keyed by run_id")
@@ -431,7 +443,8 @@ def _sandbox_stop(attempt_out, reviews):
         if review is not None:
             _check_review(run_id, review)
             if not _names(a["placeholders_not_empty"]):
-                rejected = "the run's placeholders_not_empty is malformed: no review can show what was found"
+                rejected = ("the run's placeholders_not_empty is malformed (not a list of the 17 placeholder names): "
+                            "no review can show what was found")
             elif review["placeholders"] != a["placeholders_not_empty"]:
                 raise ContractError(f"{run_id}: the sandbox review does not name the run's placeholders")
         case = {"run_id": run_id, "block": a["block"], "placeholders_not_empty": a["placeholders_not_empty"],

@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -16,6 +17,7 @@ HARNESS = os.path.join(LIVE, "..", "..", "phase-3.2", "harness")
 sys.path.insert(0, LIVE)
 sys.path.insert(0, HARNESS)
 import aqd_common  # noqa: E402
+import pack_evidence  # noqa: E402
 import results_record as rr  # noqa: E402
 import schedule  # noqa: E402
 import score_run  # noqa: E402
@@ -73,11 +75,13 @@ class Store:
         write(self.schedule_path, json.dumps(self.schedule, indent=2))
         self.bundle = os.path.join(root, f"aqd-{name}.tar.gz.gpg")
         with open(self.bundle, "wb") as h:
-            # A complete OpenPGP Symmetric-Key Encrypted Session Key packet as gpg --symmetric --cipher-algo AES256
-            # writes it (old format, tag 3, 13 octets: v4, AES256, iterated-salted S2K, SHA-512, salt, count), then
-            # bytes that make each store's bundle hash distinct.
+            # A complete OpenPGP message shaped as gpg --symmetric --cipher-algo AES256 writes it: a Symmetric-Key
+            # Encrypted Session Key packet (old format, tag 3, 13 octets: v4, AES256, iterated-salted S2K, SHA-512,
+            # salt, count), then one Symmetrically Encrypted Integrity Protected Data packet (new format, tag 18,
+            # version 1) whose bytes make each store's bundle hash distinct.
+            data = b"\x01" + hashlib.sha256(name.encode()).digest()
             h.write(b"\x8c\x0d\x04\x09\x03\x0a" + hashlib.sha256(name.encode()).digest()[:8] + b"\xff"
-                    + b"\xd2" + name.encode())
+                    + b"\xd2" + bytes([len(data)]) + data)
         for run in self.schedule["runs"]:
             self.make(run)
 
@@ -297,6 +301,51 @@ class Stage1InputsTests(unittest.TestCase):
         self.assertEqual([d["stop_file"] for d in record["dispatches"]], [False, True])
         self.assertIs(self.attempt(record, self.b, "H6", 1, "control")["stop_file"], True)
         self.assertIs(self.attempt(record, self.a, "H1", 1, "control")["stop_file"], False)
+
+    # ------------------------------------------------------------------ the GPT review of PR #21
+    def test_a_symlinked_placeholder_packaged_without_run_status_stops_end_to_end(self):
+        # Finding 3, the realistic path: no run-status.json, so no post-run findings; pack_evidence.py records the
+        # symlinked placeholder in evidence-manifest.json and does not archive it, so after extraction it is absent.
+        a = self.a
+        run = a.run("H1", 1, "treatment")
+        os.remove(os.path.join(a.cap(run), "run-status.json"))
+        env = os.path.join(a.cap(run), "project-final", ".env")
+        os.remove(env)
+        os.symlink("/dev/null", env)
+        archive = os.path.join(self.tmp, "capture.tar.gz")
+        code, manifest = pack_evidence.pack(a.root, [r["run_id"] for r in a.schedule["runs"]], archive, kind="smoke")
+        self.assertEqual(code, 3)  # incomplete: run-status.json and the operator files are missing
+        rel = f"captures/{run['run_id']}/project-final/.env"
+        self.assertIn({"path": rel, "problem": pack_evidence.SYMLINK}, manifest["files"])
+        extracted = os.path.join(self.tmp, "extracted", "store-a")
+        with tarfile.open(archive, "r:gz") as tar:
+            if hasattr(tarfile, "data_filter"):
+                tar.extractall(extracted, filter="data")
+            else:  # a Python without extraction filters
+                tar.extractall(extracted)
+        self.assertFalse(os.path.lexists(os.path.join(extracted, rel)))
+        self.assertTrue(os.path.isfile(os.path.join(extracted, "evidence-manifest.json")))
+        a.root, a.schedule_path = extracted, os.path.join(extracted, "sealed", "schedule.json")
+        record = self.resolve(self.inputs())
+        self.assertEqual(self.slot(record, a, "H1", 1, "treatment")["cause"], "no_record")
+        self.assertEqual(self.slot(record, a, "H1", 1, "control")["cause"], "block_invalidated:sandbox_failure")
+        self.assertEqual((record["stop_required"], record["stop"]["run_ids"]), (True, [run["run_id"]]))
+        self.assertEqual(record["stop"]["cases"][0]["placeholder_findings"],
+                         [{"name": ".env", "type": "symlink", "size": None, "sha256": None}])
+
+    def test_a_results_record_without_a_boolean_stop_file_is_refused(self):
+        # Finding 5: a missing or malformed stop_file used to become false.
+        path = self.a.results()
+        with open(path) as h:
+            data = json.load(h)
+        for value in ("missing", None, "true", 1, 0):
+            changed = dict(data)
+            if value == "missing":
+                del changed["stop_file"]
+            else:
+                changed["stop_file"] = value
+            write(path, changed)
+            self.refuse("stop_file", [(path, self.a.root)])
 
     # ------------------------------------------------------------------ derived from the code that writes the fields
     def test_the_score_is_lifted_from_the_scorers_primary_block(self):
