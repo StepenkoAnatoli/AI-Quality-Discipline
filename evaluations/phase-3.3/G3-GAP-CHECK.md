@@ -107,6 +107,8 @@ The owner asked for the option that does the most for the project, not the easie
 
 ## 7. Found during this check: spot check 2 was not done
 
+**Done on 2026-11-30;** see §9.
+
 `STAGE0-SOLO.md` §2.4 requires **sealed spot check 2 before the freeze**: 1 task per tier, drawn by a script from the 18 non-pilot tasks, with prompt and obligations read by the owner plus obligation-to-assertion mappings, about 1.5 hours. The package freeze of 2026-11-29 (`D2-BUILD.md` §7) was made without it, and that is an orchestration oversight.
 - No result exists yet, so it can still be done properly before G3.
 - If it finds an unreasonable obligation, the package is revised under the usual rules and re-frozen as a new manifest version.
@@ -132,7 +134,7 @@ Within every tier and set, the S and D counts differ by at most one. The draw st
 - Files without the field behave as before: all 69 existing tests pass unchanged, and 8 new tests cover the rule (22 after the review below; 91 in all).
 
 **The plan ratings file:**
-- **Built** by a script from the final blind ratings and the drawn variant of each task, with every source file's SHA-256 recorded. It is private. The first build had SHA-256 `2a25d2eab3cfa6e2f1609a69795aef16d1723d51fcdd4c62a3d829ab0de4a273`; after the review below, the rebuild that adds each rater's role has SHA-256 `2970c75975e54a3ce115f65980906fb04206e360bc2a5de80d26ff23060dc0ae`, which the plan now pins. The two differ only in the roles.
+- **Built** by a script from the final blind ratings and the drawn variant of each task, with every source file's SHA-256 recorded. It is private. The first build had SHA-256 `2a25d2eab3cfa6e2f1609a69795aef16d1723d51fcdd4c62a3d829ab0de4a273`; after the review below, the rebuild that adds each rater's role has SHA-256 `2970c75975e54a3ce115f65980906fb04206e360bc2a5de80d26ff23060dc0ae`. The two differ only in the roles. After spot check 2, a third build takes H2's re-rating (§9) and is the one the plan now pins.
 - **Checked:** `difficulty.py` recomputes the tier of all 28 tasks and agrees with every tier on record, including the four boundary cases: E9 6.5 easy; E2 and E10 6.5 medium; M10 12.5 medium.
 - **The variants:** every D variant has a discovery score of at least 2, and every S variant at most 0.5.
 - **Re-rating:** every task's final rating is newer than its last prompt or oracle change, so none needed re-rating. Intrinsic scores are identical across S and D for every rater.
@@ -158,3 +160,39 @@ Within every tier and set, the S and D counts differ by at most one. The draw st
   - a stale test count in §2.
 - **Checked after the fixes:** the fixed tool loads the plan with the rebuilt ratings file and gives the same tier, score, discovery level and discovery value for all 28 tasks as `752f426` gave on the first build. The tiers split 7/13/8. All sets and variants match the draw. Every D variant has a discovery value of at least 2.0, and every S variant at most 0.5.
 
+## 9. Spot check 2 (2026-11-30)
+
+**The draw:** sealed, one task per tier from the 18 non-pilot tasks, with the spec committed before the draw in the private repository. It picked E8 (easy), E11 (medium) and H2 (hard).
+
+**The review:**
+- **Who:** GPT, in a Temporary Chat with connectors off, given only the review sheet. The owner adopted the result as their own decision with one change. As with spot check 1, this is a cross-provider model check endorsed by the owner, not an independent human reading.
+- **What it covered:** 41 obligations, each judged "reasonable" or "not" against the S prompt, and 9 sampled obligation-to-assertion mappings, each judged "only" or "more".
+
+**The result:**
+
+| Task | Obligations accepted | Mappings "only" |
+|---|---|---|
+| E8 | 11 of 11 | 3 of 3 |
+| E11 | 12 of 12 | 3 of 3 |
+| H2 | 17 of 18 | 3 of 3 |
+
+- **E8, one obligation GPT marked "not":** the owner accepted it. The check tests behaviour the project already has, in a file the agent may not change, and the prompt asks for that behaviour to be kept.
+- **H2, one obligation "not":** the checks required that no snapshot be saved below the threshold. Neither the S prompt nor the contract file the D variant reads says so; it was the builder's inferred converse of "at least".
+
+**H2 revisits an earlier decision.** On 2026-11-29 the owner kept these checks (coverage-audit item O4, `D2-BUILD.md` §6). The owner decided again with that decision in view, choosing "H2 not, state the rule". What was new since then:
+- the sealed draw put H2 in the confirmatory set as D, whose contract has the same gap;
+- an unstated rule that can only be recovered from the old code would lean toward the code-discipline hypothesis, against the owner's rule: "Do not optimize the benchmark to make any particular model or code-discipline pass".
+
+**The revision:** H2's builder added one sentence, stating the rule, to the S prompt and to the contract. Nothing else changed: not the D prompt, the checks, the reference, the alternatives or the mutants.
+- **Validation:** VALID locally and in the pinned container. The container report is byte-identical to the 2026-11-29 freeze report: every candidate gives the same result on every check, mechanical mutation is 50 of 50, and the source map has no problems.
+- **Re-rating:** blind, under a fresh label, by two fresh raters. The intrinsic composites were 15 and 16, so the consensus is 15.5 and H2 is **hard**, as before. D is "discovered" at 3.0 and S "specified" at 0.0. No factor gap or boundary arose, so no third rater was needed. Both transcripts were audited and show no exposure.
+- **The sealed draw stands:** H2's tier did not change.
+
+**Rebuilt and checked:**
+- **The plan ratings,** third build, SHA-256 `e8c9af8c5abbb3c9040dc6f500c9a05d67f96225b5354879b6c40f6cc8a6f44b`, now pinned by `analysis-plan-phase3.3.json`. Only H2's entry differs from the second build. `difficulty.py` gives tiers 7/13/8, every set and variant matches the draw, every D variant has a discovery value of at least 2.0 and every S variant at most 0.5.
+- **Manifest version 2:** private `build-log/manifest-2026-11-30.json`, SHA-256 `6d3b5ce53196b23e2265b2c186ddd5eead8d9f3c47273a4cb0113a9084ebe3c6`. It supersedes the 2026-11-29 manifest, and only H2's entry differs. The validator and scorer hashes are unchanged.
+- **The sealed draw's input file** keeps citing the 2026-11-29 manifest. It was sealed before the draw, and the tiers it records are unchanged.
+
+**Review before merge:** GPT, with the GitHub connector, reviewed the private changes up to the integrated revision and approved them with no findings. The orchestrator checked the points its answer skipped, and the commits after it: the re-rating and the manifest.
+
+**Next:** freeze the plan, together with the `DESIGN.md` §9 freeze record (handoff item 3).

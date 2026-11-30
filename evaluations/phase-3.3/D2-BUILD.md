@@ -176,7 +176,7 @@ Every decision is recorded verbatim in the private ledger. In outline:
   - an assertion in M7, a subcase in M5, a check in E8 (error precedence) and an assertion in E5;
   - checks in H5 and H3, relaxed to accept designs the prompts allow: a `not_started` row, no requirement that open creates no file, and store-owned scratch files with correct names.
   - Mandatory clean-up and foreign-file protection checks are kept.
-- **Kept:** M10 H08 ("The assertion checks transaction ordering through the public Ledger API, not IDs displayed in statements") and H2's snapshot cadence.
+- **Kept:** M10 H08 ("The assertion checks transaction ordering through the public Ledger API, not IDs displayed in statements") and H2's snapshot cadence. (H2's was revisited on 2026-11-30 after spot check 2: the rule is now stated in the task text; see `G3-GAP-CHECK.md` §9.)
 - **Relaxed after the second audit:** H5, which accepts either phase after the last non-empty batch.
 - **Investigated:**
   - E2's coverage of very large digit-only inputs: a reference defect was fixed, and the check extended.
@@ -198,6 +198,13 @@ The 28-task benchmark is frozen and hash-bound. No experimental result has been 
 | Scorer | SHA-256 `b118de8b…4aab8`, identical to `evaluations/phase-3.2/harness/score_run.py` at public `ab57f35` |
 | Scoring image | `python@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b` |
 | Final reports | 28 of 28 VALID: every mechanical site run (none sampled); every alternative passes; every realistic mutant caught |
+
+**Update, 2026-11-30 (spot check 2).** This section records the freeze of 2026-11-29 and is not rewritten.
+- **What changed:** spot check 2 revised one task, H2. One sentence was added to its S prompt and to the contract its D variant reads. The checks, reference, alternatives and mutants are unchanged.
+- **Validation:** H2 was re-validated; the container report is byte-identical to its freeze report.
+- **Re-rating:** H2 was re-rated blind and is still hard, at a consensus of 15.5 (the §2 table shows 15.0 from 2026-11-29).
+- **Manifest version 2:** private `build-log/manifest-2026-11-30.json`, SHA-256 `6d3b5ce53196b23e2265b2c186ddd5eead8d9f3c47273a4cb0113a9084ebe3c6`, at private `main` `c34d4d7`. It supersedes the manifest above. Only H2's entry differs, and the validator and scorer hashes are unchanged.
+- **Details:** `G3-GAP-CHECK.md` §9.
 
 **Checks before freezing:**
 - no package changed after its final report;
