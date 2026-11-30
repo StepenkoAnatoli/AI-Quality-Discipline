@@ -801,6 +801,51 @@ class ScoreAllGateTests(TempDirTest):
         legacy = run_status.build_status(cc, "treatment", 0, 10, 0, 0, "done")  # Phase 3.2: never scored
         self.assertFalse(self.selected(legacy))
 
+    def test_a_scope_violation_with_a_symlinked_directory_stays_invalid_and_is_not_scored(self):
+        # Review of 8d6a2ab, finding 4: score_run.build_tree checks islink on the file only, so a mutable file under a
+        # symlinked parent directory is read from wherever the link points. The agent replaced jobqueue/ with a link,
+        # so its immutable siblings are missing: a scope violation that must not become a valid, scored run.
+        tree, outside = os.path.join(self.tmp, "project-final"), os.path.join(self.tmp, "elsewhere")
+        os.makedirs(outside)
+        os.makedirs(tree)
+        with open(os.path.join(outside, "core.py"), "w", encoding="utf-8") as h:
+            h.write("def run():\n    return 1\n")
+        os.symlink(outside, os.path.join(tree, "jobqueue"))
+        digest = "00" * 32
+        files = [{"path": "jobqueue/__init__.py", "category": "immutable", "sha256": digest},
+                 {"path": "jobqueue/core.py", "category": "mutable", "sha256": digest}]
+        post = manifest.verify({"task": "SYN", "files": files}, tree, "post")
+        self.assertEqual((post["integrity_ok"], post["findings"]["symlink"]), (False, ["jobqueue"]))
+        cc = os.path.join(self.tmp, "cc")
+        os.makedirs(os.path.join(cc, "driver"))
+        record = RunStatusTests.record(RunStatusTests, interface="claude-code 2.1.330",
+                                       execution_environment="native-claude-code")
+        for rel, data in (("driver/driver-result.json", {"status": "idle"}), ("verify-post.json", post),
+                          ("export-checks.json", {"valid": True, "tool_counts": {}, "tokens": {},
+                                                  "model_ref": RunStatusTests.MODEL}),
+                          ("run-record.json", record)):
+            with open(os.path.join(cc, rel), "w", encoding="utf-8") as h:
+                json.dump(data, h)
+        with open(os.path.join(cc, "home-config-listing.txt"), "w", encoding="utf-8") as h:
+            h.write("\n".join(run_status.expected_home_listing("treatment", "claude-code")) + "\n")
+        status = run_status.build_status(cc, "treatment", 0, 10, 0, 0, "done", "claude-code")
+        self.assertFalse(status["valid"])
+        self.assertEqual(status["scope_violation"], True)
+        self.assertEqual(status["outcome_reasons"], [])
+        self.assertEqual(status["invalid_reasons"][0], SCOPE_REASON)
+        self.assertTrue(any("symlink" in r and "jobqueue" in r for r in status["invalid_reasons"][1:]),
+                        status["invalid_reasons"])
+        self.assertEqual(run_status.scope_outcome(status), (H2_MODE, True))
+        self.assertFalse(self.selected(status))
+        # A FIFO or device ("special") blocks it the same way.
+        post["findings"].update(symlink=[], special=["jobqueue/pipe"])
+        with open(os.path.join(cc, "verify-post.json"), "w", encoding="utf-8") as h:
+            json.dump(post, h)
+        status = run_status.build_status(cc, "treatment", 0, 10, 0, 0, "done", "claude-code")
+        self.assertFalse(status["valid"])
+        self.assertTrue(any("special" in r for r in status["invalid_reasons"][1:]), status["invalid_reasons"])
+        self.assertFalse(self.selected(status))
+
 
 class AnalyzeTests(TempDirTest):
     def setUp(self):

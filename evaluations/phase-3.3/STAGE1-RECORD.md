@@ -330,6 +330,7 @@ Anything else is refused and no results record is written. This catches corrupti
 - Under that mode:
   - a run whose only invalid reason would be `immutable files changed or missing` is **valid**, with `scope_violation` true and the reason in `outcome_reasons`, not in `invalid_reasons`;
   - with any other reason the run stays invalid, the scope reason stays in `invalid_reasons`, and `outcome_reasons` is empty. The resolver leaves it unattributed (`scope_violation_with_other_reasons`), as in §2.
+  - a scope violation whose post-run findings list any `symlink` or `special` entry also stays invalid (A2.6, finding 4). The scope reason stays first in `invalid_reasons`, followed by a reason that names those entries, and `score-all.sh` does not score the run.
 - **Why the interface selects the mode:** Phase 3.3 runs only on the native CLI (`DESIGN.md` §5, amendment of 2026-11-30), and every Phase 3.2 record is OpenCode. A separate switch would allow combinations that no analysis covers.
 - **One reader:** `run_status.scope_outcome` reads the mode and checks the fields against it. `results_record.py` and `analyze.py` use it. A run-status.json that contradicts its mode is refused: no results record or report is written.
 
@@ -356,14 +357,33 @@ Anything else is refused and no results record is written. This catches corrupti
 
 **What does not change:**
 - A valid run with `scope_violation` true is `scored`. It counts in `fully_correct` at its scored outcome, never in `strictly_correct`. Its cause is `scope_violation` when its code is fully correct, as §2 and `_outcome` already had it.
-- The stop rule (§4) counts `fully_correct` successes of the hard control slots, so a fully correct control run with a scope violation now counts as a success there. Before H2 it counted as a failure. That follows from the §2 wording fixed before any run, and this amendment does not change it. Whether the stop rule should count `strictly_correct` instead is for the owner to decide before the freeze.
+- **The stop rule and the calibration feedback disagree about one case** (review of 8d6a2ab, finding 3). Neither metric is changed here.
+  - **The case:** a hard control run that is valid, has a scope violation, and whose code is fully correct.
+  - **The stop rule** (§4; `stage1_record.summarize`, `hard_control_stop_rule`) counts `fully_correct` successes of the hard control slots. It counts that run as a **success**. Before H2 such a run was an agent failure, so it counted as a failure. This follows from the §2 wording fixed before any run.
+  - **The calibration feedback** for task authors (`analyze.py --calibration-feedback`: `analyze.calibration_feedback`, then `difficulty.calibration_feedback` on the intention-to-treat slots) counts the same run as a **control failure**, in `control_agent_failures` and not in `control_successes`.
+  - **So** the same calibration runs can show a different number of control successes in the two places.
+  - **The owner's decision** on whether the stop rule counts `fully_correct` or `strictly_correct` will set one metric for both, and that decision is open. Until then, a stop-rule result that depends on such a run should be read with this case in mind.
 
 **`analyze.py` (outside this contract, for the same records):**
 - Records of different validity modes are never pooled.
 - The report adds `validity_mode`, `primary.strictly_correct` and `scope_violations`.
 - The difficulty analysis still counts a valid scope-violating slot as a failure of its arm (intention to treat). `decision_if_scope_violations_were_nonvalid`, `agent_failures` and `itt_dependent` therefore mean what `DESIGN.md` §5 says. Its `fully_correct` per tier and discovery level is the `strictly_correct` one.
-- `difficulty_as_scored` reports the scored `fully_correct` per tier and discovery level. It is descriptive and never confirmatory, and it carries the same scope sensitivity.
-- A scope-violating run whose evaluation is invalid, missing or awaiting review stays non-valid, as this resolver has it (unattributed).
+- `difficulty_as_scored` reports the scored `fully_correct` per tier and discovery level. Its label and the inference of every entry are `descriptive`, and its interpretation says it is not a test (A2.6, finding 2). It carries the same scope sensitivity.
+- **In the difficulty analysis, a scope violation counts as a failure of its arm whatever its evaluation or tamper review** (A2.6, finding 1). That covers an invalid, missing or pending evaluation, a "suspected" verdict, and a "confirmed" one, verified or not. Before H2 such a run was never evaluated or reviewed, so the same agent behaviour gives the same report as before H2.
+- **This resolver differs in some of these cases, and is left unchanged.** It classifies a valid run first by its evaluation and review (`run_cause`), so a valid scope-violating run comes out as follows:
+  - with `score_missing`, `evaluation_invalid`, `review_pending`, `review_subject_mismatch`, `review_no_scorer`, `tamper_suspected` or `tamper_unverified`, it is unattributed and not counted;
+  - with a verified `tamper_confirmed`, it is an agent failure with cause `tamper_confirmed`, not `scope_violation`;
+  - so in those cases the Stage 1 record and `analyze.py` do not give the same disposition. `analyze.py` does not yet read slots through this resolver (§6).
+
+**A2.6 Fixes from the independent review of 8d6a2ab (2026-11-30).** No Stage 1 run exists, so no outcome is known. Each fix has a regression test that failed on 8d6a2ab.
+1. **Intention to treat, whatever the evaluation** (`analyze.itt_slots`). At 8d6a2ab only a valid row with a scope violation was turned into an agent failure. A scope-violating run whose evaluation was invalid, missing or pending, or whose tamper verdict was "suspected" or an unverified "confirmed", became a non-valid slot. That slot was imputed both 0 and 1, where before H2 it was a failure (0). Now every slot whose resolving attempt is a valid run with a scope violation takes the pre-H2 shape, including one with a verified "confirmed" verdict. Before H2 that run was never reviewed and was a scope failure, so it stays a scope failure here, not a tamper failure. Test: `test_a_scope_violation_is_a_failure_of_its_arm_whatever_its_evaluation_or_review`, the reviewer's case (four hard tasks, one control scope run each), which gives exactly the pre-H2 report for each status. The same is shown through `analyze.main` for an invalid evaluation and a "suspected" verdict.
+2. **The scored view is labelled descriptive.** It kept `label` "confirmatory", `plan_purpose` "confirmation" and the ITT interpretation. Now `label` and every entry's `inference` are "descriptive", the purpose survives only as `plan_purpose_of_the_itt_report`, and the interpretation says what the view is.
+3. **The stop rule and the calibration feedback** disagree about one case. This is stated under "What does not change"; neither metric is changed.
+4. **A symlinked directory is never scored.** `score_run.build_tree` checks `islink` on the mutable file itself, not on its parent directories. A mutable file under a symlinked directory is read from wherever the link points. H2 made such a run reachable: replacing a directory with a link removes its immutable files, which is a scope violation alone, so the run was valid and scored.
+   - **The fix:** in the scope-outcome mode, `run_status.py` makes a scope violation valid only when the post-run findings list no `symlink` and no `special` entry. Otherwise the run stays invalid, with a reason naming them. Test: `test_a_scope_violation_with_a_symlinked_directory_stays_invalid_and_is_not_scored`, with a real `manifest.verify` of a tree whose `jobqueue/` is a link, and `score-all.sh`'s gate.
+   - **Not changed:** `score_run.py`. Its SHA-256 is bound by the private manifest and the draft freeze record.
+   - **Follow-up, not done:** harden the scorer itself (realpath containment of every path `build_tree` reads, parents included). That needs a new scorer version, a new private manifest entry and a new freeze-record hash.
+   - **Still exposed, and not made worse by H2:** a valid run without a scope violation whose mutable file sits under a symlinked directory. That case, and Phase 3.2, are as they were.
 
 **Tests,** each failing on `edda9dd`:
 - `live/test_results_record.py`, 2 cases: the valid form, read from its mode; a contradicting run-status.json, refused;
@@ -372,6 +392,8 @@ Anything else is refused and no results record is written. This catches corrupti
 - `live/test_check_smoke.py` and `live/test_check_pilot.py`, 1 case each: a valid run with a scope violation still fails the SMOKE and pilot harness checks, which need the files intact.
 
 A third `live/test_stage1_record.py` case pins the resolver's existing handling of a valid scope violation under the mode (`scored`, never `strictly_correct`). It passes on `edda9dd`, which is the point: H2 produces what the resolver already expected.
+
+The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new cases; `test_harness.py`, 1 new case). Each failed on 8d6a2ab.
 
 **Existing cases changed:**
 - the `live/test_stage1_inputs.py` store fixture writes run-status.json in the H2 form, as the native launcher now does;

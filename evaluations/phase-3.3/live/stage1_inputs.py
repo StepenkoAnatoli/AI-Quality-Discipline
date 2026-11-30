@@ -6,7 +6,7 @@ STAGE0-SOLO.md §2.5).
     python3 -I stage1_inputs.py --dispatch RESULTS.json STORE [--dispatch RESULTS.json STORE ...] \
         --scores SCORES_DIR --out ATTEMPTS.json
 
-One --dispatch per dispatch: the results record that results_record.py (schema v2) wrote for it, with --bundle set to
+One --dispatch per dispatch: the results record that results_record.py (schema v3) wrote for it, with --bundle set to
 the ENCRYPTED bundle, and the decrypted operator store it describes. The output is the --attempts input of
 stage1_record.py: {run_id: {"results", "score", "review", "invocation", "dispatch"}}.
 
@@ -59,7 +59,7 @@ import stage1_record  # noqa: E402
 ContractError = stage1_record.ContractError
 # blind_packet.py's score.json template before a verdict is recorded (analyze.py: not a verdict).
 UNREVIEWED_TEMPLATES = ("not required", "REQUIRED: none|suspected|confirmed")
-# Every key results_record.record_run writes for a recorded run (schema v2).
+# Every key results_record.record_run writes for a recorded run (schema v3).
 RECORDED_KEYS = ("run_id", "task", "group", "recorded", "missing_files", "valid", "invalid_reasons", "validity_mode",
                  "scope_violation",
                  "model_ok", "timed_out", "activation", "arm_matches", "invoked", "loaded", "tool_calls",

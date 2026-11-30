@@ -38,7 +38,10 @@ mode is recorded:
                like any valid run (score-all.sh), on the pristine project plus the task's mutable files only
                (score_run.py), and is never strictly_correct (analyze.py). With any other reason the run stays
                INVALID: the scope reason stays in `invalid_reasons` (the Stage 1 resolver leaves such a run
-               unattributed) and `outcome_reasons` is empty. `scope_violation` is recorded for every run in this mode.
+               unattributed) and `outcome_reasons` is empty. So does a scope violation whose post-run findings list
+               any symlink or special entry, with a reason naming them: score_run.build_tree checks only the
+               mutable file itself for a link, so a symlinked parent directory could feed it code from outside the
+               agent's tree. `scope_violation` is recorded for every run in this mode.
 Why the interface selects it: Phase 3.3 runs only on the native CLI (DESIGN.md section 5, amendment of 2026-11-30)
 and every Phase 3.2 record is OpenCode, so the two map one to one. A separate switch would allow combinations no
 analysis covers (OpenCode runs under the new rule, native runs under the old one). Consumers never infer the mode:
@@ -164,7 +167,15 @@ def build_status(capture, group, started, ended, api_exit, driver_exit, step, in
     scope = SCOPE_REASON in reasons
     outcome_reasons = []
     if mode == SCOPE_OUTCOME_MODE and reasons == [SCOPE_REASON]:
-        reasons, outcome_reasons = [], [SCOPE_REASON]  # an outcome of a valid run, not an exclusion (H2)
+        findings = (post or {}).get("findings") or {}
+        linked = {kind: findings[kind] for kind in ("symlink", "special") if findings.get(kind)}
+        if linked:
+            # score_run.build_tree checks islink on the mutable file only, so a symlinked parent directory would let
+            # it read the scored code from outside the agent's tree (review of 8d6a2ab, finding 4). Not scorable.
+            reasons.append(f"scope violation with symlink or special workspace entries {linked}: never a valid, "
+                           "scored run (score_run.py would follow a symlinked directory)")
+        else:
+            reasons, outcome_reasons = [], [SCOPE_REASON]  # an outcome of a valid run, not an exclusion (H2)
     status = {
         "schema_version": 1,
         "valid": not reasons,

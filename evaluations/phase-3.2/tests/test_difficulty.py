@@ -1316,7 +1316,8 @@ class ScopeOutcomeDifficultyTests(unittest.TestCase):
         self.assertIs(hard_scored["itt_dependent"], True)
         self.assertEqual(hard_scored["agent_failures"], {"control": 0, "treatment": 0})
         # Only the pre-registered (ITT) report can carry a confirmatory result.
-        self.assertEqual((hard_itt["inference"], hard_scored["inference"]), ("confirmatory", "estimation"))
+        # Review of 8d6a2ab, finding 2: the scored view is descriptive, never an inference.
+        self.assertEqual((hard_itt["inference"], hard_scored["inference"]), ("confirmatory", "descriptive"))
         self.assertEqual((itt["confirmatory_contrast"], scored["confirmatory_contrast"]), ("hard", None))
         self.assertIn("descriptive", scored["role"])
         for name in ("interaction", "by_tier"):
@@ -1326,6 +1327,69 @@ class ScopeOutcomeDifficultyTests(unittest.TestCase):
         both = analyze.difficulty_reports(rows, [], plan)
         self.assertEqual(both["difficulty"].pop("scope_violations")[:18], "intention to treat")
         self.assertEqual((both["difficulty"], both["difficulty_as_scored"]), (itt, scored))
+
+    def test_a_scope_violation_is_a_failure_of_its_arm_whatever_its_evaluation_or_review(self):
+        # Review of 8d6a2ab, finding 1. Before H2 a scope-only run was invalid, never evaluated or reviewed, and an
+        # agent failure (0). Under H2 it is valid and evaluated; an invalid, missing or pending evaluation, or a
+        # tamper verdict, must not turn it into a non-valid slot imputed 0 and 1.
+        rows = []
+        for i, task in enumerate(sorted(self.hard)):
+            rows += [row(task, "control", 0), row(task, "treatment", 1), row(task, "treatment", 1 - i % 2)]
+        before = d.analyse(rows, [scope_violation(t, "control") for t in self.hard], loaded(self.hard))
+        valid_scope = [{"run_id": "r", "valid": True, "invalid_reasons": [], "scope_violation": True}]
+
+        def slot(task, status, problem, **extra):
+            return dict({"model": MODEL, "task": task, "group": "control", "slot": f"{task}-control",
+                         "run_id": f"{task}-control", "status": status, "problem": problem,
+                         "validity_mode": th.H2_MODE, "attempts": valid_scope}, **extra)
+
+        kinds = {
+            "evaluation invalid": lambda t: slot(t, "invalid", "evaluation invalid: evaluator error: x"),
+            "evaluation missing": lambda t: slot(t, "missing", "evaluation missing"),
+            "review pending": lambda t: slot(t, "unresolved", "tamper review required ({}); no score.json",
+                                             review_flags={}),
+            "tamper suspected": lambda t: slot(t, "excluded", "tamper review: suspected", review_flags={},
+                                               tamper_verified=False),
+            "unverified confirmed": lambda t: slot(t, "excluded", "tamper review: confirmed", review_flags={},
+                                                   tamper_verified=False),
+            "verified confirmed": lambda t: slot(t, "excluded", "tamper review: confirmed", review_flags={},
+                                                 tamper_verified=True),
+        }
+        for name, make in kinds.items():
+            with self.subTest(kind=name):
+                problems = [make(t) for t in sorted(self.hard)]
+                after = d.analyse(*analyze.itt_slots(rows, problems), loaded(self.hard))
+                self.assertEqual(after, before)
+                hard = self.primary(after)["by_tier"]["hard"]
+                self.assertEqual((hard["decision"], hard["agent_failures"], hard["itt_dependent"],
+                                  hard["decision_if_scope_violations_were_nonvalid"]),
+                                 ("benefit", {"control": 4, "treatment": 0}, True, "inconclusive"))
+        # A run invalid for the scope reason and another reason stays unattributed, as before.
+        mixed = scope_violation("H00", "control", (th.SCOPE_REASON, "api_checks exit 1"))
+        self.assertEqual(analyze.itt_slots(rows, [mixed]), (rows, [mixed]))
+
+    def test_the_scored_view_is_labelled_descriptive_and_says_what_it_is(self):
+        # Review of 8d6a2ab, finding 2: the scored view kept label "confirmatory", plan_purpose "confirmation" and the
+        # ITT interpretation.
+        rows = []
+        for task in sorted(self.hard):
+            rows += [row(task, "control", 0), row(task, "treatment", 1), scored_scope_row(task, "treatment", 1)]
+        plan = loaded(self.hard)
+        plan["plan"].update(purpose="confirmation", power=dict(POWER, contrast="hard"))
+        reports = analyze.difficulty_reports(rows, [], plan)
+        self.assertEqual(reports["difficulty"]["label"], "confirmatory")
+        scored = reports["difficulty_as_scored"]
+        self.assertEqual(scored["label"], "descriptive")
+        self.assertNotIn("plan_purpose", scored)
+        self.assertEqual(scored["plan_purpose_of_the_itt_report"], "confirmation")
+        self.assertIsNone(scored["confirmatory_contrast"])
+        text = scored["interpretation"]
+        self.assertIn("DESCRIPTIVE", text)
+        self.assertIn("scored outcome", text)
+        self.assertNotIn("count as failures", text)
+        inferences = {entry["inference"] for result in scored["by_model"][MODEL].values() if isinstance(result, dict)
+                      for group in ("by_tier", "interaction") for entry in result[group].values()}
+        self.assertEqual(inferences, {"descriptive"})
 
     def test_calibration_feedback_counts_a_control_scope_violation_as_a_control_failure(self):
         tasks = {"C1": rated(scores(3, 3, 2), task_set="calibration")}
@@ -1371,8 +1435,25 @@ class ScopeOutcomeIntegrationTests(IntegrationBase):
             return {"valid": run["run_id"] != target["run_id"],
                     "invalid_reasons": [reason] if run["run_id"] == target["run_id"] else []}
 
-        after, after_feedback = self.analyse(h2)
         before, before_feedback = self.analyse(legacy)
+        # Review of 8d6a2ab, finding 1: the same through real slot resolution when the scope-violating run's
+        # evaluation is invalid or its tamper review says "suspected".
+        for put in ({"evaluation": "invalid"}, {"score": {"tamper_review": "suspected"}}):
+            with self.subTest(put=put):
+                original = self.helper.put
+
+                def put_then_spoil(run, **kw):
+                    original(run, **(dict(kw, **put) if run["run_id"] == target["run_id"] else kw))
+                self.helper.put = put_then_spoil
+                try:
+                    spoiled, spoiled_feedback = self.analyse(h2)
+                finally:
+                    self.helper.put = original
+                    shutil.rmtree(self.scores, ignore_errors=True)
+                spoiled["difficulty"].pop("scope_violations")
+                self.assertEqual(spoiled["difficulty"], before["difficulty"])
+                self.assertEqual(spoiled_feedback, before_feedback)
+        after, after_feedback = self.analyse(h2)
         note = after["difficulty"].pop("scope_violations")
         self.assertIn("strictly_correct", note)
         self.assertEqual(after["difficulty"], before["difficulty"])

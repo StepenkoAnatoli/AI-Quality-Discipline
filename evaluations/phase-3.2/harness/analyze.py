@@ -84,14 +84,16 @@ fully_correct is the scored one. The report then also has:
                                 tier and discovery level;
   difficulty_as_scored          the same analysis with those slots at their
                                 scored outcome: fully_correct per tier and
-                                discovery level, never strict. Descriptive only:
-                                no entry is confirmatory, and its scope
+                                discovery level, never strict. Labelled
+                                "descriptive", never an inference; its scope
                                 sensitivity is the one in `difficulty` (making
                                 the scope slots non-valid gives the same data in
                                 both views).
-A scope-violating run whose evaluation is invalid, missing or awaiting review
-stays non-valid (carried into the bounds), as the Stage 1 resolver has it
-(stage1_record.py: unattributed). Before H2 such a run was never evaluated.
+In `difficulty` a scope-violating run counts as a failure of its arm whatever
+its evaluation or tamper review, as it did before H2, when such a run was never
+evaluated. The Stage 1 resolver differs there: it leaves a valid scope-violating
+run whose evaluation is invalid, missing or under review, or whose verdict is
+"suspected" or unverified, unattributed (STAGE1-RECORD.md section 8).
 """
 import argparse
 import itertools
@@ -430,40 +432,66 @@ def validity_mode(rows, problems):
     return run_status.SCOPE_OUTCOME_MODE if any("validity_mode" in x for x in list(rows) + list(problems)) else None
 
 
+def _valid_scope_violation(item):
+    """True when the attempt that resolves a slot is a valid run with a scope violation (H2)."""
+    attempts = item.get("attempts") or []
+    last = attempts[-1] if attempts else None
+    return isinstance(last, dict) and last.get("valid") is True and last.get("scope_violation") is True
+
+
 def itt_slots(rows, problems):
     """The slots as difficulty.py must see them (intention to treat, DESIGN.md section 5).
 
-    A valid slot with a scope violation (H2) becomes the agent scope failure difficulty.py attributes: an invalid
-    attempt whose only reason is the scope reason, the shape such a run had before H2. difficulty.attribution then
-    counts it as a failure (0) of its arm, and its scope_nonvalid sensitivity makes it non-valid, exactly as before.
-    This is an input adapter for difficulty.py only, never written to the report. Without such a slot (every Phase 3.2
-    record) the inputs are returned unchanged."""
-    if not any(r.get("scope_violation") is True for r in rows):
+    Every slot whose resolving attempt is a valid run with a scope violation (H2) becomes the agent scope failure
+    difficulty.py attributes: an invalid attempt whose only reason is the scope reason, the shape such a run had
+    before H2. That holds whatever its evaluation or tamper review: a valid row, an invalid, missing or pending
+    evaluation, a suspected verdict, and a confirmed one, verified or not. Before H2 such a run was never evaluated or
+    reviewed, so the same agent behaviour gives the same input (review of 8d6a2ab, finding 1). difficulty.attribution
+    then counts it as a failure (0) of its arm, and its scope_nonvalid sensitivity makes it non-valid, exactly as
+    before. This is an input adapter for difficulty.py only, never written to the report. Without such a slot (every
+    Phase 3.2 record) the inputs are returned unchanged."""
+    if not any(_valid_scope_violation(x) for x in list(rows) + list(problems)):
         return rows, problems
-    kept, failures = [], []
-    for row in rows:
-        if row.get("scope_violation") is not True:
-            kept.append(row)
-            continue
-        reason = run_status.SCOPE_REASON
-        failures.append({"slot": row["slot"], "model": row["model"], "task": row["task"], "group": row["group"],
-                         "run_id": row["run_id"], "status": "invalid", "problem": "run invalid: " + reason,
-                         "attempts": list(row.get("attempts") or [])[:-1]
-                         + [{"run_id": row["run_id"], "valid": False, "invalid_reasons": [reason]}]})
-    return kept, list(problems) + failures
+    reason = run_status.SCOPE_REASON
+    kept_rows = [r for r in rows if not _valid_scope_violation(r)]
+    kept_problems = [p for p in problems if not _valid_scope_violation(p)]
+    failures = []
+    for item in [r for r in rows if _valid_scope_violation(r)] + [p for p in problems if _valid_scope_violation(p)]:
+        attempts = list(item["attempts"])
+        run_id = attempts[-1].get("run_id")
+        failures.append({"slot": item["slot"], "model": item["model"], "task": item["task"], "group": item["group"],
+                         "run_id": run_id, "status": "invalid", "problem": "run invalid: " + reason,
+                         "attempts": attempts[:-1] + [{"run_id": run_id, "valid": False, "invalid_reasons": [reason]}]})
+    return kept_rows, kept_problems + failures
 
 
 def difficulty_as_scored(rows, problems, loaded, itt_report):
     """difficulty.analyse with valid scope-violating slots at their scored outcome (H2): fully_correct per tier and
-    discovery level, as opposed to the strict (ITT) `difficulty` report. Descriptive: every 'confirmatory' entry is
-    relabelled 'estimation', and the scope sensitivity is taken from the ITT report, where those slots are agent
-    failures that its scope_nonvalid mode makes non-valid. Making them non-valid gives the same data in both views,
-    so that result is the same; computing it here would compare the view with itself."""
+    discovery level, as opposed to the strict (ITT) `difficulty` report.
+
+    DESCRIPTIVE, never an inference (review of 8d6a2ab, finding 2): the label and every entry's inference are
+    "descriptive", the plan's purpose is kept only as `plan_purpose_of_the_itt_report`, there is no confirmatory
+    contrast, and the interpretation says what this view is. A scope-violating slot whose evaluation is invalid,
+    missing or under review stays non-valid here (its scored outcome is unknown), and a confirmed tamper verdict
+    counts as in `difficulty.py`. The scope sensitivity is taken from the ITT report, where every scope-violating slot
+    is an agent failure that its scope_nonvalid mode makes non-valid: making those slots non-valid gives the same
+    data in both views, so that result is the same; computing it here would compare the view with itself."""
     report = difficulty.analyse(rows, problems, loaded)
+    report["label"] = "descriptive"
+    report["plan_purpose_of_the_itt_report"] = report.pop("plan_purpose")
+    report["confirmatory_contrast"] = None
     report["role"] = ("descriptive: valid runs with a scope violation count at their scored outcome (fully_correct on "
                       "their mutable files). The pre-registered decisions are in 'difficulty', where they count as "
                       "failures of their arm (intention to treat, DESIGN.md section 5).")
-    report["confirmatory_contrast"] = None
+    report["interpretation"] = (
+        "DESCRIPTIVE, not a test and not an estimate for any decision. The same task-level analysis as "
+        "'difficulty', except that a valid run with a scope violation enters at its scored outcome (fully_correct on "
+        "the pristine project plus its mutable files) instead of as a failure (0) of its arm. It shows how much of a "
+        "tier's result rests on runs that broke the file rule. A scope-violating run whose evaluation is invalid, "
+        "missing or awaiting review stays non-valid here and is carried into the bounds. The decision and "
+        "conclusion fields only describe this view; the pre-registered decisions, their intention-to-treat "
+        "attribution and their inference labels are in 'difficulty'. The scope sensitivity fields repeat those of "
+        "'difficulty'.")
     for model, outcomes in report["by_model"].items():
         for name, result in outcomes.items():
             if not isinstance(result, dict):
@@ -476,8 +504,7 @@ def difficulty_as_scored(rows, problems, loaded, itt_report):
                     entry[scope_field] = itt[group][key][scope_field]
                     entry["itt_dependent"] = any(entry[f] != entry[field] for f in (
                         scope_field, f"{field}_if_tamper_slots_were_dropped"))
-                    if entry.get("inference") == "confirmatory":
-                        entry["inference"] = "estimation"
+                    entry["inference"] = "descriptive"
     return report
 
 
