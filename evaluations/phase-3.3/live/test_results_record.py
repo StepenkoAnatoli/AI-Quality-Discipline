@@ -190,6 +190,66 @@ class ResultsRecordTests(unittest.TestCase):
         self.assertNotIn("sk-ant", text)
         self.assertIn("secret.py", text)  # names only
 
+    # --- schema v2 (STAGE1-RECORD.md §7, amendment A1)
+    def test_the_timeout_comes_from_the_launchers_run_record(self):
+        cap = self.cap("NEW-02", "control")
+        self.assertIsNone(self.run_rec("NEW-02", "control")["timeout_seconds"])  # the launcher stopped before it
+        for value, expected in ((2700, 2700), (60, 60), ("2700", None), (True, None)):
+            write(os.path.join(cap, "run-record.json"), json.dumps({"timeout_seconds": value}))
+            self.assertEqual(self.run_rec("NEW-02", "control")["timeout_seconds"], expected, value)
+        with open(os.path.join(LIVE, "..", "..", "phase-3.2", "harness", "launch-run-cc.sh"), encoding="utf-8") as h:
+            self.assertIn('"timeout_seconds": int(timeout)', h.read())  # the field the launcher writes
+
+    def test_a_bad_placeholder_keeps_type_size_and_hash_never_content(self):
+        cap = self.cap("NEW-03", "control")
+        write(os.path.join(cap, "project-final", "package.json"), "TOKEN=sk-ant-oat01-x")
+        os.remove(os.path.join(cap, "project-final", ".npmrc"))
+        os.remove(os.path.join(cap, "project-final", ".env"))
+        os.symlink("/etc/hostname", os.path.join(cap, "project-final", ".env"))
+        result = self.build()
+        rec = next(r for r in result["runs"] if r["run_id"] == RUNS[("NEW-03", "control")])
+        self.assertEqual(rec["placeholder_findings"], [
+            {"name": ".env", "type": "symlink", "size": None, "sha256": None},
+            {"name": ".npmrc", "type": "missing", "size": None, "sha256": None},
+            {"name": "package.json", "type": "file", "size": 20,
+             "sha256": hashlib.sha256(b"TOKEN=sk-ant-oat01-x").hexdigest()}])
+        self.assertNotIn("sk-ant", json.dumps(result))
+        self.assertEqual(self.run_rec("NEW-02", "control")["placeholder_findings"], [])
+
+    def test_the_runner_image_is_recorded_when_the_environment_provides_it(self):
+        self.assertIsNone(self.build(environ={})["runner_image"])
+        self.assertEqual(self.build(environ={"ImageOS": "ubuntu24", "ImageVersion": "20261124.1.0"})["runner_image"],
+                         {"os": "ubuntu24", "version": "20261124.1.0"})
+        self.assertEqual(self.build(environ={"ImageOS": "ubuntu24", "ImageVersion": "x y"})["runner_image"],
+                         {"os": "ubuntu24", "version": None})
+        os.environ["ImageOS"], saved = "ubuntu22", os.environ.get("ImageOS")
+        try:
+            self.assertEqual(self.build()["runner_image"]["os"], "ubuntu22")
+        finally:
+            if saved is None:
+                del os.environ["ImageOS"]
+            else:
+                os.environ["ImageOS"] = saved
+
+    def test_only_the_encrypted_bundle_is_hashed(self):
+        import gzip
+        import io
+        import tarfile
+        tar = io.BytesIO()
+        with tarfile.open(fileobj=tar, mode="w") as t:
+            t.addfile(tarfile.TarInfo("x"), io.BytesIO(b""))
+        for name, data, message in (("bundle.tar.gz", b"\x8c\x0d", "encrypted .gpg"),
+                                    ("bundle.tar.gz.gpg", gzip.compress(b"x"), "gzip or tar"),
+                                    ("bundle.tar.gpg", tar.getvalue(), "gzip or tar")):
+            path = os.path.join(self.store, name)
+            with open(path, "wb") as h:
+                h.write(data)
+            with self.assertRaisesRegex(ValueError, message):
+                self.build(bundle_path=path)
+        self.assertEqual(rr.main(["--store", self.store, "--schedule", SCHEDULE_PATH, "--out",
+                                  os.path.join(self.store, "r.json"), "--bundle",
+                                  os.path.join(self.store, "bundle.tar.gz")]), 2)
+
     def test_cli(self):
         out = os.path.join(self.store, "results.json")
         self.assertEqual(rr.main(["--store", self.store, "--schedule", SCHEDULE_PATH, "--out", out]), 0)

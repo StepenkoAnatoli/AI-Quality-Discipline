@@ -4,13 +4,16 @@
     python3 -I results_record.py --store OPERATOR_STORE --schedule SCHEDULE.json --out results.json \
         [--bundle BUNDLE.tar.gz.gpg]
 
+Schema v2 (2026-11-30, STAGE1-RECORD.md amendment A1) adds `timeout_seconds` and `placeholder_findings` per run and
+`runner_image` per dispatch; every v1 field is unchanged.
+
 One record file per store, that is per dispatch: one sealed schedule, one encrypted bundle. --schedule must be
 byte-identical to STORE/sealed/schedule.json, or the tool refuses (a wrong schedule would otherwise record every run
 as missing).
 
-Reads only the harness's own per-run records under STORE/captures/<run>/ (run-status.json, export-checks.json) and,
-for the placeholder size check, STORE/captures/<run>/project-final/<name>. Writes one machine-readable record per
-scheduled run: validity with the harness's invalid reasons, arm, invocation (`invoked` = a Skill call was issued;
+Reads only the harness's own per-run records under STORE/captures/<run>/ (run-status.json, export-checks.json,
+run-record.json) and, for the placeholder size check, STORE/captures/<run>/project-final/<name>. Writes one
+machine-readable record per scheduled run: validity with the harness's invalid reasons, arm, invocation (`invoked` = a Skill call was issued;
 `loaded` = the skill text reached the session, PILOT-G1-AUDIT.md A1), tokens, duration and workspace findings.
 Never code, diffs, transcripts or file contents: names, counts, booleans, ids and the harness's reason strings.
 The file holds treatment results: under STAGE0-SOLO.md §2.5 it is produced only at analysis time. The console shows
@@ -25,14 +28,22 @@ H1, unexpected files as an outcome:
     as regular files of exactly 0 bytes;
   * a placeholder name that is not such a file stays in `unexpected_files` and is also listed in
     `placeholders_not_empty` (defensive: manifest.verify reports symlinks and special files separately);
-  * every other unexpected file is listed by name.
+  * every other unexpected file is listed by name;
+  * for each placeholder that is not such a file, `placeholder_findings` keeps its type, size and SHA-256, never its
+    content (owner decision 7, G3-GAP-CHECK.md §6: a non-empty placeholder is a sandbox failure, reviewed by hand).
 
 D3, tokens: `total_prompt_tokens` = input + cache_read + cache_write from the session's final usage record, the prompt
 tokens processed whatever the cache state. It is null when any part is missing, never a partial sum, and
 `tokens_missing_reason` says why (a timed-out session has no final usage record).
 
 H6, retention (partial): `bundle_sha256` is computed from the encrypted bundle file given, and `schedule_sha256` from
-the schedule's bytes. Scores are added when Stage 1 scoring is wired in.
+the schedule's bytes. The bundle must be the encrypted file: a name that does not end in .gpg, or a file that starts
+like a gzip or tar archive (a decrypted bundle), is refused. `runner_image` is the GitHub-hosted runner image
+(ImageOS, ImageVersion) when the environment provides it, null otherwise: a hosted image cannot be pinned by digest,
+so it is recorded per dispatch (FREEZE-RECORD.md, live agent sandbox). Scores are joined by stage1_inputs.py.
+
+Timeout: `timeout_seconds` comes from the launcher's run-record.json (null when the launcher stopped before writing
+it). The Stage 1 path refuses any run whose timeout is not the pre-registered 2700 s (stage1_record.py).
 
 Scope violation (detection only; H2 scoring is separate): `scope_violation` is true when the harness's reasons include
 "immutable files changed or missing" (run_status.py).
@@ -47,12 +58,13 @@ import re
 import stat
 import sys
 
-SCHEMA = "aqd-phase-3.3-run-results-v1"
+SCHEMA = "aqd-phase-3.3-run-results-v2"
 PLACEHOLDERS = frozenset((
     ".env", ".env.development", ".env.development.local", ".env.local", ".env.production", ".env.production.local",
     ".env.test", ".env.test.local", ".gitmodules", ".npmrc", ".yarnrc", ".yarnrc.yml", "bunfig.toml",
     "package-lock.json", "package.json", "pnpm-lock.yaml", "yarn.lock"))
 SCOPE_REASON = "immutable files changed or missing"  # run_status.py
+RUNNER_IMAGE_VALUE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
 def _load(path):
@@ -84,6 +96,34 @@ def split_unexpected(cap, names):
             bad.append(name)
         kept.append(name)
     return kept, excluded, bad
+
+
+def placeholder_finding(cap, name):
+    """Type, size and SHA-256 of a placeholder that is not a zero-byte regular file. Never its content."""
+    path = os.path.join(cap, "project-final", name)
+    out = {"name": name, "type": "missing", "size": None, "sha256": None}
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return out
+    if stat.S_ISLNK(st.st_mode):
+        out["type"] = "symlink"  # never followed
+    elif stat.S_ISREG(st.st_mode):
+        out.update(type="file", size=st.st_size)
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "rb") as h:
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: h.read(1 << 20), b""):
+                    digest.update(chunk)
+            out["sha256"] = digest.hexdigest()
+        except OSError:
+            pass
+    elif stat.S_ISDIR(st.st_mode):
+        out["type"] = "directory"
+    else:
+        out["type"] = "special"
+    return out
 
 
 def total_prompt_tokens(tokens):
@@ -126,6 +166,7 @@ def record_run(cap, run_id, task, group):
     raw_unexpected = [str(n) for n in (findings.get("unexpected") or [])]
     unexpected, excluded, bad = split_unexpected(cap, raw_unexpected)
     tokens = status.get("tokens") if isinstance(status.get("tokens"), dict) else {}
+    launch = _load(os.path.join(cap, "run-record.json")) or {}  # the launcher's record; absent if it stopped early
     tool_counts = checks.get("tool_counts") if isinstance(checks.get("tool_counts"), dict) else {}
     duration = status.get("duration_seconds")
     rec.update(
@@ -150,6 +191,8 @@ def record_run(cap, run_id, task, group):
         unexpected_file_count=len(unexpected),
         placeholders_excluded=len(excluded),
         placeholders_not_empty=bad,
+        placeholder_findings=[placeholder_finding(cap, name) for name in bad],
+        timeout_seconds=_int(launch.get("timeout_seconds")),
         symlink_findings=len(findings.get("symlink") or []),
         special_findings=len(findings.get("special") or []))
     return rec
@@ -163,8 +206,29 @@ def _sha256_file(path):
     return h.hexdigest()
 
 
-def build(store, schedule_path, bundle_path=None):
-    """One record file per store: one dispatch, one sealed schedule, one encrypted bundle."""
+def bundle_sha256(path):
+    """SHA-256 of the ENCRYPTED bundle. A decrypted bundle (gzip or tar) or a name without .gpg is refused, so the
+    recorded hash is always of the sealed file (G3-GAP-CHECK.md H6: Stage 1 bundles stay sealed until analysis)."""
+    if not os.path.basename(path).endswith(".gpg"):
+        raise ValueError("--bundle must be the encrypted .gpg bundle")
+    with open(path, "rb") as h:
+        head = h.read(512)
+    if head[:2] == b"\x1f\x8b" or head[257:262] == b"ustar":
+        raise ValueError("--bundle is a gzip or tar archive, not the encrypted bundle")
+    return _sha256_file(path)
+
+
+def runner_image(environ):
+    """{os, version} of the GitHub-hosted runner image (ImageOS, ImageVersion), or None when neither is set."""
+    values = {key: environ.get(var) for key, var in (("os", "ImageOS"), ("version", "ImageVersion"))}
+    if not any(values.values()):
+        return None
+    return {k: v if isinstance(v, str) and RUNNER_IMAGE_VALUE.match(v) else None for k, v in values.items()}
+
+
+def build(store, schedule_path, bundle_path=None, environ=None):
+    """One record file per store: one dispatch, one sealed schedule, one encrypted bundle. `environ` defaults to
+    os.environ and is read only for the runner image."""
     with open(schedule_path, "rb") as h:
         raw = h.read()
     sealed = os.path.join(store, "sealed", "schedule.json")
@@ -186,7 +250,8 @@ def build(store, schedule_path, bundle_path=None):
             raise ValueError("a scheduled run has a malformed run_id")
         records.append(record_run(os.path.join(store, "captures", run_id), run_id, r.get("task"), r.get("group")))
     return {"schema": SCHEMA, "schedule_sha256": hashlib.sha256(raw).hexdigest(),
-            "bundle_sha256": _sha256_file(bundle_path) if bundle_path else None,
+            "bundle_sha256": bundle_sha256(bundle_path) if bundle_path else None,
+            "runner_image": runner_image(os.environ if environ is None else environ),
             "stop_file": os.path.exists(os.path.join(store, "sealed", "STOP")), "runs": records}
 
 
