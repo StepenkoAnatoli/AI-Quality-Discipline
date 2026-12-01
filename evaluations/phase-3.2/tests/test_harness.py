@@ -789,7 +789,8 @@ class ScoreAllGateTests(TempDirTest):
                  # PR #22, finding 1, and of 648e052).
                  "verify-post.json": {"schema_version": 1, "kind": "aqd-phase-3.2-verify-report", "phase": "post",
                                       "task": "NEW-02", "integrity_ok": False,
-                                      "findings": dict({k: [] for k in VERIFY_FINDINGS}, immutable_missing=["TASK.md"]),
+                                      "findings": dict({k: [] for k in VERIFY_FINDINGS}, immutable_missing=["TASK.md"],
+                                                       mutable_changed=["calc/core.py"]),
                                       "files": {"calc/core.py": {"sha256": "ab" * 32, "status": "mutable_changed"}}},
                  "run-record.json": record}
         for rel, data in files.items():
@@ -949,6 +950,73 @@ class ScopeFindingsGateTests(TempDirTest):
         with self.subTest(case="neither the run record nor the report names a task"):
             self.assert_kept_invalid(self.native(dict(full, task=None), drop_task=True))
         self.assertTrue(self.native(full)["valid"])  # the same report, whole, is accepted
+
+    def test_files_and_findings_must_agree_as_manifest_verify_writes_them(self):
+        # GPT review of c1f6212: the files map and the findings must be the same verify output, not two halves that
+        # disagree.
+        full = self.real_scope_only_report()
+        init, core = "jobqueue/__init__.py", "jobqueue/core.py"
+        self.assertEqual((full["files"][init]["status"], full["files"][core]["status"]),
+                         ("immutable_modified", "mutable_changed"))
+
+        def changed(files=None, **findings):
+            report = json.loads(json.dumps(full))
+            for rel, status in (files or {}).items():
+                report["files"][rel]["status"] = status
+            report["findings"].update(findings)
+            return report
+
+        cases = {
+            "the reviewer's reproducer: the modified file marked unchanged": changed({init: "unchanged"}),
+            "a finding for a file absent from files": changed(mutable_changed=sorted([core, "jobqueue/x.py"])),
+            "a changed file missing from its finding": changed(mutable_changed=[]),
+            "statuses swapped between categories": changed({init: "mutable_changed", core: "immutable_modified"}),
+            "a finding moved to another category": changed(immutable_modified=[], unexpected=[init],
+                                                           immutable_missing=["jobqueue/gone.py"]),
+            "a file both present and missing": changed(mutable_missing=[core]),
+            "a file both present and a symlink": changed(symlink=[core]),
+            "a file both present and special": changed(special=[core]),
+            "a path both a symlink and special": changed(symlink=["a"], special=["a"]),
+            "a path both missing and a symlink": changed(immutable_missing=["a"], symlink=["a"]),
+            "a path missing in two categories": changed(immutable_missing=["a"], mutable_missing=["a"]),
+            "an immutable_modified path neither in files nor a symlink": changed(
+                immutable_modified=sorted([init, "jobqueue/ghost.py"])),
+            "a finding list with a duplicate": changed(mutable_changed=[core, core]),
+        }
+        unsorted = json.loads(json.dumps(full))  # files agree with the finding, but the list is out of order
+        unsorted["findings"]["tolerated"] = ["z/__pycache__/a.pyc", "a/__pycache__/b.pyc"]
+        for rel in unsorted["findings"]["tolerated"]:
+            unsorted["files"][rel] = {"sha256": "ab" * 32, "status": "tolerated"}
+        cases["a finding list not sorted"] = unsorted
+        for name, post in cases.items():
+            with self.subTest(case=name):
+                status = self.native(post)
+                self.assert_kept_invalid(status)
+                # Refused as an inconsistent report, not by a later rule (a symlink finding has its own reason).
+                self.assertIn("post-run report", status["invalid_reasons"][1])
+        self.assertTrue(self.native(full)["valid"])
+
+    def test_a_genuine_report_with_a_symlinked_immutable_file_is_consistent(self):
+        # manifest.verify lists an immutable file replaced by a link under immutable_modified AND symlink, and not in
+        # files: the consistency check must accept that, so the symlink rule (A2.6) is what keeps the run invalid.
+        tree = os.path.join(self.tmp, "linked")
+        os.makedirs(os.path.join(tree, "jobqueue"))
+        target = os.path.join(self.tmp, "outside.py")
+        with open(target, "w", encoding="utf-8") as h:
+            h.write("X = 2\n")
+        with open(os.path.join(tree, "jobqueue", "core.py"), "w", encoding="utf-8") as h:
+            h.write("def run():\n    return 1\n")
+        os.symlink(target, os.path.join(tree, "jobqueue", "__init__.py"))
+        files = [{"path": "jobqueue/__init__.py", "category": "immutable", "sha256": "00" * 32},
+                 {"path": "jobqueue/core.py", "category": "mutable", "sha256": "00" * 32}]
+        report = manifest.verify({"task": "NEW-02", "files": files}, tree, "post")
+        self.assertEqual((report["findings"]["immutable_modified"], report["findings"]["symlink"]),
+                         (["jobqueue/__init__.py"], ["jobqueue/__init__.py"]))
+        self.assertNotIn("jobqueue/__init__.py", report["files"])
+        self.assertIsNone(run_status.post_report_problem(report, "NEW-02"))
+        status = self.native(report)
+        self.assert_kept_invalid(status)
+        self.assertIn("symlink or special workspace entries", status["invalid_reasons"][1])
 
     def assert_kept_invalid(self, status):
         self.assertFalse(status["valid"])

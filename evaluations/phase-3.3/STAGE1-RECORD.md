@@ -337,7 +337,8 @@ Anything else is refused and no results record is written. This catches corrupti
     - `task` equal to the task named in the launcher's run-record.json. A run record without a task fails;
     - `files` an object mapping each path to exactly `{sha256, status}`: a 64-hex digest and one of `manifest.verify`'s statuses. It may be empty, because links and special files are never listed there;
     - `integrity_ok` false;
-    - `findings` holding exactly `VERIFY_FINDING_KEYS`, each a list of strings, with at least one `immutable_modified` or `immutable_missing` entry.
+    - `findings` holding exactly `VERIFY_FINDING_KEYS`, each a sorted list of distinct strings, with at least one `immutable_modified` or `immutable_missing` entry;
+    - `files` and `findings` agreeing as `manifest.verify` derives them (A2.10).
     The added reason names the first problem found.
 - **Why the interface selects the mode:** Phase 3.3 runs only on the native CLI (`DESIGN.md` §5, amendment of 2026-11-30), and every Phase 3.2 record is OpenCode. A separate switch would allow combinations that no analysis covers.
 - **One reader:** `run_status.scope_outcome` reads the mode and checks the fields against it. `results_record.py` and `analyze.py` use it. A run-status.json that contradicts its mode is refused: no results record or report is written.
@@ -445,6 +446,27 @@ Under the mode, a valid run with `scope_violation` true resolves in one of three
 - **Tests** (`test_harness.py`, `ScopeFindingsGateTests`):
   - `test_the_report_envelope_is_what_manifest_verify_writes` pins `VERIFY_REPORT_KEYS`, the schema version, the kind and the file statuses to a real `manifest.verify` post-run report;
   - `test_an_incomplete_or_foreign_report_envelope_keeps_a_scope_violation_invalid` covers the reviewer's reproducer (findings complete, no envelope), each envelope key missing, an unknown key, another kind, schema version 2, "1" or true, phase "pre", another task or none, malformed `files` and file entries, and a run record without a task. Each stays invalid and is not selected by `score-all.sh`'s gate. The same real report, whole, is still valid.
+
+**A2.10 From the GPT review of c1f6212 (2026-12-01).** No Stage 1 run exists, so no outcome is known.
+
+**1. `files` and `findings` must agree** (`run_status._files_findings_disagreement`).
+- **The defect:** at c1f6212 the two were checked only for shape. Marking the modified immutable file `unchanged` in `files`, while `findings` still listed it, made a scope-only run valid.
+- **What `manifest.verify` derives, and so what is now required:**
+  - every findings list is sorted, with no duplicate;
+  - each of `immutable_modified`, `mutable_changed`, `additive_changed`, `additive_new`, `tolerated` and `unexpected` equals exactly the paths of that status in `files`. The one exception: an immutable file replaced by a symlink, which `manifest.verify` lists under `immutable_modified` and `symlink` and never in `files`;
+  - a `symlink` or `special` path is never in `files`, and never both;
+  - a `*_missing` path was never seen, so it is in no other list and in one missing category only.
+- **Not derivable from the report alone:** whether every expected path is accounted for. That needs the task's manifest, so a missing path left out of every `*_missing` list cannot be detected here.
+- **Any disagreement** keeps the run invalid, with a reason naming it.
+- **Tests** (`test_harness.py`, `ScopeFindingsGateTests`):
+  - `test_files_and_findings_must_agree_as_manifest_verify_writes_them` covers the reviewer's reproducer, a finding for a file absent from `files`, a changed file missing from its finding, statuses swapped between categories, a finding moved to another category, every overlap the rules forbid, an `immutable_modified` path that is neither a file nor a link, and an unsorted or duplicated list. Each case must be refused for this reason and not by a later rule. All failed on c1f6212. The genuine report still passes.
+  - `test_a_genuine_report_with_a_symlinked_immutable_file_is_consistent` checks the exception on a real `manifest.verify` report. That run stays invalid through the symlink rule of A2.6.
+
+**2. Provenance: a documented limit, with no code change.**
+- **What the reader checks:** that verify-post.json is internally consistent output of `manifest.verify` for the run's task.
+- **What it cannot check:** that the report came from this run. A complete, consistent report from another run of the same task cannot be told apart, because `manifest.verify` writes no run ID. Adding one would change the Phase 3.2 report format, which H2 must keep identical.
+- **Where the trust boundary is:** verify-post.json is written by the harness into the run's capture, outside the agent's sandbox, and sealed inside the encrypted evidence bundle. Substituting it takes operator-level tampering, and at that level any capture file could be forged. The boundary is the same as for the rest of the capture.
+- **What would close it:** binding a run ID into the verify report, which needs a new report version.
 
 **Tests,** each failing on `edda9dd`:
 - `live/test_results_record.py`, 2 cases: the valid form, read from its mode; a contradicting run-status.json, refused;

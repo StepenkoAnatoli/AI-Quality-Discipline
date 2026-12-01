@@ -228,8 +228,9 @@ def post_report_problem(post, task):
       * files an object mapping each path to exactly {"sha256": 64 hex, "status": one of VERIFY_FILE_STATUSES}
         (it can be empty: manifest.verify lists no symlink or special entry there);
       * integrity_ok false;
-      * findings holding exactly VERIFY_FINDING_KEYS, each a list of strings, with at least one immutable_modified
-        or immutable_missing entry.
+      * findings holding exactly VERIFY_FINDING_KEYS, each a sorted list of distinct strings, with at least one
+        immutable_modified or immutable_missing entry;
+      * files and findings agreeing as manifest.verify derives them (_files_findings_disagreement).
     GPT review of PR #22 (finding 1) and of 648e052 (the report's envelope)."""
     if not isinstance(post, dict):
         return "the report is not an object"
@@ -268,8 +269,50 @@ def post_report_problem(post, task):
     bad = sorted(k for k, v in findings.items() if not isinstance(v, list) or not all(isinstance(x, str) for x in v))
     if bad:
         return f"findings {bad} are not lists of paths"
+    disagreement = _files_findings_disagreement(files, findings)
+    if disagreement:
+        return disagreement
     if not (findings["immutable_modified"] or findings["immutable_missing"]):
         return "no immutable file is listed as modified or missing"
+    return None
+
+
+# The findings manifest.verify derives from the status it writes for a file in `files`.
+VERIFY_FILE_DERIVED = ("immutable_modified", "mutable_changed", "additive_changed", "additive_new", "tolerated",
+                       "unexpected")
+VERIFY_MISSING = ("immutable_missing", "mutable_missing", "additive_missing")
+
+
+def _files_findings_disagreement(files, findings):
+    """Why `files` and `findings` cannot be one manifest.verify post-run report, or None (GPT review of c1f6212).
+
+    What manifest.verify does, and so what is checked:
+      * every list is written as sorted(set(...));
+      * a regular file goes into `files` with a status, and into findings[status] unless it is "unchanged": so each
+        of VERIFY_FILE_DERIVED equals the paths of that status in `files`, exactly. The one exception: an immutable
+        file replaced by a symlink is listed under immutable_modified AND symlink, and never in `files`;
+      * a symlink or special entry is listed under symlink or special only, never in `files`, and never both;
+      * a *_missing path is an expected path that was not seen at all: never in `files`, symlink or special, and in
+        one category only.
+    Not derivable from the report alone: whether every expected path is accounted for (that needs the manifest), so a
+    missing path omitted from *_missing cannot be detected here."""
+    unsorted = sorted(k for k, v in findings.items() if v != sorted(set(v)))
+    if unsorted:
+        return f"findings {unsorted} are not sorted lists of distinct paths"
+    links, special, present = set(findings["symlink"]), set(findings["special"]), set(files)
+    for key in VERIFY_FILE_DERIVED:
+        derived = {rel for rel, entry in files.items() if entry["status"] == key}
+        listed = set(findings[key])
+        unexplained = listed - derived - (links if key == "immutable_modified" else set())
+        if derived - listed or unexplained:
+            return (f"findings {key} disagree with files (in files only: {sorted(derived - listed)}, "
+                    f"in findings only: {sorted(unexplained)})")
+    if links & special or (links | special) & present:
+        return "a path is listed as a symlink or special entry and also as a file, or as both"
+    missing = [set(findings[k]) for k in VERIFY_MISSING]
+    if any(m & (present | links | special) for m in missing) or \
+            sum(len(m) for m in missing) != len(set().union(*missing)):
+        return "a path listed as missing was also seen, or is missing in two categories"
     return None
 
 
