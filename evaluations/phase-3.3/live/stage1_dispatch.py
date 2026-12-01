@@ -386,9 +386,8 @@ def check_dispatch(block, approval, sched, log_at_approval, log_now, deployments
         reasons.append(f"the block log already shows this block {log['state'][block][0]}: a block attempt runs once")
     if log["open"] is not None:
         reasons.append(f"block {log['open']} is still open in the block log (no concurrent block)")
-    original = blocks[block].get("replaces_block")
-    if original is not None and original not in log["replaced"]:
-        reasons.append("a replacement block starts only after the block log records `replaced` for its original")
+    # A replacement block before `replaced` of its original: check_block_log_against above requires the log's
+    # replacements to equal the approved schedule's, so such a log is refused there.
     # The sealed random block order (A3.1, A3.2): every block before this one in schedule order, originals first and
     # replacements after them in their own order, must already be closed in the log (the review of 835fc62, 5).
     earlier = []
@@ -488,13 +487,10 @@ def after_run(exit_code, capture, run_id, task, group, stop_file_present):
             # Decision 7 first, recorded or not: a written placeholder, or a malformed list, is a sandbox failure.
             return {"action": "stop", "block_event": "cancelled", "block_cause": "sandbox_failure",
                     "stop_cause": "sandbox_failure"}
-        try:
-            with open(os.path.join(capture, "run-status.json"), encoding="utf-8") as handle:
-                status = json.load(handle)
-        except (OSError, ValueError):
-            return broken
-        if not isinstance(status, dict) or not isinstance(status.get("valid"), bool) \
-                or record.get("recorded") is not True:
+        # A missing, unreadable or non-object run-status.json reads as {} here; `valid` must be a real boolean, which
+        # record_run does not check (it reads `valid is True`).
+        status = results_record._load(os.path.join(capture, "run-status.json")) or {}
+        if not isinstance(status.get("valid"), bool):
             return broken
         if stop_file_present:
             return {"action": "stop", "block_event": "stopped", "block_cause": "stop", "stop_cause": "launcher_error"}

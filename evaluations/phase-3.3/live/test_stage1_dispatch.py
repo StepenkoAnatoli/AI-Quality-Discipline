@@ -990,6 +990,9 @@ class DispatchGateTests(Base):
         log = write_log(self.path("l1"), self.sched, [("started", self.first, None, None)])
         self.assertTrue(self.gate(self.second, log, both))  # still open
         self.assertTrue(self.gate(self.second, log, [deployment(self.env(self.second))]))  # open, even unlisted
+        later = write_log(self.path("l1b"), self.sched, [("started", self.second, None, None)])
+        reasons = self.gate(self.first, later, [deployment(self.env(self.first))])  # a later block open, unlisted
+        self.assertTrue(any("still open" in r for r in reasons))
         log = write_log(self.path("l2"), self.sched, ran(self.first))
         self.assertEqual(self.gate(self.second, log, both), [])
         log = write_log(self.path("l3"), self.sched, [("started", self.first, None, None),
