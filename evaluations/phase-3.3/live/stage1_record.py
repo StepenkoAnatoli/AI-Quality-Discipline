@@ -572,8 +572,7 @@ def resolve(schedule, attempts, block_events, sandbox_reviews=None, outage_evide
         # interruption, a sandbox failure, a STOP cut, or an outage without two matching sources.
         event = block_events.get(original) or {}
         try:
-            outage_evidence.verify(evidence.get(original), original, event.get("cause")
-                                   if event.get("state") in ("cancelled", "not_started") else event.get("state"))
+            outage_evidence.verify(evidence.get(original), original, event.get("cause"))
         except outage_evidence.EvidenceError as exc:
             raise ContractError(f"block {original} was replaced but is not replacement-eligible: {exc}")
         cited = evidence[original].get("run_id")

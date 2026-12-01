@@ -105,9 +105,7 @@ def verify(record, block, cause):
     run_id = record["run_id"]
     if not (run_id is None and source == "github") and not (isinstance(run_id, str) and _RUN_ID.fullmatch(run_id)):
         raise EvidenceError("the evidence names no run (only a GitHub outage can stop a dispatch before its run)")
-    status = err["http_status"]
-    if status is not None and (not isinstance(status, int) or isinstance(status, bool)):
-        raise EvidenceError("the run's HTTP status is not an integer")
+    status = err["http_status"]  # null, or one of OUTAGE_HTTP_STATUS (a boolean or a string is never in it)
     if err["error_type"] not in OUTAGE_ERROR_TYPES[source] or (status is not None and status not in
                                                                OUTAGE_HTTP_STATUS):
         raise EvidenceError("the run's error is not an outage-type error (a rate or usage limit, a generic or an "

@@ -70,7 +70,7 @@ class TaxonomyTests(Base):
     def test_a_resource_stop_is_cleared_only_after_a_recorded_cool_down(self):
         b1 = self.order[0]
         for cause in schedule.RESOURCE_CAUSES:
-            for note in ("reviewed", "cool-down until 2026-12-01T09:00:00Z", "cool-down until 2026-02-30T10:00:00Z",
+            for note in ("reviewed", "cool-down until 2026-12-01T09:00:00Z", "cool-down until 2026-12-32T10:00:00Z",
                          "cool-down 2026-12-01T11:00:00Z"):
                 with self.subTest(cause=cause, note=note):
                     with self.assertRaisesRegex(d.DispatchError, "cool-down"):
