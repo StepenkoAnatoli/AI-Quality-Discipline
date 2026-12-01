@@ -112,6 +112,13 @@ it), every other run of that block attempt is set aside too, status "invalid",
 even a valid one. The resolver's other infrastructure causes (a sandbox failure
 from the placeholders, an arm mismatch, a block-level cancellation in the block
 log) are not in run-status.json and are not applied here.
+Block log (H4, STAGE1-RECORD.md section 11, A5): with a block log (--block-log,
+or block-log.jsonl next to the schedule when the flag is not given), a Stage 1
+block attempt the log shows cancelled or cut by STOP has every run set aside,
+status "invalid", problem "block attempt cancelled: <cause> (block log)", even
+runs that finished and are valid, as the resolver does from the same log. A
+recorded run in a block the log shows not started is refused (exit 3), as the
+resolver refuses it. Without a block log nothing changes.
 """
 import argparse
 import itertools
@@ -403,8 +410,28 @@ def _stage1_block_infrastructure(schedule, captures):
     return out
 
 
-def resolve_slots(schedule, captures, scores_dir):
-    """Return (rows, problems): rows are the valid slots; problems every other slot, with its status."""
+def _stage1_log_cancelled(schedule, captures, block_log):
+    """{block: cause} for each Stage 1 block attempt the block log (schedule.parse_block_log) shows cancelled, or
+    cut by STOP (cause "stop"). A recorded run of a block the log shows not started is refused."""
+    try:
+        schedule_py.check_block_log_against(block_log, schedule)
+    except schedule_py.BlockLogError as exc:
+        raise AnalysisError(f"block log: {exc}")
+    out = {}
+    for block, (state, cause) in block_log["state"].items():
+        if state == "not_started":
+            for run in schedule["runs"]:
+                if run["block"] == block and os.path.exists(os.path.join(captures, run["run_id"], "run-status.json")):
+                    raise AnalysisError(f"{run['run_id']} has a run-status.json in block {block}, which the block log "
+                                        "shows not started")
+        elif state in ("cancelled", "stopped"):
+            out[block] = cause
+    return out
+
+
+def resolve_slots(schedule, captures, scores_dir, block_log=None):
+    """Return (rows, problems): rows are the valid slots; problems every other slot, with its status. block_log is a
+    parsed block log (schedule.parse_block_log) or None (H4; None changes nothing)."""
     runs = schedule.get("runs") or []
     if not runs:
         raise AnalysisError("the schedule has no runs")
@@ -415,6 +442,9 @@ def resolve_slots(schedule, captures, scores_dir):
     twins = _stage1_twins(schedule) if stage1 else {}
     _check_no_strays(runs, captures, scores_dir)
     block_infra = _stage1_block_infrastructure(schedule, captures) if stage1 else {}
+    if block_log is not None and not stage1:
+        raise AnalysisError("a block log belongs to a Stage 1 schedule only")
+    log_cancelled = _stage1_log_cancelled(schedule, captures, block_log) if block_log is not None else {}
     slots = {}
     for run in sorted(runs, key=lambda r: r["order"]):
         slots.setdefault(twins.get(run["run_id"], run.get("replaces_slot", run["run_id"])), []).append(run)
@@ -461,6 +491,12 @@ def resolve_slots(schedule, captures, scores_dir):
             continue
         run, status = valid_attempts[0]
         where = run["run_id"]
+        if run["block"] in log_cancelled:
+            # H4 (STAGE1-RECORD.md section 11, A5): the block log shows this block attempt cancelled or cut by STOP,
+            # so every run of it is set aside, even a valid one, as the resolver does (section 3, rule 1).
+            problems.append(dict(label, run_id=run["run_id"], status="invalid",
+                                 problem=f"block attempt cancelled: {log_cancelled[run['block']]} (block log)"))
+            continue
         if run["block"] in block_infra:
             # H3 (the independent review of 7dfde08, finding 1): another run of this block attempt failed on
             # infrastructure, so this valid run is set aside with it (STAGE1-RECORD.md section 3, rule 1).
@@ -705,13 +741,22 @@ def main(argv=None):
     p.add_argument("--allow-incomplete", action="store_true")
     p.add_argument("--difficulty-plan", help="frozen difficulty plan (difficulty.py); adds report['difficulty']")
     p.add_argument("--calibration-feedback", help="also write control-only calibration feedback for task authors")
+    p.add_argument("--block-log", help="the Stage 1 block log (H4); default: block-log.jsonl next to --schedule, "
+                                       "if it exists")
     args = p.parse_args(argv)
     if args.calibration_feedback and not args.difficulty_plan:
         print("analyze.py: ERROR: --calibration-feedback needs --difficulty-plan")
         return 3
     try:
         loaded = difficulty.load_plan(args.difficulty_plan) if args.difficulty_plan else None
-        rows, problems = resolve_slots(_load(args.schedule), args.captures, args.scores)
+        try:
+            block_log = schedule_py.load_block_log(args.block_log) if args.block_log \
+                else schedule_py.block_log_for(args.schedule)
+            if args.block_log and block_log is None:
+                raise AnalysisError("--block-log names no file")
+        except (OSError, schedule_py.BlockLogError) as exc:
+            raise AnalysisError(f"block log: {exc}")
+        rows, problems = resolve_slots(_load(args.schedule), args.captures, args.scores, block_log)
         report = analyse(rows, problems)
         feedback = None
         if loaded is not None:

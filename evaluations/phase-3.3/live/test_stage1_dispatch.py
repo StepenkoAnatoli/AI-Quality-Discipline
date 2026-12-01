@@ -1,0 +1,1193 @@
+"""Tests for the Stage 1 multi-run dispatch, offline core (harness item H4, part A; STAGE1-RECORD.md section 11, A5).
+
+The Stage 1 approval, the per-block dispatch (block schedules), the block log and the `next` / scoring-gate / analyze
+rules that read it, single use per block environment against recorded-shape and fake GitHub responses, usage-limit
+detection from the mock CLI's output, and the merge of per-block stores. Offline: no model, no network, no
+credential, no private task material. The seed is a throwaway; the CLI hashes and the pack hashes are fake."""
+import copy
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+LIVE = os.path.dirname(os.path.abspath(__file__))
+HARNESS = os.path.abspath(os.path.join(LIVE, "..", "..", "phase-3.2", "harness"))
+ROOT = os.path.abspath(os.path.join(LIVE, "..", "..", ".."))
+sys.path.insert(0, LIVE)
+sys.path.insert(0, HARNESS)
+import analyze  # noqa: E402
+import cc_adapter  # noqa: E402
+import check_approval_commit as cac  # noqa: E402
+import check_single_use as su  # noqa: E402
+import results_record as rr  # noqa: E402
+import schedule  # noqa: E402
+import stage1_dispatch as d  # noqa: E402
+import stage1_inputs as si  # noqa: E402
+import stage1_record as s1  # noqa: E402
+import task_pack  # noqa: E402
+import test_check_approval_commit as tcac  # noqa: E402  (its git helpers; its tests are not re-run from here)
+import test_stage1_schedule as ts  # noqa: E402  (its fixtures)
+
+MODEL = ts.MODEL
+UTC = "2026-12-01T10:00:00Z"
+with open(os.path.join(ROOT, d.SKILL_PATH), "rb") as _h:
+    SKILL_BYTES = _h.read()
+MOCK = os.path.join(LIVE, "..", "dryrun", "mock_claude.py")
+VARIANTS = {t: m["variant"] for t, m in ts.DRAW["tasks"].items()}
+
+
+def fake_delivery():
+    """A task_delivery section for the six calibration tasks, with the drawn variants and fake pack hashes."""
+    entries = {}
+    for task in sorted(ts.CALIBRATION):
+        h = lambda what: hashlib.sha256(f"{task}-{what}".encode()).hexdigest()  # noqa: E731
+        entries[task] = {"variant": VARIANTS[task], "task_pack_sha256": h("task"), "task_pack_bytes": 9000,
+                         "hidden_pack_sha256": h("hidden"), "hidden_pack_bytes": 7000,
+                         "prompt_sha256": h("prompt"), "workspace_sha256": h("workspace")}
+    return task_pack.make_task_delivery(entries, task_pack.DIGESTS_V2_SHA256, ts.DRAW_SHA)
+
+
+def pins(**over):
+    p = {"manifest_sha256": task_pack.MANIFEST_V2_SHA256, "draw_sha256": ts.DRAW_SHA,
+         "digests_sha256": task_pack.DIGESTS_V2_SHA256, "skill_sha256": hashlib.sha256(SKILL_BYTES).hexdigest(),
+         "cli_version": "2.1.330", "cli_sha256": "cd" * 32, "cli_tarball_sha256": "ef" * 32}
+    p.update(over)
+    return p
+
+
+def filled(approval):
+    a = copy.deepcopy(approval)
+    a.update(approved_by="owner-login", approved_utc="2026-12-02T09:00:00Z", reviewed_commit="a" * 40)
+    return a
+
+
+def jbytes(value):
+    return (json.dumps(value, indent=2) + "\n").encode("utf-8")
+
+
+def write_log(path, sched, steps):
+    """A block log: opened for this schedule, then (event, block, cause, note) steps."""
+    d.append_log(path, "opened", note=f"seed={sched['seed']}", utc=UTC)
+    for event, block, cause, note in steps:
+        d.append_log(path, event, block, cause, note, utc=UTC)
+    with open(path, "rb") as h:
+        return h.read()
+
+
+def ran(block):
+    return [("started", block, None, None), ("completed", block, None, None)]
+
+
+def deployment(env, i=1):
+    """The shape of one entry of GitHub REST "List deployments" (fields as the API documents them; values fake)."""
+    return {"url": f"https://api.github.com/repos/o/r/deployments/{i}", "id": i, "node_id": f"DE_{i}",
+            "sha": "a" * 40, "ref": "main", "task": "deploy", "payload": {}, "original_environment": env,
+            "environment": env, "description": None, "creator": {"login": "someone", "type": "User"},
+            "created_at": "2026-12-02T09:00:00Z", "updated_at": "2026-12-02T09:00:00Z",
+            "statuses_url": f"https://api.github.com/repos/o/r/deployments/{i}/statuses",
+            "repository_url": "https://api.github.com/repos/o/r", "transient_environment": False,
+            "production_environment": False}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.sched = ts.stage1()
+        self.blocks = ts.blocks_of(self.sched)
+        self.order = list(self.blocks)
+        self.paired = next(b for b, ms in self.blocks.items() if ms[0]["kind"] == "paired" and ms[0]["tier"] == "hard")
+        self.calib = next(b for b, ms in self.blocks.items() if ms[0]["kind"] == "calibration")
+
+    def path(self, name):
+        return os.path.join(self.tmp, name)
+
+
+# ------------------------------------------------------------------ block schedules (the dispatch mapping)
+
+class BlockScheduleTests(Base):
+    def test_every_block_attempt_is_one_dispatch_with_its_own_environment(self):
+        schedule.add_block_replacement(self.sched, self.paired, "usage limit")
+        plan = d.dispatch_plan(self.sched)
+        self.assertEqual([p["block"] for p in plan], list(ts.blocks_of(self.sched)))
+        self.assertEqual(len(plan), 17)
+        for p in plan:
+            self.assertEqual(p["environment"], task_pack.block_environment(p["block"]))
+            self.assertEqual(p["environment"], "aqd-stage1-" + p["block"])
+        repl = plan[-1]
+        self.assertEqual((repl["block"], repl["replaces_block"]), (self.paired + "-R", self.paired))
+        original = next(p for p in plan if p["block"] == self.paired)
+        self.assertFalse(set(repl["run_ids"]) & set(original["run_ids"]))  # its own new run IDs
+        self.assertEqual(sorted(i for p in plan for i in p["run_ids"]), sorted(r["run_id"] for r in self.sched["runs"]))
+
+    def test_a_block_schedule_holds_only_its_blocks_runs_and_validates(self):
+        schedule.add_block_replacement(self.sched, self.calib, "outage")
+        for block, runs in ts.blocks_of(self.sched).items():
+            with self.subTest(block=block):
+                sub = schedule.make_block_schedule(self.sched, block)
+                self.assertEqual(schedule.validate(sub), [])
+                self.assertEqual(sub["runs"], runs)
+                self.assertEqual(sub["stage1_schedule_sha256"],
+                                 hashlib.sha256(schedule.schedule_bytes(self.sched)).hexdigest())
+                self.assertEqual(sub["design"]["models"], [MODEL])  # what preflight-cc.sh reads
+        with self.assertRaisesRegex(ValueError, "unknown block"):
+            schedule.make_block_schedule(self.sched, "B99")
+        with self.assertRaisesRegex(ValueError, "not a valid Stage 1 schedule"):
+            schedule.make_block_schedule(dict(self.sched, seed="XYZ"), "B01")
+
+    def test_a_block_schedule_that_is_not_exactly_its_cut_is_refused(self):
+        sub = schedule.make_block_schedule(self.sched, self.paired)
+        other = next(r for r in self.sched["runs"] if r["block"] != self.paired)
+
+        def edit(fn):
+            x = copy.deepcopy(sub)
+            fn(x)
+            return x
+        cases = {
+            "a run of another block": edit(lambda x: x["runs"].append(copy.deepcopy(other))),
+            "a run dropped": edit(lambda x: x["runs"].pop()),
+            "the runs swapped": edit(lambda x: x["runs"].reverse()),
+            "a run's arm changed": edit(lambda x: x["runs"][0].update(group="treatment" if x["runs"][0]["group"]
+                                                                       == "control" else "control")),
+            "a run id changed": edit(lambda x: x["runs"][0].update(run_id="r-0000000000")),
+            "another block named": edit(lambda x: x.update(block=other["block"])),
+            "a malformed block": edit(lambda x: x.update(block="B1")),
+            "an unknown block": edit(lambda x: x.update(block="B99")),
+            "the recorded SHA-256": edit(lambda x: x.update(stage1_schedule_sha256="ab" * 32)),
+            "the design": edit(lambda x: x["design"].update(models=["anthropic/other#high"])),
+            "the environments": edit(lambda x: x.update(env_for_group={"control": "env-a", "treatment": "env-b"}
+                                                        if x["env_for_group"]["control"] == "env-b"
+                                                        else {"control": "env-b", "treatment": "env-a"})),
+            "an invalid embedded schedule": edit(lambda x: x["stage1_schedule"].update(seed="5eed")),
+            "an extra key": edit(lambda x: x.update(note="x")),
+            "schema_version true": edit(lambda x: x.update(schema_version=True)),
+            "schema_version 2": edit(lambda x: x.update(schema_version=2)),
+        }
+        for name, bad in cases.items():
+            with self.subTest(case=name):
+                self.assertNotEqual(schedule.validate(bad), [])
+        for junk in ({"kind": schedule.STAGE1_BLOCK_KIND}, dict(sub, stage1_schedule=None),
+                     dict(sub, stage1_schedule=[]), dict(sub, runs=None), dict(sub, block=None)):
+            self.assertNotEqual(schedule.validate(junk), [])  # never raises
+
+    def test_the_tools_read_a_block_schedule(self):
+        # preflight-cc.sh step 4 (validate, then design.models), `schedule.py get` and `next`, as the dispatch runs them.
+        sub = schedule.make_block_schedule(self.sched, self.paired)
+        sealed = self.path("sealed")
+        os.makedirs(sealed)
+        path = os.path.join(sealed, "schedule.json")
+        with open(path, "wb") as h:
+            h.write(schedule.schedule_bytes(sub))
+        snippet = ('import json, sys; sys.path.insert(0, sys.argv[1]); import schedule\n'
+                   'problems = schedule.validate(json.load(open(sys.argv[2], encoding="utf-8")))\n'
+                   '[print("preflight-cc: schedule: " + p, file=sys.stderr) for p in problems]; '
+                   'sys.exit(1 if problems else 0)')
+        with open(os.path.join(HARNESS, "preflight-cc.sh"), encoding="utf-8") as h:
+            preflight = h.read()
+        self.assertIn(snippet.split("\n")[1], preflight)
+        proc = subprocess.run([sys.executable, "-c", snippet, HARNESS, path], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        py = os.path.join(HARNESS, "schedule.py")
+        first = sub["runs"][0]
+        proc = subprocess.run([sys.executable, py, "get", "--schedule", path, "--run-id", first["run_id"],
+                               "--key", "task"], capture_output=True, text=True)
+        self.assertEqual(proc.stdout.strip(), first["task"])
+        captures = self.path("captures")
+        os.makedirs(captures)
+        proc = subprocess.run([sys.executable, py, "next", "--schedule", path, "--captures", captures],
+                              capture_output=True, text=True)
+        self.assertEqual((proc.returncode, proc.stdout.strip()), (0, first["run_id"]))
+
+    def test_the_cli_writes_the_plan_and_a_block_schedule(self):
+        sched_path = self.path("stage1.json")
+        with open(sched_path, "wb") as h:
+            h.write(schedule.schedule_bytes(self.sched))
+        cli = [sys.executable, "-I", d.__file__]
+        proc = subprocess.run(cli + ["plan", "--schedule", sched_path], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(json.loads(proc.stdout)), 16)
+        out = self.path("b.json")
+        proc = subprocess.run(cli + ["block-schedule", "--schedule", sched_path, "--block", self.paired, "--out", out],
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with open(out, encoding="utf-8") as h:
+            self.assertEqual(json.load(h), schedule.make_block_schedule(self.sched, self.paired))
+        again = subprocess.run(cli + ["block-schedule", "--schedule", sched_path, "--block", self.paired, "--out", out],
+                               capture_output=True, text=True)
+        self.assertNotEqual(again.returncode, 0)  # never overwrites
+        with open(sched_path, "wb") as h:  # not the form schedule.py writes
+            h.write(json.dumps(self.sched).encode())
+        proc = subprocess.run(cli + ["plan", "--schedule", sched_path], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 1)
+
+
+# ------------------------------------------------------------------ the block log
+
+class BlockLogTests(Base):
+    def test_a_whole_stage_replays_to_the_resolvers_block_events(self):
+        schedule.add_block_replacement(self.sched, self.paired, "usage limit")
+        schedule.add_block_replacement(self.sched, self.calib, "outage")
+        others = [b for b in self.order if b not in (self.paired, self.calib)]
+        steps = [("started", self.paired, None, None), ("cancelled", self.paired, "usage_limit", None),
+                 ("not_started", self.calib, "service_outage", None)]
+        for b in others[:-2]:
+            steps += ran(b)
+        last, stopped = others[-2], others[-1]
+        steps += [("started", last, None, None), ("stop", None, "sandbox_failure", None),
+                  ("cancelled", last, "sandbox_failure", None),
+                  ("stop_cleared", None, None, "review recorded in git"),
+                  ("replaced", self.paired, None, "usage limit"), ("replaced", self.calib, None, "outage")]
+        steps += ran(self.paired + "-R") + ran(self.calib + "-R")
+        steps += [("started", stopped, None, None), ("stop", None, "operator", None),
+                  ("stopped", stopped, "stop", None)]
+        data = write_log(self.path("log"), self.sched, steps)
+        log = schedule.parse_block_log(data)
+        self.assertEqual((log["stop"], log["open"], len(log["entries"])), ("operator", None, len(steps) + 1))
+        events = d.block_events(log, self.sched)
+        self.assertEqual(events[self.paired], {"state": "cancelled", "cause": "usage_limit"})
+        self.assertEqual(events[self.calib], {"state": "not_started", "cause": "service_outage"})
+        self.assertEqual(events[last], {"state": "cancelled", "cause": "sandbox_failure"})
+        self.assertEqual(events[stopped], {"state": "cancelled", "cause": "stop"})
+        self.assertEqual(events[self.paired + "-R"], {"state": "completed"})
+        self.assertEqual(sorted(events), sorted(ts.blocks_of(self.sched)))
+        for e in events.values():  # every one is a state and cause the resolver accepts
+            self.assertIn(e["state"], s1.BLOCK_STATES)
+            self.assertIn(e.get("cause"), set(s1.BLOCK_INFRA_CAUSES) | {"stop", None})
+
+    def test_the_causes_are_the_resolvers(self):
+        self.assertEqual(set(schedule.BLOCK_CANCEL_CAUSES), set(s1.BLOCK_INFRA_CAUSES))
+        self.assertEqual(su.STAGE1_PREFIX, task_pack.ENV_PREFIX)
+
+    def test_block_rules_are_refused(self):
+        p, c = self.paired, self.calib
+        o = next(b for b in self.order if b not in (p, c))
+        cases = {
+            "a block started twice (replay)": ran(p) + [("started", p, None, None)],
+            "a start while a STOP holds": [("stop", None, "operator", None), ("started", p, None, None)],
+            "two blocks open at once": [("started", p, None, None), ("started", o, None, None)],
+            "completed without a start": [("completed", p, None, None)],
+            "cancelled without a start": [("cancelled", p, "usage_limit", None)],
+            "completed twice": ran(p) + [("completed", p, None, None)],
+            "stopped without a STOP": [("started", p, None, None), ("stopped", p, "stop", None)],
+            "not started after it started": [("started", p, None, None), ("not_started", p, "service_outage", None)],
+            "not started by STOP without a STOP": [("not_started", p, "stop", None)],
+            "a completed block replaced (no rerun for wrong code)": ran(p) + [("replaced", p, None, "x")],
+            "an open block replaced": [("started", p, None, None), ("replaced", p, None, "x")],
+            "a block replaced twice": [("not_started", p, "service_outage", None), ("replaced", p, None, "x"),
+                                       ("replaced", p, None, "y")],
+            "a replacement replaced": [("not_started", p, "service_outage", None), ("replaced", p, None, "x"),
+                                       ("not_started", p + "-R", "service_outage", None),
+                                       ("replaced", p + "-R", None, "y")],
+            "a replacement started before `replaced`": [("not_started", p, "service_outage", None),
+                                                        ("started", p + "-R", None, None)],
+            "a replacement not started before `replaced`": [("not_started", p + "-R", "service_outage", None)],
+            "a STOP set twice": [("stop", None, "operator", None), ("stop", None, "operator", None)],
+            "a STOP cleared that never held": [("stop_cleared", None, None, "review")],
+            "a STOP cleared while a block is open": [("started", p, None, None), ("stop", None, "operator", None),
+                                                     ("stop_cleared", None, None, "review")],
+        }
+        for name, steps in cases.items():
+            with self.subTest(case=name):
+                path = self.path(f"log-{abs(hash(name))}")
+                with self.assertRaises(d.DispatchError):
+                    write_log(path, self.sched, steps)
+
+    def test_entry_shapes_are_refused(self):
+        p = self.paired
+        good = write_log(self.path("good"), self.sched, ran(p))
+        lines = good.splitlines(keepends=True)
+
+        def entry(i):
+            return json.loads(lines[i])
+
+        def rechain(entries):
+            out = b""
+            for e in entries:
+                e = dict(e, prev_sha256=hashlib.sha256(out).hexdigest())
+                out += schedule.block_log_line(e)
+            return out
+
+        def with_entry(i, **over):
+            es = [entry(k) for k in range(len(lines))]
+            es[i].update(over)
+            return rechain(es)
+        bad = {
+            "an edited line": good.replace(b'"completed"', b'"cancelled"'),
+            "a dropped line": lines[0] + lines[2],
+            "reordered lines": lines[0] + lines[2] + lines[1],
+            "no final newline": good[:-1],
+            "empty": b"",
+            "not ASCII JSON": lines[0] + b"\xff\n",
+            "spaces (not canonical)": lines[0] + json.dumps(entry(1)).encode() + b"\n",
+            "no opened entry": rechain([entry(1), entry(2)]),
+            "a second opened entry": rechain([entry(0), entry(0)]),
+            "the opened note": with_entry(0, note="seed=XYZ"),
+            "a bad seq": with_entry(1, seq=7),
+            "seq true": with_entry(1, seq=True),
+            "a bad utc": with_entry(1, utc="2026-12-01 10:00:00"),
+            "an impossible utc": with_entry(1, utc="2026-02-30T10:00:00Z"),
+            "an unknown event": with_entry(1, event="paused"),
+            "an unknown cause": with_entry(1, event="cancelled", cause="wrong_code"),
+            "a cause on completed": with_entry(2, cause="usage_limit"),
+            "a block on a stage event": with_entry(1, event="stop", cause="operator"),
+            "no block on a block event": with_entry(1, block=None),
+            "a malformed block": with_entry(1, block="B1"),
+            "a blank note": with_entry(1, note=" "),
+            "an extra key": rechain([entry(0), dict(entry(1), by="x"), entry(2)]),
+        }
+        for name, data in bad.items():
+            with self.subTest(case=name):
+                with self.assertRaises(schedule.BlockLogError):
+                    schedule.parse_block_log(data)
+        for event, cause in (("replaced", None), ("stop_cleared", None)):
+            with self.subTest(note_required=event):
+                with self.assertRaises(schedule.BlockLogError):
+                    steps = [("not_started", p, "service_outage", None)] if event == "replaced" else \
+                        [("stop", None, "operator", None)]
+                    data = write_log(self.path(f"n-{event}"), self.sched, steps)
+                    schedule.parse_block_log(data + schedule.block_log_line(
+                        {"seq": 3, "prev_sha256": hashlib.sha256(data).hexdigest(), "utc": UTC, "event": event,
+                         "block": p if event == "replaced" else None, "cause": cause, "note": None}))
+
+    def test_appending_is_append_only_and_never_rewrites(self):
+        path = self.path("log")
+        with self.assertRaisesRegex(d.DispatchError, "created by an `opened`"):
+            d.append_log(path, "started", self.paired, utc=UTC)
+        before = write_log(path, self.sched, ran(self.paired))
+        with self.assertRaises(d.DispatchError):
+            d.append_log(path, "started", self.paired, utc=UTC)  # replay
+        with open(path, "rb") as h:
+            self.assertEqual(h.read(), before)  # a refused entry writes nothing
+        d.append_log(path, "started", self.calib, utc=UTC)
+        with open(path, "rb") as h:
+            after = h.read()
+        d.check_prefix(before, after)
+        with self.assertRaises(d.DispatchError):
+            d.check_prefix(after, before)
+        with self.assertRaises(d.DispatchError):
+            d.check_prefix(before.replace(b"completed", b"cancelled"), after)
+        os.symlink(path, self.path("link"))
+        with self.assertRaisesRegex(d.DispatchError, "not a regular file"):
+            d.append_log(self.path("link"), "completed", self.calib, utc=UTC)
+
+    def test_a_log_of_another_schedule_or_an_unfinished_stage_is_refused(self):
+        log = schedule.parse_block_log(write_log(self.path("a"), self.sched, ran(self.paired)))
+        other = ts.stage1("abcd" * 8)
+        with self.assertRaisesRegex(schedule.BlockLogError, "seed differs"):
+            schedule.check_block_log_against(log, other)
+        stray = schedule.parse_block_log(write_log(self.path("b"), self.sched, [("not_started", "B17",
+                                                                                 "service_outage", None)]))
+        with self.assertRaisesRegex(schedule.BlockLogError, "does not have"):
+            schedule.check_block_log_against(stray, self.sched)
+        repl = schedule.parse_block_log(write_log(self.path("c"), self.sched, [
+            ("not_started", self.paired, "service_outage", None), ("replaced", self.paired, None, "x")]))
+        with self.assertRaisesRegex(schedule.BlockLogError, "no replacement block"):
+            schedule.check_block_log_against(repl, self.sched)
+        with self.assertRaisesRegex(schedule.BlockLogError, "Stage 1 schedule only"):
+            schedule.check_block_log_against(log, {"kind": "aqd-phase-3.2-sealed-schedule"})
+        # block_events: an open block; a block never closed without a STOP; replacements that differ.
+        with self.assertRaisesRegex(d.DispatchError, "still open"):
+            d.block_events(schedule.parse_block_log(write_log(self.path("d"), self.sched,
+                                                              [("started", self.paired, None, None)])), self.sched)
+        with self.assertRaisesRegex(d.DispatchError, "no entry and no STOP"):
+            d.block_events(log, self.sched)
+        stopped = schedule.parse_block_log(write_log(self.path("e"), self.sched, ran(self.paired)
+                                                     + [("stop", None, "operator", None)]))
+        events = d.block_events(stopped, self.sched)
+        self.assertEqual(events[self.calib], {"state": "not_started", "cause": "stop"})
+        schedule.add_block_replacement(self.sched, self.calib, "x")
+        with self.assertRaisesRegex(d.DispatchError, "replacements"):
+            d.block_events(stopped, self.sched)
+
+    def test_the_cli_appends_checks_and_writes_events(self):
+        sched_path = self.path("stage1.json")
+        with open(sched_path, "wb") as h:
+            h.write(schedule.schedule_bytes(self.sched))
+        log = self.path("log")
+        cli = [sys.executable, "-I", d.__file__]
+
+        def run(*args):
+            return subprocess.run(cli + list(args), capture_output=True, text=True)
+        self.assertEqual(run("log", "--log", log, "--event", "opened", "--note", f"seed={self.sched['seed']}",
+                             "--utc", UTC).returncode, 0)
+        early = self.path("early")
+        shutil.copy(log, early)
+        for b in self.order[:-1]:
+            for event in ("started", "completed"):
+                proc = run("log", "--log", log, "--event", event, "--block", b)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(json.loads(proc.stdout)["event"], event)  # the line, printed for the job's log
+        refused = run("log", "--log", log, "--event", "started", "--block", self.order[0])
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("a block attempt starts once", refused.stderr)
+        self.assertEqual(run("log-check", "--log", log, "--schedule", sched_path, "--prefix", early).returncode, 0)
+        with open(early, "ab") as h:
+            h.write(b"x")
+        self.assertEqual(run("log-check", "--log", log, "--prefix", early).returncode, 1)
+        out = self.path("events.json")
+        self.assertEqual(run("block-events", "--log", log, "--schedule", sched_path, "--out", out).returncode, 1)
+        self.assertEqual(run("log", "--log", log, "--event", "not_started", "--block", self.order[-1], "--cause",
+                             "service_outage").returncode, 0)
+        proc = run("block-events", "--log", log, "--schedule", sched_path, "--out", out)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with open(out, encoding="utf-8") as h:
+            self.assertEqual(len(json.load(h)), 16)
+
+
+# ------------------------------------------------------------------ `next`, the scoring gate and the hidden pack
+
+class NextAndGateTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.sealed = self.path("sealed")
+        self.captures = self.path("captures")
+        os.makedirs(self.sealed)
+        os.makedirs(self.captures)
+        self.schedule_path = os.path.join(self.sealed, "schedule.json")
+        self.log_path = os.path.join(self.sealed, schedule.BLOCK_LOG_NAME)
+
+    def use(self, sched):
+        with open(self.schedule_path, "wb") as h:
+            h.write(schedule.schedule_bytes(sched))
+
+    def finish(self, run):
+        os.makedirs(os.path.join(self.captures, run["run_id"]), exist_ok=True)
+        with open(os.path.join(self.captures, run["run_id"], "run-status.json"), "w") as h:
+            h.write("{}")
+
+    def next_run(self):
+        proc = subprocess.run([sys.executable, os.path.join(HARNESS, "schedule.py"), "next", "--schedule",
+                               self.schedule_path, "--captures", self.captures], capture_output=True, text=True)
+        return proc.returncode, proc.stdout.strip()
+
+    def test_without_a_block_log_next_is_unchanged(self):
+        self.use(self.sched)
+        first = sorted(self.sched["runs"], key=lambda r: r["order"])[0]
+        self.assertEqual(self.next_run(), (0, first["run_id"]))
+        for r in self.sched["runs"]:
+            self.finish(r)
+        self.assertEqual(self.next_run(), (3, ""))
+        # Phase 3.2 schedules: no block log, the same answers as before.
+        p32 = schedule.make_schedule("ab" * 8, [MODEL], ["NEW-02"], 1, counterbalance=True)
+        with open(self.schedule_path, "w") as h:
+            json.dump(p32, h, indent=2)
+        self.assertEqual(self.next_run()[0], 0)
+
+    def test_next_skips_the_unstarted_runs_of_a_cancelled_or_stopped_block(self):
+        sub = schedule.make_block_schedule(self.sched, self.paired)
+        self.use(sub)
+        first, second = sub["runs"]
+        self.finish(first)
+        write_log(self.log_path, self.sched, [("started", self.paired, None, None)])
+        self.assertEqual(self.next_run(), (0, second["run_id"]))  # the block is open: its second run is next
+        d.append_log(self.log_path, "cancelled", self.paired, "usage_limit", utc=UTC)
+        self.assertEqual(self.next_run(), (3, ""))  # the scoring gate opens: no run will ever start in this block
+        os.remove(self.log_path)
+        write_log(self.log_path, self.sched, [("started", self.paired, None, None), ("stop", None, "operator", None),
+                                              ("stopped", self.paired, "stop", None)])
+        self.assertEqual(self.next_run(), (3, ""))  # a stopped block that is never replaced
+
+    def test_a_stop_holds_every_unstarted_block_of_the_full_schedule(self):
+        self.use(self.sched)
+        write_log(self.log_path, self.sched, ran(self.order[0]) + [("stop", None, "sandbox_failure", None)])
+        for r in self.blocks[self.order[0]]:
+            self.finish(r)
+        self.assertEqual(self.next_run(), (3, ""))
+        d.append_log(self.log_path, "stop_cleared", note="review recorded in git", utc=UTC)
+        self.assertEqual(self.next_run(), (0, self.blocks[self.order[1]][0]["run_id"]))
+
+    def test_a_malformed_or_foreign_block_log_fails_closed(self):
+        self.use(self.sched)
+        write_log(self.log_path, self.sched, ran(self.order[0]))
+        with open(self.log_path, "ab") as h:
+            h.write(b"{}\n")
+        self.assertEqual(self.next_run()[0], 2)
+        os.remove(self.log_path)
+        write_log(self.log_path, ts.stage1("abcd" * 8), [])
+        self.assertEqual(self.next_run()[0], 2)
+        os.remove(self.log_path)
+        os.symlink(self.path("nowhere"), self.log_path)
+        self.assertEqual(self.next_run()[0], 2)
+
+    def test_the_hidden_pack_gate_releases_a_closed_block_and_nothing_else(self):
+        sub = schedule.make_block_schedule(self.sched, self.paired)
+        task = sub["runs"][0]["task"]
+        self.use(sub)
+        self.finish(sub["runs"][0])
+        with self.assertRaisesRegex(task_pack.PackError, "runs remain"):
+            task_pack.runs_finished(self.schedule_path, self.captures, task)  # no block log: as before
+        write_log(self.log_path, self.sched, [("started", self.paired, None, None)])
+        with self.assertRaisesRegex(task_pack.PackError, "runs remain"):
+            task_pack.runs_finished(self.schedule_path, self.captures, task)  # still open
+        d.append_log(self.log_path, "cancelled", self.paired, "usage_limit", utc=UTC)
+        task_pack.runs_finished(self.schedule_path, self.captures, task)  # the finished run can be scored
+        with open(self.log_path, "ab") as h:
+            h.write(b"junk\n")
+        with self.assertRaisesRegex(task_pack.PackError, "block log"):
+            task_pack.runs_finished(self.schedule_path, self.captures, task)
+        # A block that never started has nothing to score: the hidden pack stays sealed.
+        shutil.rmtree(self.captures)
+        os.makedirs(self.captures)
+        os.remove(self.log_path)
+        write_log(self.log_path, self.sched, [("not_started", self.paired, "service_outage", None)])
+        with self.assertRaisesRegex(task_pack.PackError, "no run of this task has finished"):
+            task_pack.runs_finished(self.schedule_path, self.captures, task)
+
+
+# ------------------------------------------------------------------ the resolver across per-block stores, and analyze
+
+class PerBlockStoreTests(Base):
+    """One store per block attempt, each with its block schedule: results_record.py and stage1_inputs.py read them
+    unchanged, stage1_record.py resolves them with the block events from the log, and merge + analyze.py agree."""
+
+    def setUp(self):
+        super().setUp()
+        self.scores = self.path("scores")
+        os.makedirs(self.scores)
+        schedule.add_block_replacement(self.sched, self.paired, "usage limit during the second run")
+        self.stores = {}
+        never = {self.blocks[self.paired][1]["run_id"]}
+        self.dropped = None
+        for block in ts.blocks_of(self.sched):
+            if block == self.calib:  # an outage kept it from starting, and it is never replaced: no dispatch
+                continue
+            sub = schedule.make_block_schedule(self.sched if block.endswith("-R") else self.first_version(), block)
+            self.stores[block] = ts.Stage1Store(self.tmp, f"store-{block}", sub, self.scores, skip=never)
+        steps = [("started", self.paired, None, None), ("cancelled", self.paired, "usage_limit", None),
+                 ("not_started", self.calib, "service_outage", None), ("replaced", self.paired, None, "usage limit")]
+        for b in self.order:
+            if b not in (self.paired, self.calib):
+                steps += ran(b)
+        steps += ran(self.paired + "-R")
+        self.log_bytes = write_log(self.path("block-log.jsonl"), self.sched, steps)
+        self.log = schedule.parse_block_log(self.log_bytes)
+
+    def first_version(self):
+        """The Stage 1 schedule before the replacement block was appended (the original blocks' dispatches)."""
+        v = copy.deepcopy(self.sched)
+        v["runs"] = [r for r in v["runs"] if "replaces_block" not in r]
+        return v
+
+    def attempts(self):
+        return si.build([(s.results(), s.root) for s in self.stores.values()], self.scores)
+
+    def test_results_record_lists_exactly_each_block_schedules_runs(self):
+        for block, store in self.stores.items():
+            with self.subTest(block=block):
+                with open(store.results(), encoding="utf-8") as h:
+                    rec = json.load(h)
+                self.assertEqual(sorted(r["run_id"] for r in rec["runs"]),
+                                 sorted(r["run_id"] for r in self.sched["runs"] if r["block"] == block))
+
+    def test_the_resolver_reads_the_per_block_stores_and_the_block_log(self):
+        rec = s1.resolve(self.sched, self.attempts(), d.block_events(self.log, self.sched))
+        self.assertEqual(len(rec["slots"]), 28)
+        self.assertEqual(rec["blocks"][self.paired], "infrastructure_invalid")
+        self.assertEqual(rec["blocks"][self.calib], "infrastructure_invalid")
+        self.assertEqual(rec["blocks"][self.paired + "-R"], "resolved")
+        replaced = [x for x in rec["slots"] if x["replaced"]]
+        self.assertEqual(len(replaced), 2)
+        self.assertTrue(all(x["counted"] for x in replaced))
+        lost = [x for x in rec["slots"] if not x["counted"]]
+        self.assertEqual(len(lost), 1)  # the calibration slot an outage kept from starting, never replaced
+        self.assertEqual(len(rec["dispatches"]), len(self.stores))  # one encrypted bundle per block store
+        for dispatch in rec["dispatches"]:
+            self.assertEqual(len({self.run_block(r) for r in dispatch["run_ids"]}), 1)
+
+    def run_block(self, run_id):
+        return next(r["block"] for r in self.sched["runs"] if r["run_id"] == run_id)
+
+    def test_a_run_in_two_stores_is_refused(self):
+        dup = ts.Stage1Store(self.tmp, "dup", schedule.make_block_schedule(self.first_version(), self.order[1]),
+                             self.scores)
+        stores = list(self.stores.values()) + [dup]
+        with self.assertRaises(s1.ContractError):
+            si.build([(s.results(), s.root) for s in stores], self.scores)
+
+    def test_merge_gives_analyze_the_resolvers_slots(self):
+        out = self.path("merged")
+        final = schedule.schedule_bytes(self.sched)
+        summary = d.merge(final, self.log_bytes, [s.root for s in self.stores.values()], out)
+        self.assertEqual(len(summary["blocks"]), len(self.stores))
+        with open(os.path.join(out, "sealed", "schedule.json"), "rb") as h:
+            self.assertEqual(h.read(), final)
+        rec = s1.resolve(self.sched, self.attempts(), d.block_events(self.log, self.sched))
+        rows, problems = analyze.resolve_slots(self.sched, os.path.join(out, "captures"), self.scores, self.log)
+        self.assertEqual(sorted(r["run_id"] for r in rows),
+                         sorted(x["resolving_attempt"] for x in rec["slots"] if x["counted"]))
+        self.assertEqual(len(rows) + len(problems), 28)
+
+    def test_merge_refuses_what_does_not_add_up(self):
+        final = schedule.schedule_bytes(self.sched)
+        roots = [s.root for s in self.stores.values()]
+        foreign = ts.Stage1Store(self.tmp, "foreign", schedule.make_block_schedule(ts.stage1("abcd" * 8), "B01"),
+                                 self.path("scores2"))
+        twin = ts.Stage1Store(self.tmp, "twin", schedule.make_block_schedule(self.first_version(), self.order[1]),
+                              self.path("scores3"))
+        cases = {
+            "a store of another schedule": roots + [foreign.root],
+            "two stores of one block": roots + [twin.root],
+            "a dispatched block without its store": roots[1:],
+        }
+        for name, stores in cases.items():
+            with self.subTest(case=name):
+                with self.assertRaises(d.DispatchError):
+                    d.merge(final, self.log_bytes, stores, self.path(f"m-{abs(hash(name))}"))
+        stray = os.path.join(roots[0], "captures", "r-0000000000")
+        os.makedirs(stray)
+        with self.assertRaisesRegex(d.DispatchError, "captures outside"):
+            d.merge(final, self.log_bytes, roots, self.path("m-stray"))
+        shutil.rmtree(stray)
+        os.makedirs(self.path("exists"))
+        with self.assertRaisesRegex(d.DispatchError, "exists"):
+            d.merge(final, self.log_bytes, roots, self.path("exists"))
+        unstarted = ts.Stage1Store(self.tmp, "unstarted", schedule.make_block_schedule(self.first_version(),
+                                                                                         self.calib),
+                                   self.path("scores4"))
+        with self.assertRaisesRegex(d.DispatchError, "never started"):
+            d.merge(final, self.log_bytes, roots + [unstarted.root], self.path("m-unstarted"))
+
+
+class AnalyzeAgreesTests(Base):
+    """STAGE1-RECORD.md A3.6: analyze.py and the resolver could differ on a block-level cancellation of a block whose
+    runs all have records. With the block log they agree; without it analyze.py is unchanged."""
+
+    def setUp(self):
+        super().setUp()
+        self.scores = self.path("scores")
+        os.makedirs(self.scores)
+        self.store = ts.Stage1Store(self.tmp, "stage1", self.sched, self.scores)
+        self.captures = os.path.join(self.store.root, "captures")
+        self.hard = [b for b, ms in self.blocks.items() if ms[0]["tier"] == "hard"]
+
+    def log_for(self, outcomes):
+        steps = []
+        for b in self.order:
+            event, cause = outcomes.get(b, ("completed", None))
+            steps.append(("started", b, None, None))
+            if event == "stopped":
+                steps.append(("stop", None, "operator", None))
+            steps.append((event, b, cause, None))
+            if event == "stopped":
+                steps.append(("stop_cleared", None, None, "reviewed"))
+        return schedule.parse_block_log(write_log(self.path(f"log-{len(os.listdir(self.tmp))}"), self.sched, steps))
+
+    def agree(self, log):
+        attempts = si.build([(self.store.results(), self.store.root)], self.scores)
+        rec = s1.resolve(self.sched, attempts, d.block_events(log, self.sched))
+        rows, problems = analyze.resolve_slots(self.sched, self.captures, self.scores, log)
+        self.assertEqual(sorted(r["run_id"] for r in rows),
+                         sorted(x["resolving_attempt"] for x in rec["slots"] if x["counted"]))
+        plan = {"plan": {}, "rubric_sha256": "00" * 32,
+                "tasks": {t: {"tier": tier, "set": "calibration", "provenance": "prospective"}
+                          for t, tier in ts.CALIBRATION.items()}}
+        feedback = analyze.calibration_feedback(rows, problems, plan)["by_model"][MODEL]
+        stop = rec["summary"]["hard_control_stop_rule"]
+        self.assertEqual(sum(feedback[t]["control_successes"] for t in ts.HARD), stop["successes"])
+        self.assertEqual(sum(feedback[t]["control_nonvalid_slots"] for t in ts.HARD), stop["not_counted"])
+        return rec, rows, problems
+
+    def test_a_cancelled_or_stopped_block_with_every_run_recorded(self):
+        for event, cause in (("cancelled", "usage_limit"), ("cancelled", "operator_cancel"), ("stopped", "stop")):
+            for block in (self.paired, self.calib):
+                with self.subTest(event=event, cause=cause, kind=self.blocks[block][0]["kind"]):
+                    log = self.log_for({block: (event, cause)})
+                    rec, rows, problems = self.agree(log)
+                    ids = {r["run_id"] for r in self.blocks[block]}
+                    self.assertFalse(ids & {r["run_id"] for r in rows})
+                    for item in (p for p in problems if p.get("run_id") in ids):
+                        self.assertEqual(item["problem"], f"block attempt cancelled: {cause} (block log)")
+                    # Without the log, analyze.py counts the block's valid runs (A3.6): the difference this closes.
+                    rows0, _ = analyze.resolve_slots(self.sched, self.captures, self.scores)
+                    self.assertTrue(ids <= {r["run_id"] for r in rows0})
+
+    def test_a_completed_log_changes_nothing(self):
+        log = self.log_for({})
+        rows, problems = analyze.resolve_slots(self.sched, self.captures, self.scores, log)
+        self.assertEqual((rows, problems), analyze.resolve_slots(self.sched, self.captures, self.scores))
+        self.agree(log)
+
+    def test_a_recorded_run_in_a_block_logged_not_started_is_refused_by_both(self):
+        steps = [("not_started", self.paired, "service_outage", None)]
+        for b in self.order:
+            if b != self.paired:
+                steps += ran(b)
+        log = schedule.parse_block_log(write_log(self.path("ns"), self.sched, steps))
+        with self.assertRaisesRegex(analyze.AnalysisError, "not started"):
+            analyze.resolve_slots(self.sched, self.captures, self.scores, log)
+        attempts = si.build([(self.store.results(), self.store.root)], self.scores)
+        with self.assertRaisesRegex(s1.ContractError, "not started"):
+            s1.resolve(self.sched, attempts, d.block_events(log, self.sched))
+
+    def test_analyze_reads_the_block_log_from_the_flag_or_next_to_the_schedule(self):
+        log_path = self.path("flag-log.jsonl")
+        write_log(log_path, self.sched, [(e, b, c, n) for b in self.order
+                                         for e, b, c, n in (ran(b) if b != self.paired else
+                                                            [("started", b, None, None),
+                                                             ("cancelled", b, "usage_limit", None)])])
+        out = self.path("report.json")
+        cmd = [sys.executable, os.path.join(HARNESS, "analyze.py"), "--schedule", self.store.schedule_path,
+               "--captures", self.captures, "--scores", self.scores, "--out", out, "--allow-incomplete"]
+        plain = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(plain.returncode, 0, plain.stdout)
+        self.assertNotIn("block log", plain.stdout)
+        flagged = subprocess.run(cmd + ["--block-log", log_path], capture_output=True, text=True)
+        self.assertIn("block attempt cancelled: usage_limit (block log)", flagged.stdout)
+        shutil.copy(log_path, os.path.join(os.path.dirname(self.store.schedule_path), schedule.BLOCK_LOG_NAME))
+        sibling = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(sibling.stdout, flagged.stdout)
+        missing = subprocess.run(cmd + ["--block-log", self.path("none")], capture_output=True, text=True)
+        self.assertEqual(missing.returncode, 3)
+
+    def test_a_block_log_on_a_phase_32_schedule_is_refused(self):
+        log = self.log_for({})
+        p32 = schedule.make_schedule("ab" * 8, [MODEL], ["NEW-02"], 1, counterbalance=True)
+        with self.assertRaisesRegex(analyze.AnalysisError, "Stage 1 schedule only"):
+            analyze.resolve_slots(p32, self.path("no-captures"), self.path("no-scores"), log)
+
+
+# ------------------------------------------------------------------ the Stage 1 approval
+
+class ApprovalTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.delivery = fake_delivery()
+        self.raw = schedule.schedule_bytes(self.sched)
+        self.template = d.build_approval(self.sched, pins(), self.delivery)
+
+    def check(self, approval, raw=None, skill=SKILL_BYTES, **kw):
+        data = approval if isinstance(approval, bytes) else jbytes(approval)
+        return d.check_approval(data, self.raw if raw is None else raw, skill, **kw)
+
+    def test_the_approval_lists_every_run_once_with_its_block_environment_and_pins(self):
+        a = self.template
+        self.assertEqual(sorted(a), sorted(d.APPROVAL_KEYS))
+        self.assertEqual([e["run_id"] for e in a["approved_runs"]],
+                         [r["run_id"] for r in sorted(self.sched["runs"], key=lambda r: r["order"])])
+        self.assertEqual(a["schedule"]["sha256"], hashlib.sha256(self.raw).hexdigest())
+        self.assertEqual((a["schedule"]["runs"], a["schedule"]["blocks"]), (28, 16))
+        for e in a["approved_runs"]:
+            self.assertEqual(sorted(e), sorted(d.RUN_KEYS))
+            self.assertEqual(e["environment"], "aqd-stage1-" + e["block"])
+            self.assertEqual(task_pack.check_run_against_delivery(e, a["task_delivery"]), [])
+        self.assertEqual(self.check(a, template=True), [])
+        self.assertNotEqual(self.check(a), [])  # an unfilled template is not an approval
+        self.assertEqual(self.check(filled(a)), [])
+        data = jbytes(filled(a))
+        self.assertEqual(self.check(data, expected_sha256=hashlib.sha256(data).hexdigest()), [])
+        self.assertEqual(self.check(data, expected_sha256="00" * 32), ["the approval's SHA-256 is not the pinned one"])
+
+    def test_the_unchanged_launcher_accepts_each_approved_run(self):
+        # launch-run-cc.sh reads $AQD_SEALED/cc-run-approved.json with cc_adapter check-approval; the Stage 1
+        # approval is that file, so the launcher needs no change.
+        a = filled(self.template)
+        for e in a["approved_runs"]:
+            self.assertEqual(cc_adapter.check_approval(a, e["run_id"], e["task"], e["group"], e["model"],
+                                                       e["prompt_sha256"], e["cli_sha256"], e["workspace_sha256"]),
+                             [])
+        e = a["approved_runs"][0]
+        self.assertNotEqual(cc_adapter.check_approval(a, e["run_id"], e["task"], e["group"], e["model"],
+                                                      e["prompt_sha256"], "00" * 32, e["workspace_sha256"]), [])
+
+    def test_anything_else_is_refused(self):
+        good = filled(self.template)
+
+        def edit(fn):
+            a = copy.deepcopy(good)
+            fn(a)
+            return a
+        first = good["approved_runs"][0]
+        other_task = next(t for t in ts.CALIBRATION if t != first["task"])
+        cases = {
+            "a run dropped": edit(lambda a: a["approved_runs"].pop()),
+            "a run twice": edit(lambda a: a["approved_runs"].append(copy.deepcopy(a["approved_runs"][0]))),
+            "a run not in the schedule": edit(lambda a: a["approved_runs"][0].update(run_id="r-0000000000")),
+            "the runs reordered": edit(lambda a: a["approved_runs"].reverse()),
+            "another arm": edit(lambda a: a["approved_runs"][0].update(
+                group="treatment" if first["group"] == "control" else "control")),
+            "another model": edit(lambda a: a["approved_runs"][0].update(model="anthropic/other#high")),
+            "another task": edit(lambda a: a["approved_runs"][0].update(task=other_task)),
+            "another block": edit(lambda a: a["approved_runs"][0].update(block="B99")),
+            "another environment": edit(lambda a: a["approved_runs"][0].update(environment="aqd-cc-live-pilot")),
+            "another prompt": edit(lambda a: a["approved_runs"][0].update(prompt_sha256="00" * 32)),
+            "another CLI on one run": edit(lambda a: a["approved_runs"][0].update(cli_sha256="00" * 32)),
+            "an extra run field": edit(lambda a: a["approved_runs"][0].update(note="x")),
+            "the schedule's SHA-256": edit(lambda a: a["schedule"].update(sha256="00" * 32)),
+            "the run count as a float": edit(lambda a: a["schedule"].update(runs=28.0)),
+            "the schedule path": edit(lambda a: a["schedule"].update(path="other.json")),
+            "a block's environment": edit(lambda a: a["blocks"][self.paired].update(environment="aqd-stage1-B99")),
+            "a block's run IDs": edit(lambda a: a["blocks"][self.paired]["run_ids"].reverse()),
+            "a block dropped": edit(lambda a: a["blocks"].pop(self.paired)),
+            "the manifest pin": edit(lambda a: a["pins"].update(manifest_sha256="00" * 32)),
+            "the digest table pin": edit(lambda a: a["pins"].update(digests_sha256="00" * 32)),
+            "the draw pin": edit(lambda a: a["pins"].update(draw_sha256="00" * 32)),
+            "a malformed CLI version": edit(lambda a: a["pins"].update(cli_version="latest")),
+            "a malformed CLI pin": edit(lambda a: a["pins"].update(cli_sha256="CD" * 32)),
+            "an extra pin": edit(lambda a: a["pins"].update(image_sha256="00" * 32)),
+            "a task without pinned packs": edit(lambda a: a["task_delivery"]["tasks"].pop(first["task"])),
+            "a task the schedule does not have": edit(lambda a: a["task_delivery"]["tasks"].update(
+                E1=dict(a["task_delivery"]["tasks"][first["task"]]))),
+            "the other variant": edit(lambda a: a["task_delivery"]["tasks"][first["task"]].update(
+                variant="D" if VARIANTS[first["task"]] == "S" else "S")),
+            "task_delivery pins another draw": edit(lambda a: a["task_delivery"].update(draw_sha256="00" * 32)),
+            "a malformed pack size": edit(lambda a: a["task_delivery"]["tasks"][first["task"]].update(
+                task_pack_bytes=True)),
+            "an extra top-level field": edit(lambda a: a.update(extra=1)),
+            "the note": edit(lambda a: a.update(note="approved")),
+            "no approver": edit(lambda a: a.update(approved_by=" ")),
+            "a malformed date": edit(lambda a: a.update(approved_utc="2026-12-02")),
+            "a malformed reviewed commit": edit(lambda a: a.update(reviewed_commit="abc")),
+            "not an object": [],
+        }
+        for name, bad in cases.items():
+            with self.subTest(case=name):
+                self.assertNotEqual(self.check(bad), [])
+        with self.subTest(case="not JSON"):
+            self.assertNotEqual(self.check(b"{"), [])
+        with self.subTest(case="another skill"):
+            self.assertNotEqual(self.check(good, skill=SKILL_BYTES + b"\n"), [])
+        with self.subTest(case="a schedule not in schedule.py's form"):
+            self.assertNotEqual(self.check(good, raw=json.dumps(self.sched).encode()), [])
+        with self.subTest(case="another (valid) schedule"):
+            self.assertNotEqual(self.check(good, raw=schedule.schedule_bytes(ts.stage1("abcd" * 8))), [])
+        with self.subTest(case="a replacement appended after the approval"):
+            later = copy.deepcopy(self.sched)
+            schedule.add_block_replacement(later, self.paired, "x")
+            self.assertNotEqual(self.check(good, raw=schedule.schedule_bytes(later)), [])
+
+    def test_a_replacement_block_needs_a_new_approval_that_lists_its_runs(self):
+        schedule.add_block_replacement(self.sched, self.paired, "usage limit")
+        raw = schedule.schedule_bytes(self.sched)
+        a = filled(d.build_approval(self.sched, pins(), self.delivery))
+        self.assertEqual(self.check(a, raw=raw), [])
+        repl = a["blocks"][self.paired + "-R"]
+        self.assertEqual((repl["environment"], repl["replaces_block"]),
+                         ("aqd-stage1-" + self.paired + "-R", self.paired))
+        self.assertEqual(a["schedule"]["runs"], 30)
+
+    def test_the_cli_builds_the_template_and_checks_it(self):
+        sched_path, delivery_path, skill_path = self.path("s.json"), self.path("t.json"), self.path("SKILL.md")
+        with open(sched_path, "wb") as h:
+            h.write(self.raw)
+        with open(delivery_path, "w") as h:
+            json.dump(self.delivery, h)
+        with open(skill_path, "wb") as h:
+            h.write(SKILL_BYTES)
+        out = self.path("approval.json")
+        cli = [sys.executable, "-I", d.__file__]
+        build = cli + ["approval", "--schedule", sched_path, "--task-delivery", delivery_path, "--skill", skill_path,
+                       "--cli-version", "2.1.330", "--cli-sha256", "cd" * 32, "--cli-tarball-sha256", "ef" * 32,
+                       "--out", out]
+        proc = subprocess.run(build, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with open(out, encoding="utf-8") as h:
+            self.assertEqual(json.load(h), self.template)
+        self.assertNotEqual(subprocess.run(build, capture_output=True).returncode, 0)  # never overwrites
+        check = cli + ["check-approval", "--approval", out, "--schedule", sched_path, "--skill", skill_path]
+        self.assertEqual(subprocess.run(check + ["--template"], capture_output=True).returncode, 0)
+        refused = subprocess.run(check, capture_output=True, text=True)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("REFUSED", refused.stdout)
+        self.assertNotIn(self.template["approved_runs"][0]["prompt_sha256"], refused.stdout)  # names, never values
+
+    def test_the_approval_commit_check_takes_the_stage1_approval(self):
+        # check_approval_commit.py: the owner's one-file commit on the reviewed template, at the Stage 1 path.
+        self.assertEqual(cac.STAGE1_APPROVAL_PATH, d.APPROVAL_PATH)
+        self.assertIsNone(cac.RUNS_PER_APPROVAL[d.APPROVAL_PATH])
+        repo = self.path("repo")
+        os.makedirs(repo)
+        tcac.git(repo, "init", "-q", "-b", "work")
+        tcac.write(repo, d.APPROVAL_PATH, jbytes(self.template).decode())
+        tcac.git(repo, "add", "-A")
+        tcac.git(repo, "commit", "-q", "-m", "reviewed")
+        reviewed = tcac.git(repo, "rev-parse", "HEAD")
+
+        def approve(approval):
+            tcac.git(repo, "checkout", "-q", "--detach", reviewed)
+            tcac.write(repo, d.APPROVAL_PATH, jbytes(approval).decode())
+            tcac.git(repo, "commit", "-q", "-am", "owner approval")
+            return tcac.git(repo, "rev-parse", "HEAD")
+        good = filled(self.template)
+        good["reviewed_commit"] = reviewed
+        head = approve(good)
+        self.assertEqual(cac.check(repo, head, approval_path=d.APPROVAL_PATH), [])
+        bad = copy.deepcopy(good)
+        bad["approved_runs"].pop()
+        head = approve(bad)
+        self.assertNotEqual(cac.check(repo, head, approval_path=d.APPROVAL_PATH), [])
+        # An empty run list is never an approval, even where the count is not fixed.
+        tcac.git(repo, "checkout", "-q", "--detach", reviewed)
+        tcac.write(repo, d.APPROVAL_PATH, jbytes(dict(self.template, approved_runs=[])).decode())
+        tcac.git(repo, "commit", "-q", "-am", "empty template")
+        empty_reviewed = tcac.git(repo, "rev-parse", "HEAD")
+        tcac.write(repo, d.APPROVAL_PATH, jbytes(dict(filled(self.template), approved_runs=[],
+                                                      reviewed_commit=empty_reviewed)).decode())
+        tcac.git(repo, "commit", "-q", "-am", "owner approval")
+        self.assertNotEqual(cac.check(repo, tcac.git(repo, "rev-parse", "HEAD"), approval_path=d.APPROVAL_PATH), [])
+        # The three reviewed live paths keep their fixed counts.
+        self.assertEqual([cac.RUNS_PER_APPROVAL[p] for p in cac.APPROVAL_PATHS[:3]], [1, 2, 6])
+
+
+# ------------------------------------------------------------------ single use per block environment, the gate
+
+class DispatchGateTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.approval = filled(d.build_approval(self.sched, pins(), fake_delivery()))
+        self.log0 = write_log(self.path("log0"), self.sched, [])
+        self.first, self.second = self.order[0], self.order[1]
+
+    def gate(self, block, log_now, deployments, log_at_approval=None, approval=None, sched=None):
+        return d.check_dispatch(block, approval or self.approval, sched or self.sched,
+                                self.log0 if log_at_approval is None else log_at_approval, log_now, deployments)
+
+    def env(self, block):
+        return "aqd-stage1-" + block
+
+    def test_the_first_dispatch_of_a_block_is_allowed(self):
+        self.assertEqual(self.gate(self.first, self.log0, [deployment(self.env(self.first))]), [])
+        # Deployments of other, non-Stage-1 environments are not this gate's business.
+        self.assertEqual(self.gate(self.first, self.log0, [deployment(self.env(self.first)),
+                                                           deployment("aqd-cc-live-pilot", 2)]), [])
+
+    def test_a_replayed_or_second_dispatch_of_a_block_is_refused(self):
+        env = self.env(self.first)
+        self.assertTrue(self.gate(self.first, self.log0, [deployment(env, 1), deployment(env, 2)]))
+        self.assertTrue(self.gate(self.first, self.log0, []))  # no record of this job: fail closed
+        log = write_log(self.path("l1"), self.sched, ran(self.first))
+        self.assertTrue(self.gate(self.first, log, [deployment(env)]))  # the log already has it
+
+    def test_a_concurrent_dispatch_or_an_unrecorded_earlier_one_is_refused(self):
+        both = [deployment(self.env(self.first), 1), deployment(self.env(self.second), 2)]
+        self.assertTrue(self.gate(self.second, self.log0, both))  # the first one's outcome is not in the log
+        log = write_log(self.path("l1"), self.sched, [("started", self.first, None, None)])
+        self.assertTrue(self.gate(self.second, log, both))  # still open
+        log = write_log(self.path("l2"), self.sched, ran(self.first))
+        self.assertEqual(self.gate(self.second, log, both), [])
+        log = write_log(self.path("l3"), self.sched, [("started", self.first, None, None),
+                                                      ("cancelled", self.first, "usage_limit", None)])
+        self.assertEqual(self.gate(self.second, log, both), [])
+        log = write_log(self.path("l4"), self.sched, [("not_started", self.first, "service_outage", None)])
+        self.assertTrue(self.gate(self.second, log, both))  # dispatched, but logged as never started
+
+    def test_a_stop_in_the_committed_log_holds_every_later_dispatch(self):
+        steps = [("started", self.first, None, None), ("stop", None, "sandbox_failure", None),
+                 ("cancelled", self.first, "sandbox_failure", None)]
+        log = write_log(self.path("l1"), self.sched, steps)
+        deps = [deployment(self.env(self.first), 1), deployment(self.env(self.second), 2)]
+        reasons = self.gate(self.second, log, deps)
+        self.assertTrue(any("STOP" in r for r in reasons))
+        log = write_log(self.path("l2"), self.sched, steps + [("stop_cleared", None, None, "review in git")])
+        self.assertEqual(self.gate(self.second, log, deps), [])
+
+    def test_a_replacement_block_has_its_own_environment_and_waits_for_replaced(self):
+        schedule.add_block_replacement(self.sched, self.first, "usage limit")
+        approval = filled(d.build_approval(self.sched, pins(), fake_delivery()))
+        repl = self.first + "-R"
+        deps = [deployment(self.env(self.first), 1), deployment(self.env(repl), 2)]
+        steps = [("started", self.first, None, None), ("cancelled", self.first, "usage_limit", None)]
+        log = write_log(self.path("l1"), self.sched, steps)
+        self.assertTrue(self.gate(repl, log, deps, approval=approval))
+        log = write_log(self.path("l2"), self.sched, steps + [("replaced", self.first, None, "usage limit")])
+        self.assertEqual(self.gate(repl, log, deps, approval=approval), [])
+        self.assertTrue(self.gate(self.first, log, deps, approval=approval))  # the original never runs again
+
+    def test_the_log_and_the_listing_must_add_up(self):
+        own = [deployment(self.env(self.first))]
+        edited = write_log(self.path("l1"), self.sched, [])
+        other = write_log(self.path("l2"), ts.stage1("abcd" * 8), [])
+        self.assertTrue(self.gate(self.first, edited, own, log_at_approval=edited + b"x"))
+        self.assertTrue(self.gate(self.first, other, own, log_at_approval=other))  # another schedule's log
+        self.assertTrue(self.gate(self.first, self.log0, own + [deployment("aqd-stage1-B99", 2)]))  # unknown block
+        self.assertTrue(self.gate("B99", self.log0, own))  # not in the approval
+        self.assertTrue(self.gate(self.first, self.log0, own,
+                                  approval=dict(self.approval, blocks=dict(
+                                      self.approval["blocks"],
+                                      **{self.first: dict(self.approval["blocks"][self.first],
+                                                          environment="aqd-cc-live-pilot")}))))
+        for bad in (None, {"message": "Bad credentials"}, ["x"], [deployment(self.env(self.first), i)
+                                                                  for i in range(100)]):
+            with self.subTest(listing=str(bad)[:40]):
+                self.assertTrue(self.gate(self.first, self.log0, bad))
+
+    def test_single_use_per_block_environment(self):
+        own = deployment("aqd-stage1-B03")
+        self.assertEqual(su.check_stage1([own], "B03"), [])
+        self.assertTrue(su.check_stage1([own, dict(own, id=2)], "B03"))
+        self.assertTrue(su.check_stage1([], "B03"))
+        self.assertTrue(su.check_stage1([own], "B04"))  # another block's record
+        self.assertEqual(su.check_stage1([deployment("aqd-stage1-B03-R")], "B03-R"), [])
+        for bad in ("B3", "B03-RR", "b03", None, "B03\n"):
+            self.assertEqual(su.check_stage1([own], bad), ["unknown environment name"])
+        self.assertTrue(su.check([dict(own, environment="aqd-stage1-B03")], "aqd-stage1-B03"))  # not a live name
+        cli = [sys.executable, "-I", su.__file__, "--deployments"]
+        path = self.path("deps.json")
+        for data, block, code in (([own], "B03", 0), ([own, dict(own, id=2)], "B03", 1), ([own], "B3", 1)):
+            with open(path, "w") as h:
+                json.dump(data, h)
+            proc = subprocess.run(cli + [path, "--stage1-block", block], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, code, proc.stdout)
+        with open(path, "w") as h:
+            json.dump([own], h)
+        proc = subprocess.run(cli + [path, "--stage1-block", "B03"], capture_output=True, text=True)
+        self.assertIn("first and only deployment of environment aqd-stage1-B03", proc.stdout)
+
+    def test_the_cli_gate(self):
+        sched_path, approval_path, skill = self.path("s.json"), self.path("a.json"), self.path("SKILL.md")
+        log0, deps = self.path("log0"), self.path("deps.json")
+        with open(sched_path, "wb") as h:
+            h.write(schedule.schedule_bytes(self.sched))
+        data = jbytes(self.approval)
+        with open(approval_path, "wb") as h:
+            h.write(data)
+        with open(skill, "wb") as h:
+            h.write(SKILL_BYTES)
+        with open(deps, "w") as h:
+            json.dump([deployment(self.env(self.first))], h)
+        cmd = [sys.executable, "-I", d.__file__, "check-dispatch", "--block", self.first, "--approval", approval_path,
+               "--approval-sha256", hashlib.sha256(data).hexdigest(), "--schedule", sched_path, "--skill", skill,
+               "--log-at-approval", log0, "--log-now", log0, "--deployments", deps]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("ALLOWED", proc.stdout)
+        cmd[cmd.index("--approval-sha256") + 1] = "00" * 32
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("REFUSED", proc.stdout)
+
+
+# ------------------------------------------------------------------ usage-limit detection and the block runner
+
+class UsageLimitTests(Base):
+    def mock_transcript(self, **scenario):
+        """The mock CLI's real stream-json output for a scenario (dryrun/mock_claude.py, run as a copy)."""
+        where = tempfile.mkdtemp(dir=self.tmp)
+        shutil.copy(MOCK, where)
+        sc = {"model": "test-model", "token_sha256": "0" * 64, "skip_isolation_probe": True}
+        sc.update(scenario)
+        with open(os.path.join(where, "scenario.json"), "w") as h:
+            json.dump(sc, h)
+        project, plugin = os.path.join(where, "project"), os.path.join(where, "plugin")
+        os.makedirs(project)
+        os.makedirs(plugin)
+        proc = subprocess.run([sys.executable, "-I", os.path.join(where, "mock_claude.py"), "-p", "--plugin-dir",
+                               plugin], input=b"a prompt", cwd=project, capture_output=True,
+                              env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
+        path = os.path.join(where, "transcript.ndjson")
+        with open(path, "wb") as h:
+            h.write(proc.stdout)
+        return path
+
+    def test_the_default_mock_transcript_is_unchanged(self):
+        path = self.mock_transcript()
+        with open(path, encoding="utf-8") as h:
+            events = [json.loads(line) for line in h]
+        self.assertFalse(any(e.get("subtype") == "api_retry" for e in events))
+        self.assertNotIn("result", events[-1])
+        self.assertEqual(list(events[-1]), ["type", "subtype", "is_error", "num_turns", "session_id",
+                                            "total_cost_usd", "usage", "modelUsage"])
+        self.assertIsNone(d.classify_session(path))
+
+    def test_a_session_that_ended_on_a_limit_or_an_outage_is_classified(self):
+        error = ["error_during_execution", True]
+        cases = {
+            "usage limit text": ({"result": error, "result_text": "You've hit your usage limit"}, "usage_limit"),
+            "out of extra usage": ({"result": error, "result_text": "Out of extra usage"}, "usage_limit"),
+            "legacy usage message": ({"result_text": "Claude AI usage limit reached|1764600000"}, "usage_limit"),
+            "rate limited retries": ({"result": error, "api_retries": ["rate_limit"] * 3}, "rate_limit"),
+            "rate limit text": ({"result": error, "result_text": "API Error: 429 rate limit exceeded"},
+                                "rate_limit"),
+            "overloaded": ({"result": error, "api_retries": ["overloaded", "overloaded"]}, "service_outage"),
+            "server errors": ({"result": error, "api_retries": ["server_error"]}, "service_outage"),
+            "an unknown error": ({"result": error}, None),
+            "an unknown retry": ({"result": error, "api_retries": ["mystery"]}, None),
+            "a recovered retry": ({"api_retries": ["rate_limit"]}, None),
+            "an agent that mentions a usage limit": ({"result_text": "I added a usage limit check."}, None),
+            "max turns": ({"result": ["error_max_turns", True], "result_text": "usage limit"}, None),
+        }
+        for name, (scenario, cause) in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(d.classify_session(self.mock_transcript(**scenario)), cause)
+        self.assertIsNone(d.classify_session(self.path("missing.ndjson")))
+
+    def test_a_killed_session_still_retrying_is_classified_from_its_retries(self):
+        path = self.path("t.ndjson")
+        with open(path, "w") as h:
+            h.write(json.dumps({"type": "system", "subtype": "init"}) + "\n")
+            h.write(json.dumps({"type": "assistant", "message": {"content": []}}) + "\n")
+            h.write(json.dumps({"type": "system", "subtype": "api_retry", "error": "rate_limit"}) + "\n")
+            h.write('{"type": "system", "subt')  # the kill cut the last line
+        self.assertEqual(d.classify_session(path), "rate_limit")
+
+    def store_run(self, **kw):
+        sub = schedule.make_block_schedule(self.sched, self.paired)
+        store = ts.Stage1Store(self.tmp, f"s{len(os.listdir(self.tmp))}", sub, self.path("scores"), skip=["x"])
+        run = sub["runs"][0]
+        store.native(run, **kw)
+        return store.cap(run), run
+
+    def decide(self, exit_code, cap, run, stop=False):
+        return d.after_run(exit_code, cap, run["run_id"], run["task"], run["group"], stop)
+
+    def test_the_block_runner_continues_cancels_or_stops(self):
+        cap, run = self.store_run()
+        self.assertEqual(self.decide(0, cap, run)["action"], "continue")
+        self.assertEqual(self.decide(1, cap, run)["action"], "continue")  # invalid: recorded, the resolver decides
+        with open(os.path.join(cap, "driver", "transcript.ndjson"), "w") as h:
+            h.write(json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True,
+                                "result": "You've hit your usage limit"}) + "\n")
+        self.assertEqual(self.decide(1, cap, run),
+                         {"action": "cancel", "block_event": "cancelled", "block_cause": "usage_limit",
+                          "stop_cause": None})
+        for code, event, cause in ((22, "cancelled", "sandbox_failure"), (21, "stopped", "isolation_failure"),
+                                   (20, "stopped", "auth_blocked"), (2, "stopped", "launcher_refused"),
+                                   (9, "stopped", "launcher_error")):
+            with self.subTest(exit=code):
+                out = self.decide(code, cap, run)
+                self.assertEqual((out["action"], out["block_event"], out["stop_cause"]), ("stop", event, cause))
+        cap, run = self.store_run()
+        self.assertEqual(self.decide(0, cap, run, stop=True)["stop_cause"], "launcher_error")
+
+    def test_a_written_placeholder_stops_the_stage(self):
+        cap, run = self.store_run()
+        with open(os.path.join(cap, "project-final", ".npmrc"), "w") as h:
+            h.write("registry=x\n")
+        out = self.decide(0, cap, run)
+        self.assertEqual((out["action"], out["block_event"], out["block_cause"], out["stop_cause"]),
+                         ("stop", "cancelled", "sandbox_failure", "sandbox_failure"))
+        cap, run = self.store_run(status={"validity_mode": "unknown-mode"})
+        self.assertEqual(self.decide(0, cap, run)["action"], "stop")  # a record results_record.py refuses
+
+    def test_every_decision_is_a_valid_block_log_entry(self):
+        # What the runner logs after a decision must pass the block log's own rules.
+        cap, run = self.store_run()
+        for code in (0, 1, 2, 9, 20, 21, 22):
+            out = self.decide(code, cap, run)
+            if out["action"] == "continue":
+                continue
+            with self.subTest(exit=code):
+                path = self.path(f"log-{code}")
+                steps = [("started", self.paired, None, None)]
+                if out["stop_cause"]:
+                    steps.append(("stop", None, out["stop_cause"], None))
+                steps.append((out["block_event"], self.paired, out["block_cause"], None))
+                write_log(path, self.sched, steps)
+
+    def test_the_cli(self):
+        cap, run = self.store_run()
+        cli = [sys.executable, "-I", d.__file__]
+        proc = subprocess.run(cli + ["after-run", "--exit", "21", "--capture", cap, "--run-id", run["run_id"],
+                                     "--task", run["task"], "--group", run["group"]], capture_output=True, text=True)
+        self.assertEqual(json.loads(proc.stdout)["stop_cause"], "isolation_failure")
+        proc = subprocess.run(cli + ["classify", "--transcript", self.mock_transcript(api_retries=["overloaded"],
+                                                                                      result=["x", True])],
+                              capture_output=True, text=True)
+        self.assertEqual(proc.stdout.strip(), "service_outage")
+
+
+if __name__ == "__main__":
+    unittest.main()

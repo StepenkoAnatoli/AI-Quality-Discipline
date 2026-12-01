@@ -165,11 +165,18 @@ def main():
                         "not allow non-privileged user namespaces."}]}})
     emit({"type": "assistant", "message": {"model": model, "role": "assistant",
                                            "content": [{"type": "text", "text": "Done."}]}})
+    # H4 (usage-limit detection, STAGE1-RECORD.md section 11): optional provider retries before the result, and an
+    # optional result text. Absent from every earlier scenario, so their transcripts are unchanged.
+    for attempt, error in enumerate(s.get("api_retries") or [], start=1):
+        emit({"type": "system", "subtype": "api_retry", "error": error, "attempt": attempt})
     subtype, is_error = s.get("result", ["success", False])
-    emit({"type": "result", "subtype": subtype, "is_error": is_error, "num_turns": 2, "session_id": "mock-session",
-          "total_cost_usd": 0.0, "usage": {"input_tokens": 1, "output_tokens": 1, "cache_read_input_tokens": 0,
-                                           "cache_creation_input_tokens": 0},
-          "modelUsage": {model: {"inputTokens": 1}}})
+    result = {"type": "result", "subtype": subtype, "is_error": is_error, "num_turns": 2, "session_id": "mock-session",
+              "total_cost_usd": 0.0, "usage": {"input_tokens": 1, "output_tokens": 1, "cache_read_input_tokens": 0,
+                                               "cache_creation_input_tokens": 0},
+              "modelUsage": {model: {"inputTokens": 1}}}
+    if "result_text" in s:
+        result["result"] = s["result_text"]
+    emit(result)
     return s.get("exit", 0)
 
 

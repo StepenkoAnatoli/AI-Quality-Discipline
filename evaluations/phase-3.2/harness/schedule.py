@@ -3,7 +3,8 @@
 
     schedule.py create --out SEALED_DIR/schedule.json --models REF[,REF...]
                        [--tasks NEW-01,NEW-02,NEW-03] [--repetitions N] [--seed HEX] [--counterbalance]
-    schedule.py next   --schedule FILE --captures DIR     # first run without run-status.json (exit 3: none)
+    schedule.py next   --schedule FILE --captures DIR     # first run without run-status.json (exit 3: none;
+                                                       #   exit 2: a malformed block log next to FILE)
     schedule.py get    --schedule FILE --run-id ID --key model|task|group|env|blind_id|repetition|block
     schedule.py rerun  --schedule FILE --run-id ID --reason TEXT
     schedule.py stage1 --out SEALED_DIR/schedule.json --models REF --draw SEALED_DRAW.json [--seed HEX]
@@ -58,6 +59,20 @@ model, and nothing else; `create` and every Phase 3.2 schedule are unchanged.
     unknown block. Whether the original was infrastructure-invalid or stopped is
     the Stage 1 resolver's check (stage1_record.py, from the block log), not
     this tool's. Per-run reruns (`rerun`, replaces_slot) are refused for Stage 1.
+
+Phase 3.3 Stage 1 dispatch (harness item H4, part A; STAGE1-RECORD.md section
+11, amendment A5). One dispatch runs one block attempt:
+  * its sealed schedule is a block schedule (kind
+    "aqd-phase-3.3-stage1-block-schedule", make_block_schedule): only that
+    block's runs, plus the whole Stage 1 schedule it was cut from and that
+    schedule's SHA-256; validate() accepts it only if it is exactly that cut of
+    a valid Stage 1 schedule;
+  * an optional block log next to the sealed schedule (block-log.jsonl,
+    parse_block_log) records every block attempt (started, completed,
+    cancelled, stopped, not_started, replaced) and the stage's STOP. `next`
+    skips every run of a block the log closes, and of every unstarted block
+    while a STOP is in force; a malformed log makes `next` exit 2. Without a
+    block log every command behaves exactly as before.
 """
 import argparse
 import datetime
@@ -188,6 +203,8 @@ def add_rerun(schedule, run_id, reason):
 def validate(schedule):
     if isinstance(schedule, dict) and schedule.get("kind") == STAGE1_KIND:
         return validate_stage1(schedule)  # H3; every other schedule is checked exactly as before
+    if isinstance(schedule, dict) and schedule.get("kind") == STAGE1_BLOCK_KIND:
+        return validate_block_schedule(schedule)  # H4: one dispatch's sealed schedule, one block of Stage 1
     runs = [r for r in schedule["runs"] if "replaces_slot" not in r]
     design = schedule.get("design") or {}
     models, tasks, reps = design.get("models") or [], design.get("tasks") or [], design.get("repetitions") or 0
@@ -586,6 +603,258 @@ def add_block_replacement(schedule, block, reason):
     return added
 
 
+# ------------------------------------------------------------------ Phase 3.3 Stage 1 dispatch (harness item H4, part A)
+#
+# One dispatch per block attempt (owner decision 5, G3-GAP-CHECK.md section 6): the dispatch's sealed schedule is a
+# BLOCK SCHEDULE, which holds only that block's runs (so results_record.py's rule "a store's record lists exactly its
+# sealed schedule's runs" holds per dispatch) and embeds the whole Stage 1 schedule it was cut from, so validate() can
+# check it on its own: the embedded schedule must pass validate_stage1, its SHA-256 (of the bytes this tool writes)
+# must be recorded, and the block schedule must equal make_block_schedule(embedded, block) exactly.
+#
+# The BLOCK LOG (block-log.jsonl) is the operator's append-only record of every block attempt (STAGE1-RECORD.md
+# section 11, A5): one canonical JSON object per line, each naming the SHA-256 of every byte before it, so an edit or
+# a dropped line is visible and an older copy must be a byte prefix of a newer one. Without a block log every path
+# below behaves exactly as before.
+
+STAGE1_BLOCK_KIND = "aqd-phase-3.3-stage1-block-schedule"
+STAGE1_BLOCK_KEYS = ("schema_version", "kind", "block", "design", "env_for_group", "stage1_schedule_sha256",
+                     "stage1_schedule", "runs")
+_ANY_BLOCK = re.compile(r"B[0-9]{2}(-R)?")
+BLOCK_LOG_NAME = "block-log.jsonl"  # next to the sealed schedule: $AQD_SEALED/block-log.jsonl
+BLOCK_LOG_KEYS = ("seq", "prev_sha256", "utc", "event", "block", "cause", "note")
+BLOCK_EVENTS = ("started", "completed", "cancelled", "stopped", "not_started", "replaced")
+STAGE_EVENTS = ("opened", "stop", "stop_cleared")
+# stage1_record.BLOCK_INFRA_CAUSES (a test pins the equality): each cancels the whole block attempt (D4).
+BLOCK_CANCEL_CAUSES = ("usage_limit", "rate_limit", "service_outage", "sandbox_failure", "operator_cancel")
+# Why the stage stopped. A STOP holds every later block until a stop_cleared entry with a note (the review).
+STOP_CAUSES = ("sandbox_failure", "isolation_failure", "auth_blocked", "usage_limit", "rate_limit", "service_outage",
+               "launcher_refused", "launcher_error", "operator")
+CLOSED_STATES = ("cancelled", "stopped", "not_started")
+_UTC = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+_LOG_SEED = re.compile(r"seed=([0-9a-f]+)")
+
+
+class BlockLogError(ValueError):
+    """The block log is malformed or breaks a block rule; nothing that depends on it may proceed."""
+
+
+def schedule_bytes(schedule):
+    """The bytes this tool writes for a schedule (json.dump, indent 2, and a newline)."""
+    return (json.dumps(schedule, indent=2) + "\n").encode("utf-8")
+
+
+def make_block_schedule(schedule, block):
+    """The sealed schedule of one dispatch: block `block` of the valid Stage 1 schedule `schedule`."""
+    problems = validate_stage1(schedule)
+    if problems:
+        raise ValueError("the schedule is not a valid Stage 1 schedule: " + problems[0])
+    runs = [dict(r) for r in sorted(schedule["runs"], key=lambda r: r["order"]) if r["block"] == block]
+    if not runs:
+        raise ValueError(f"unknown block {block}")
+    full = json.loads(json.dumps(schedule))
+    return {"schema_version": STAGE1_SCHEMA_VERSION, "kind": STAGE1_BLOCK_KIND, "block": block,
+            "design": full["design"], "env_for_group": full["env_for_group"],
+            "stage1_schedule_sha256": hashlib.sha256(schedule_bytes(schedule)).hexdigest(),
+            "stage1_schedule": full, "runs": runs}
+
+
+def validate_block_schedule(sub):
+    """Problems with a block schedule (empty when valid): it must be exactly make_block_schedule of the Stage 1
+    schedule it embeds, and that schedule must be valid. Never raises on malformed input."""
+    if not isinstance(sub, dict) or sorted(sub) != sorted(STAGE1_BLOCK_KEYS):
+        return [f"block schedule keys are not {list(STAGE1_BLOCK_KEYS)}"]
+    if not _int(sub["schema_version"]) or sub["schema_version"] != STAGE1_SCHEMA_VERSION:
+        return [f"block schedule schema_version is not {STAGE1_SCHEMA_VERSION}"]
+    if not isinstance(sub["block"], str) or not _ANY_BLOCK.fullmatch(sub["block"]):
+        return ["the block schedule's block is not B<2 digits> or B<2 digits>-R"]
+    full = sub["stage1_schedule"]
+    problems = validate_stage1(full)
+    if problems:
+        return ["the embedded Stage 1 schedule is not valid: " + problems[0]]
+    try:
+        expected = make_block_schedule(full, sub["block"])
+    except (TypeError, ValueError) as exc:
+        return [f"the block schedule cannot be rebuilt: {exc}"]
+    if json.dumps(sub, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        return ["the block schedule is not exactly its block's runs of the embedded Stage 1 schedule (runs, design, "
+                "environments or the recorded SHA-256 differ)"]
+    return []
+
+
+def block_log_line(entry):
+    """The one canonical form of a block log line."""
+    return (json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+
+
+def _log_entry_problem(entry, seq, prev):
+    if not isinstance(entry, dict) or sorted(entry) != sorted(BLOCK_LOG_KEYS):
+        return f"keys are not {list(BLOCK_LOG_KEYS)}"
+    if not _int(entry["seq"]) or entry["seq"] != seq:
+        return f"seq is not {seq}"
+    if entry["prev_sha256"] != prev:
+        return "prev_sha256 is not the SHA-256 of the log before it (an edit, a dropped or a reordered line)"
+    utc = entry["utc"]
+    if not isinstance(utc, str) or not _UTC.fullmatch(utc):
+        return "utc is not YYYY-MM-DDTHH:MM:SSZ"
+    try:
+        datetime.datetime.strptime(utc, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return "utc is not a real instant"
+    event, block, cause, note = entry["event"], entry["block"], entry["cause"], entry["note"]
+    if event not in BLOCK_EVENTS + STAGE_EVENTS:
+        return f"unknown event {event!r}"
+    if note is not None and (not isinstance(note, str) or not note.strip()):
+        return "note is not null or a non-blank string"
+    if event in STAGE_EVENTS:
+        if block is not None:
+            return f"a {event} entry names no block"
+    elif not isinstance(block, str) or not _ANY_BLOCK.fullmatch(block):
+        return f"a {event} entry needs a block B<2 digits> or B<2 digits>-R"
+    allowed = {"cancelled": BLOCK_CANCEL_CAUSES, "not_started": BLOCK_CANCEL_CAUSES + ("stop",),
+               "stopped": ("stop",), "stop": STOP_CAUSES}.get(event, (None,))
+    if cause not in allowed:
+        return f"cause {cause!r} is not allowed for {event}"
+    if event in ("replaced", "stop_cleared") and note is None:
+        return f"a {event} entry needs a note (the reason or the review)"
+    if event == "opened" and not (isinstance(note, str) and _LOG_SEED.fullmatch(note)):
+        return "the opened entry's note is not seed=<the Stage 1 seed>"
+    return None
+
+
+def parse_block_log(data):
+    """Check a block log (bytes) line by line and replay it. Returns {"entries", "seed", "state" {block: (state,
+    cause)}, "replaced" {block: reason}, "stop" (the cause in force, or None), "open" (the block started and not yet
+    closed, or None)}. Raises BlockLogError on the first problem.
+
+    Rules: the first entry, and only it, is `opened`. A block is started at most once, only while no STOP is in force
+    and no other block is open, and a replacement (Bnn-R) only after `replaced Bnn`. Only a started block is completed,
+    cancelled (a D4 cause) or stopped (STOP in force). A block that never started may be logged not_started (an
+    infrastructure cause, or `stop` while a STOP is in force). Only an original block that was cancelled, stopped or
+    not started is replaced, once. A STOP is set by `stop` and lifted only by `stop_cleared` with a note."""
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        raise BlockLogError("the block log is empty (it opens with an `opened` entry)")
+    if not data.endswith(b"\n"):
+        raise BlockLogError("the block log does not end with a newline (a truncated last line)")
+    out = {"entries": [], "seed": None, "state": {}, "replaced": {}, "stop": None, "open": None}
+    offset = 0
+    for seq, raw in enumerate(data[:-1].split(b"\n"), start=1):
+        line = raw + b"\n"
+        try:
+            entry = json.loads(raw.decode("ascii"))
+        except (UnicodeDecodeError, ValueError):
+            raise BlockLogError(f"line {seq}: not a JSON object in ASCII") from None
+        problem = _log_entry_problem(entry, seq, hashlib.sha256(data[:offset]).hexdigest())
+        if problem is None and block_log_line(entry) != line:
+            problem = "not in the canonical form (sorted keys, no spaces)"
+        if problem is None:
+            problem = _replay(out, entry, seq)
+        if problem is not None:
+            raise BlockLogError(f"line {seq}: {problem}")
+        out["entries"].append(entry)
+        offset += len(line)
+    return out
+
+
+def _replay(out, entry, seq):
+    event, block, cause = entry["event"], entry["block"], entry["cause"]
+    if (event == "opened") != (seq == 1):
+        return "the log opens with exactly one `opened` entry, and only there"
+    if event == "opened":
+        out["seed"] = _LOG_SEED.fullmatch(entry["note"]).group(1)
+        return None
+    if event == "stop":
+        if out["stop"] is not None:
+            return "a STOP is already in force"
+        out["stop"] = cause
+        return None
+    if event == "stop_cleared":
+        if out["stop"] is None:
+            return "no STOP is in force"
+        if out["open"] is not None:
+            return f"block {out['open']} is still open: close it before the STOP is cleared"
+        out["stop"] = None
+        return None
+    state = out["state"].get(block, (None, None))[0]
+    if event == "started":
+        if state is not None:
+            return f"block {block} was already {state}: a block attempt starts once (no replay)"
+        if out["stop"] is not None:
+            return f"block {block} cannot start: a STOP ({out['stop']}) is in force"
+        if out["open"] is not None:
+            return f"block {block} cannot start while block {out['open']} is open (no concurrent block)"
+        if block.endswith(REPLACEMENT_SUFFIX) and block[:-len(REPLACEMENT_SUFFIX)] not in out["replaced"]:
+            return f"replacement block {block} starts only after `replaced {block[:-len(REPLACEMENT_SUFFIX)]}`"
+        out["open"] = block
+    elif event in ("completed", "cancelled", "stopped"):
+        if state != "started":
+            return f"block {block} is {state or 'not started'}: only a started block is {event}"
+        if event == "stopped" and out["stop"] is None:
+            return f"block {block} is logged as cut by STOP, but no STOP is in force"
+        out["open"] = None
+    elif event == "not_started":
+        if state is not None:
+            return f"block {block} was already {state}"
+        if cause == "stop" and out["stop"] is None:
+            return f"block {block} is logged as kept from starting by STOP, but no STOP is in force"
+        if block.endswith(REPLACEMENT_SUFFIX) and block[:-len(REPLACEMENT_SUFFIX)] not in out["replaced"]:
+            return f"replacement block {block} exists only after `replaced {block[:-len(REPLACEMENT_SUFFIX)]}`"
+    elif event == "replaced":
+        if block.endswith(REPLACEMENT_SUFFIX):
+            return f"block {block} is a replacement; a replacement is never itself replaced"
+        if block in out["replaced"]:
+            return f"block {block} already has its one replacement"
+        if state not in CLOSED_STATES:
+            return (f"block {block} is {state or 'not started'}: only a cancelled, stopped or not-started block is "
+                    "replaced (no rerun for wrong code)")
+        out["replaced"][block] = entry["note"]
+        return None
+    out["state"][block] = (event, cause)
+    return None
+
+
+def load_block_log(path):
+    """The parsed block log at path, or None when there is no file (the Phase 3.2 path)."""
+    if not os.path.lexists(path):
+        return None
+    if os.path.islink(path) or not os.path.isfile(path):
+        raise BlockLogError("the block log is not a regular file")
+    with open(path, "rb") as handle:
+        return parse_block_log(handle.read())
+
+
+def block_log_for(schedule_path):
+    """The block log that sits next to a sealed schedule ($AQD_SEALED/block-log.jsonl), or None."""
+    return load_block_log(os.path.join(os.path.dirname(os.path.abspath(schedule_path)), BLOCK_LOG_NAME))
+
+
+def blocks_held_back(log, blocks):
+    """The blocks among `blocks` whose unstarted runs must never start: closed in the log (cancelled, stopped or not
+    started), and, while a STOP is in force, every block the log has not started. Empty without a log."""
+    if log is None:
+        return set()
+    held = {b for b in blocks if log["state"].get(b, (None,))[0] in CLOSED_STATES}
+    if log["stop"] is not None:
+        held |= {b for b in blocks if b not in log["state"]}
+    return held
+
+
+def check_block_log_against(log, schedule):
+    """Refuse a block log that does not belong to this Stage 1 schedule (or block schedule): another seed, a block the
+    schedule does not have, or a `replaced` entry whose replacement the schedule does not hold."""
+    full = schedule.get("stage1_schedule") if schedule.get("kind") == STAGE1_BLOCK_KIND else schedule
+    if not isinstance(full, dict) or full.get("kind") != STAGE1_KIND:
+        raise BlockLogError("a block log belongs to a Stage 1 schedule only")
+    if log["seed"] != full.get("seed"):
+        raise BlockLogError("the block log was opened for another Stage 1 schedule (seed differs)")
+    blocks = {r["block"] for r in full["runs"]}
+    stray = sorted(set(log["state"]) - blocks)
+    if stray:
+        raise BlockLogError(f"the block log names blocks the schedule does not have: {stray[:3]}")
+    missing = sorted(b for b in log["replaced"] if b + REPLACEMENT_SUFFIX not in blocks)
+    if missing:
+        raise BlockLogError(f"the block log replaces {missing[:3]}, but the schedule holds no replacement block")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="command", required=True)
@@ -662,6 +931,16 @@ def main(argv=None):
             schedule = json.load(handle)
         # A replaced Stage 1 block is set aside: a run of it that never started must not start now.
         replaced = replaced_blocks(schedule)
+        # H4: so is every block the block log next to the schedule closes (cancelled, stopped, not started), and,
+        # while it holds a STOP, every block it has not started. No block log: exactly as before.
+        try:
+            log = block_log_for(args.schedule)
+            if log is not None:
+                check_block_log_against(log, schedule)
+        except (OSError, BlockLogError) as exc:
+            print(f"schedule.py: block log: {exc}", file=sys.stderr)
+            return 2
+        replaced |= blocks_held_back(log, {r["block"] for r in schedule["runs"]})
         for run in sorted(schedule["runs"], key=lambda r: r["order"]):
             if run["block"] in replaced:
                 continue

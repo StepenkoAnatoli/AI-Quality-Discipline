@@ -785,9 +785,27 @@ def runs_finished(schedule_path, captures, task):
     blocks = {r["block"] for r in sched["runs"] if r["task"] == task and r["block"] not in replaced}
     if not blocks:
         raise PackError(f"{task}: the sealed schedule has no run of this task: the hidden pack stays sealed")
+    # H4 (STAGE1-RECORD.md section 11, A5): a block the block log next to the schedule closes (cancelled, cut by STOP,
+    # not started), or holds back under a STOP, never starts another run, so its unstarted runs are not waited for;
+    # its finished runs are still scored (kept for the sensitivity analysis). No block log: exactly as before.
+    try:
+        log = schedule.block_log_for(schedule_path)
+        if log is not None:
+            schedule.check_block_log_against(log, sched)
+    except (OSError, schedule.BlockLogError):
+        raise PackError("the block log next to the sealed schedule is unreadable or malformed: the hidden pack stays "
+                        "sealed") from None
+    held = schedule.blocks_held_back(log, blocks)
+    finished = 0
     for run in sched["runs"]:
-        if run["block"] in blocks and not os.path.isfile(os.path.join(captures, run["run_id"], "run-status.json")):
+        if run["block"] not in blocks:
+            continue
+        if os.path.isfile(os.path.join(captures, run["run_id"], "run-status.json")):
+            finished += 1
+        elif run["block"] not in held:
             raise PackError("scheduled runs remain in this task's block: the hidden pack stays sealed")
+    if not finished:
+        raise PackError(f"{task}: no run of this task has finished: nothing to score, the hidden pack stays sealed")
     proc = subprocess.run([sys.executable, os.path.join(HARNESS, "schedule.py"), "next", "--schedule", schedule_path,
                            "--captures", captures], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if proc.returncode != 3:

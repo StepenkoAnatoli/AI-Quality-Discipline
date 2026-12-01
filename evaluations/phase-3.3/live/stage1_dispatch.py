@@ -1,0 +1,678 @@
+#!/usr/bin/env python3
+"""Stage 1 multi-run dispatch, the offline core (harness item H4, part A; STAGE1-RECORD.md section 11, amendment A5).
+No model, no network, no credential: everything here reads files and prints; nothing dispatches anything.
+
+    stage1_dispatch.py approval --schedule F --task-delivery F --skill F --cli-version V --cli-sha256 H
+                                --cli-tarball-sha256 H --out NEW_FILE
+        Build the unfilled Stage 1 approval from the sealed Stage 1 schedule and the pins (the owner then fills
+        approved_by, approved_utc and reviewed_commit in a one-file commit; the job never writes it).
+    stage1_dispatch.py check-approval --approval F --schedule F --skill F [--approval-sha256 H] [--template]
+        The job's check: the approval lists exactly the schedule's runs, each once, with its block, environment,
+        task, arm and model, the schedule's SHA-256, the pins and the task_delivery section; and nothing else.
+    stage1_dispatch.py plan --schedule F
+        One dispatch per block attempt: block, environment, task, kind and run IDs, in schedule order.
+    stage1_dispatch.py block-schedule --schedule F --block B --out NEW_FILE
+        The sealed schedule of one dispatch (schedule.make_block_schedule).
+    stage1_dispatch.py log --log F --event E [--block B] [--cause C] [--note TEXT] [--utc T]
+        Append one entry to a block log (schedule.parse_block_log rules; the file is created by `opened`).
+    stage1_dispatch.py log-check --log F [--schedule F] [--prefix F ...]
+        Check a block log, against a schedule, and that each older copy (--prefix) is a byte prefix of it.
+    stage1_dispatch.py block-events --log F --schedule F --out NEW_FILE
+        The --blocks input of stage1_record.py, from the final block log.
+    stage1_dispatch.py check-dispatch --block B --approval F --approval-sha256 H --schedule F --skill F
+                                      --log-at-approval F --log-now F --deployments F
+        The stage-wide gate of one dispatch: approval, block log, single use and no concurrent or earlier open block.
+    stage1_dispatch.py classify --transcript F
+        A usage limit, rate limit or service outage that ended a session, from its stream-json transcript.
+    stage1_dispatch.py after-run --exit N --capture DIR --run-id R --task T --group G [--stop-file F]
+        What the block runner does after one run: continue, cancel the block (D4) or stop the stage.
+    stage1_dispatch.py merge --schedule FINAL --log F --store DIR [--store DIR ...] --out NEW_DIR
+        One analysis store (sealed/schedule.json, sealed/block-log.jsonl, captures/) from the per-block stores, for
+        analyze.py. stage1_inputs.py reads the per-block stores directly (one --dispatch each).
+
+Exit codes: 0 done or passed, 1 refused, 2 usage or malformed input.
+"""
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HARNESS = os.path.abspath(os.path.join(HERE, "..", "..", "phase-3.2", "harness"))
+sys.path.insert(0, HERE)
+sys.path.insert(0, HARNESS)
+import cc_adapter  # noqa: E402
+import check_single_use  # noqa: E402
+import results_record  # noqa: E402
+import schedule  # noqa: E402
+import task_pack  # noqa: E402
+
+APPROVAL_KIND = "aqd-phase-3.3-stage1-approval"
+APPROVAL_SCHEMA_VERSION = 1
+# Repository paths of the committed Stage 1 files (made at the freeze; none exists yet).
+APPROVAL_PATH = "evaluations/phase-3.3/live/stage1-approval.json"  # check_approval_commit.STAGE1_APPROVAL_PATH
+SCHEDULE_PATH = "evaluations/phase-3.3/live/stage1-schedule.json"
+BLOCK_LOG_PATH = "evaluations/phase-3.3/live/stage1-block-log.jsonl"
+SKILL_PATH = "skills/code-discipline/SKILL.md"
+APPROVAL_KEYS = ("kind", "schema_version", "schedule", "pins", "blocks", "approved_runs", "task_delivery",
+                 "approved_by", "approved_utc", "reviewed_commit", "note")
+OWNER_FIELDS = ("approved_by", "approved_utc", "reviewed_commit")
+PIN_KEYS = ("manifest_sha256", "draw_sha256", "digests_sha256", "skill_sha256", "cli_version", "cli_sha256",
+            "cli_tarball_sha256")
+# Each approved run: cc_adapter.APPROVAL_KEYS (so the launcher's check-approval reads this file unchanged as
+# $AQD_SEALED/cc-run-approved.json), plus where it runs.
+RUN_KEYS = tuple(cc_adapter.APPROVAL_KEYS) + ("block", "environment", "tier", "kind")
+NOTE = ("TEMPLATE until the owner fills approved_by, approved_utc (YYYY-MM-DDTHH:MM:SSZ) and reviewed_commit (the "
+        "40-hex reviewed commit, the approval commit's only parent) in ONE commit that changes only this file. It "
+        "approves every run listed, and nothing else; a replacement block needs a new approval. Built by "
+        "stage1_dispatch.py approval; checked by stage1_dispatch.py check-approval and check_approval_commit.py.")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+_HEX40 = re.compile(r"[0-9a-f]{40}")
+_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+_UTC = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+MAX_DEPLOYMENTS = 100  # check_single_use: a full page is refused rather than paged
+
+
+class DispatchError(ValueError):
+    """An input breaks a Stage 1 dispatch rule; nothing is written or allowed."""
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _canon(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def _read(path):
+    with open(path, "rb") as handle:
+        return handle.read()
+
+
+def _json_bytes(data, what):
+    try:
+        return json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise DispatchError(f"{what} is not JSON") from None
+
+
+def _write_new(path, data):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+
+
+# ------------------------------------------------------------------ the sealed Stage 1 schedule
+
+def load_stage1(schedule_bytes_):
+    """The sealed Stage 1 schedule from its committed bytes: valid, and in the exact form schedule.py writes (so the
+    SHA-256 the approval pins is the SHA-256 every block schedule records)."""
+    sched = _json_bytes(schedule_bytes_, "the Stage 1 schedule")
+    if not isinstance(sched, dict) or sched.get("kind") != schedule.STAGE1_KIND:
+        raise DispatchError("not a Stage 1 schedule (schedule.py stage1)")
+    problems = schedule.validate_stage1(sched)
+    if problems:
+        raise DispatchError("the Stage 1 schedule is not valid: " + problems[0])
+    if schedule.schedule_bytes(sched) != schedule_bytes_:
+        raise DispatchError("the Stage 1 schedule is not in the form schedule.py writes")
+    return sched
+
+
+def blocks_in_order(sched):
+    out = {}
+    for run in sorted(sched["runs"], key=lambda r: r["order"]):
+        out.setdefault(run["block"], []).append(run)
+    return out
+
+
+def dispatch_plan(sched):
+    """One dispatch per block attempt (owner decision 5): its environment, task, kind and run IDs, in order."""
+    plan = []
+    for block, runs in blocks_in_order(sched).items():
+        plan.append({"block": block, "environment": task_pack.block_environment(block), "task": runs[0]["task"],
+                     "tier": runs[0]["tier"], "kind": runs[0]["kind"],
+                     "replaces_block": runs[0].get("replaces_block"), "run_ids": [r["run_id"] for r in runs]})
+    return plan
+
+
+# ------------------------------------------------------------------ the Stage 1 approval
+
+def _check_pins(pins, sched):
+    if not isinstance(pins, dict) or sorted(pins) != sorted(PIN_KEYS):
+        raise DispatchError(f"the pins are not exactly {list(PIN_KEYS)}")
+    for key in PIN_KEYS:
+        value = pins[key]
+        ok = isinstance(value, str) and (_VERSION.fullmatch(value) if key == "cli_version" else _HEX64.fullmatch(value))
+        if not ok:
+            raise DispatchError(f"pin {key} is malformed")
+    if pins["manifest_sha256"] != task_pack.MANIFEST_V2_SHA256:
+        raise DispatchError("pin manifest_sha256 is not the freeze manifest v2")
+    if pins["digests_sha256"] != task_pack.DIGESTS_V2_SHA256:
+        raise DispatchError("pin digests_sha256 is not the committed digest table")
+    if pins["draw_sha256"] != schedule.SEALED_DRAW["sha256"] or pins["draw_sha256"] != sched["design"]["draw"]["sha256"]:
+        raise DispatchError("pin draw_sha256 is not the committed sealed draw of the schedule")
+
+
+def _check_delivery_section(delivery, pins, sched, variants):
+    keys = {"kind", "schema_version", "manifest_sha256", "digests_sha256", "draw_sha256", "tasks"}
+    if not isinstance(delivery, dict) or set(delivery) != keys or delivery["kind"] != task_pack.DELIVERY_KIND \
+            or delivery["schema_version"] != task_pack.SCHEMA_VERSION or isinstance(delivery["schema_version"], bool):
+        raise DispatchError("the task_delivery section is malformed (task_pack.make_task_delivery)")
+    for key in ("manifest_sha256", "digests_sha256", "draw_sha256"):
+        if delivery[key] != pins[key]:
+            raise DispatchError(f"task_delivery {key} differs from the approval's pins")
+    tasks = delivery["tasks"]
+    if not isinstance(tasks, dict) or sorted(tasks) != sorted({r["task"] for r in sched["runs"]}):
+        raise DispatchError("task_delivery does not pin exactly the schedule's tasks")
+    for task, entry in tasks.items():
+        if not isinstance(entry, dict) or sorted(entry) != sorted(task_pack.ENTRY_KEYS):
+            raise DispatchError(f"{task}: the task_delivery entry is malformed")
+        if entry["variant"] != variants.get(task):
+            raise DispatchError(f"{task}: the task_delivery variant is not the drawn one")
+        for key in task_pack.ENTRY_KEYS:
+            if key.endswith("_sha256") and not (isinstance(entry[key], str) and _HEX64.fullmatch(entry[key])):
+                raise DispatchError(f"{task}: task_delivery {key} is not a SHA-256")
+            if key.endswith("_bytes") and not (isinstance(entry[key], int) and not isinstance(entry[key], bool)
+                                               and entry[key] > 0):
+                raise DispatchError(f"{task}: task_delivery {key} is not a positive size")
+
+
+def build_approval(sched, pins, delivery, variants=None):
+    """The unfilled Stage 1 approval: a function of the sealed schedule, the pins and the task_delivery section."""
+    if variants is None:
+        variants, _ = task_pack.load_draw(task_pack.DEFAULT_DRAW)
+    problems = schedule.validate_stage1(sched)
+    if problems:
+        raise DispatchError("the Stage 1 schedule is not valid: " + problems[0])
+    _check_pins(pins, sched)
+    _check_delivery_section(delivery, pins, sched, variants)
+    plan = dispatch_plan(sched)
+    blocks = {d["block"]: {k: d[k] for k in ("environment", "task", "tier", "kind", "replaces_block", "run_ids")}
+              for d in plan}
+    approved = []
+    for run in sorted(sched["runs"], key=lambda r: r["order"]):
+        pinned = delivery["tasks"][run["task"]]
+        approved.append({"run_id": run["run_id"], "task": run["task"], "group": run["group"], "model": run["model"],
+                         "prompt_sha256": pinned["prompt_sha256"], "cli_sha256": pins["cli_sha256"],
+                         "workspace_sha256": pinned["workspace_sha256"], "block": run["block"],
+                         "environment": blocks[run["block"]]["environment"], "tier": run["tier"],
+                         "kind": run["kind"]})
+    return {"kind": APPROVAL_KIND, "schema_version": APPROVAL_SCHEMA_VERSION,
+            "schedule": {"path": SCHEDULE_PATH, "sha256": sha256(schedule.schedule_bytes(sched)),
+                         "seed": sched["seed"], "runs": len(approved), "blocks": len(blocks)},
+            "pins": dict(pins), "blocks": blocks, "approved_runs": approved,
+            "task_delivery": json.loads(json.dumps(delivery)),
+            "approved_by": "", "approved_utc": "", "reviewed_commit": "", "note": NOTE}
+
+
+def check_approval(approval_bytes, schedule_bytes_, skill_bytes, expected_sha256=None, template=False, variants=None):
+    """Reasons to refuse the Stage 1 approval (empty when it passes). The job runs this before any secret is used.
+
+    Required: the approval's SHA-256 is the one the owner typed (when given); it is exactly build_approval(schedule,
+    its pins, its task_delivery), so it lists every run of the committed sealed schedule once, in order, with block,
+    environment, task, arm, model, prompt, workspace and CLI, the schedule's SHA-256, and nothing else; the skill pin
+    is the checked-out canonical skill; and the owner's fields are filled (or, with template, all empty)."""
+    if expected_sha256 is not None and sha256(approval_bytes) != expected_sha256:
+        return ["the approval's SHA-256 is not the pinned one"]
+    try:
+        sched = load_stage1(schedule_bytes_)
+        approval = _json_bytes(approval_bytes, "the approval")
+    except DispatchError as exc:
+        return [str(exc)]
+    if not isinstance(approval, dict) or sorted(approval) != sorted(APPROVAL_KEYS):
+        return [f"the approval's keys are not {list(APPROVAL_KEYS)}"]
+    reasons = []
+    by, utc, reviewed = (approval[k] for k in OWNER_FIELDS)
+    if template:
+        if (by, utc, reviewed) != ("", "", ""):
+            reasons.append("the template's owner fields are not empty")
+    else:
+        if not isinstance(by, str) or not by.strip():
+            reasons.append("approved_by is empty: an unfilled template is not an approval")
+        if not isinstance(utc, str) or not _UTC.fullmatch(utc):
+            reasons.append("approved_utc is not YYYY-MM-DDTHH:MM:SSZ")
+        if not isinstance(reviewed, str) or not _HEX40.fullmatch(reviewed):
+            reasons.append("reviewed_commit is not a 40-hex commit")
+    runs = approval["approved_runs"]
+    ids = [e.get("run_id") for e in runs if isinstance(e, dict)] if isinstance(runs, list) else []
+    if not isinstance(runs, list) or len(ids) != len(runs) or len(set(ids)) != len(ids):
+        reasons.append("approved_runs does not name each run once")
+    elif sorted(ids) != sorted(r["run_id"] for r in sched["runs"]):
+        reasons.append("approved_runs are not exactly the sealed schedule's runs")
+    try:
+        expected = build_approval(sched, approval["pins"], approval["task_delivery"], variants)
+    except (DispatchError, task_pack.PackError, TypeError, KeyError, AttributeError) as exc:
+        return reasons + [f"the approval cannot be rebuilt from the schedule and its pins: {exc}"]
+    expected.update({k: approval[k] for k in OWNER_FIELDS})
+    differ = [k for k in APPROVAL_KEYS if _canon(approval[k]) != _canon(expected[k])]
+    if differ:
+        reasons.append(f"the approval differs from the one the schedule and its pins give, in: {differ}")
+    for entry in runs if isinstance(runs, list) else []:
+        if isinstance(entry, dict):
+            reasons.extend(task_pack.check_run_against_delivery(entry, approval["task_delivery"]))
+    if not isinstance(skill_bytes, (bytes, bytearray)) or sha256(skill_bytes) != approval["pins"].get("skill_sha256"):
+        reasons.append("the canonical skill is not the one the approval pins")
+    return reasons
+
+
+# ------------------------------------------------------------------ the block log
+
+def now_utc():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def append_log(path, event, block=None, cause=None, note=None, utc=None):
+    """Append one entry. The file is created only by `opened`; every later line must keep the whole log valid
+    (schedule.parse_block_log). Written with O_APPEND and fsync; nothing is ever rewritten."""
+    exists = os.path.lexists(path)
+    if exists and (os.path.islink(path) or not os.path.isfile(path)):
+        raise DispatchError("the block log is not a regular file")
+    data = _read(path) if exists else b""
+    if not exists and event != "opened":
+        raise DispatchError("there is no block log: it is created by an `opened` entry")
+    entry = {"seq": len(data.splitlines()) + 1, "prev_sha256": sha256(data), "utc": utc or now_utc(),
+             "event": event, "block": block, "cause": cause, "note": note}
+    line = schedule.block_log_line(entry)
+    try:
+        schedule.parse_block_log(data + line)
+    except schedule.BlockLogError as exc:
+        raise DispatchError(f"refused: {exc}") from None
+    flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | (os.O_CREAT | os.O_EXCL if not exists else 0)
+    fd = os.open(path, flags, 0o600)
+    with os.fdopen(fd, "ab") as handle:
+        if handle.tell() != len(data):
+            raise DispatchError("the block log changed while it was being appended to")
+        handle.write(line)
+        handle.flush()
+        os.fsync(handle.fileno())
+    return entry
+
+
+def check_prefix(older, newer):
+    """An older copy of the block log must be a byte prefix of a newer one (append-only)."""
+    if not newer.startswith(older):
+        raise DispatchError("an earlier copy of the block log is not a prefix of the later one (it was edited)")
+
+
+def block_events(log, sched):
+    """The --blocks input of stage1_record.py from the final block log: {block: {"state", "cause"?}} for every block
+    of the schedule. Refused while a block is open, when a block was never closed and no STOP holds, or when the log's
+    replacements and the schedule's replacement blocks differ."""
+    try:
+        schedule.check_block_log_against(log, sched)
+    except schedule.BlockLogError as exc:
+        raise DispatchError(str(exc)) from None
+    if log["open"] is not None:
+        raise DispatchError(f"block {log['open']} is still open: the stage is not finished")
+    in_schedule = {r["replaces_block"] for r in sched["runs"] if "replaces_block" in r}
+    if in_schedule != set(log["replaced"]):
+        raise DispatchError("the block log's replacements are not the schedule's replacement blocks")
+    events = {}
+    for block in blocks_in_order(sched):
+        state, cause = log["state"].get(block, (None, None))
+        if state is None:
+            if log["stop"] is None:
+                raise DispatchError(f"block {block} has no entry and no STOP holds: log it (not_started) first")
+            state, cause = "not_started", "stop"
+        if state == "stopped":
+            state, cause = "cancelled", "stop"
+        events[block] = {"state": state} if cause is None else {"state": state, "cause": cause}
+    return events
+
+
+# ------------------------------------------------------------------ the dispatch gate
+
+def check_dispatch(block, approval, sched, log_at_approval, log_now, deployments):
+    """Reasons to refuse one block's dispatch (empty when it may start). `approval` passed check_approval; the logs
+    are bytes (the copy in the approval commit, and main's at dispatch); `deployments` is GitHub's "List deployments"
+    for the whole repository (no environment filter). Refused:
+      * a block that is not in the approval, or whose environment is not aqd-stage1-<block>;
+      * a block log that is malformed, belongs to another schedule, or does not extend the approval commit's copy;
+      * a STOP in force; a block the log already names (replay); another block still open (concurrent dispatch);
+      * a replacement block whose original the log has not `replaced`;
+      * this environment with other than exactly one deployment (check_single_use.check_stage1: replay, re-dispatch);
+      * a deployment to an aqd-stage1-* environment the approval does not name;
+      * any other block's environment with a deployment that the log does not show completed, cancelled or stopped
+        (a dispatch still running, or one whose outcome, perhaps a STOP, was never recorded)."""
+    blocks = approval.get("blocks") if isinstance(approval, dict) else None
+    if not isinstance(blocks, dict) or block not in blocks:
+        return ["the block is not in the approval"]
+    try:
+        env = task_pack.block_environment(block)
+    except task_pack.PackError:
+        return ["the block name is malformed"]
+    if blocks[block].get("environment") != env:
+        return ["the approval does not bind this block to its own environment"]
+    try:
+        before = schedule.parse_block_log(log_at_approval)
+        log = schedule.parse_block_log(log_now)
+        check_prefix(log_at_approval, log_now)
+        schedule.check_block_log_against(before, sched)
+        schedule.check_block_log_against(log, sched)
+    except (schedule.BlockLogError, DispatchError) as exc:
+        return [f"block log: {exc}"]
+    reasons = []
+    if log["stop"] is not None:
+        reasons.append(f"a STOP ({log['stop']}) is in force in the block log: it holds every later block")
+    if block in log["state"]:
+        reasons.append(f"the block log already shows this block {log['state'][block][0]}: a block attempt runs once")
+    if log["open"] is not None:
+        reasons.append(f"block {log['open']} is still open in the block log (no concurrent block)")
+    original = blocks[block].get("replaces_block")
+    if original is not None and original not in log["replaced"]:
+        reasons.append("a replacement block starts only after the block log records `replaced` for its original")
+    if not isinstance(deployments, list) or not all(isinstance(d, dict) for d in deployments) \
+            or len(deployments) >= MAX_DEPLOYMENTS:
+        return reasons + ["the deployments listing is missing, of an unexpected shape, or full (no paging)"]
+    stage = [d for d in deployments if str(d.get("environment", "")).startswith(check_single_use.STAGE1_PREFIX)]
+    reasons.extend(check_single_use.check_stage1([d for d in stage if d.get("environment") == env], block))
+    known = {b["environment"]: name for name, b in blocks.items() if isinstance(b, dict)}
+    for name in sorted({d.get("environment") for d in stage} - {env}):
+        other = known.get(name)
+        if other is None:
+            reasons.append("a deployment exists for a Stage 1 environment the approval does not name")
+        elif log["state"].get(other, (None,))[0] not in ("completed", "cancelled", "stopped"):
+            reasons.append(f"block {other} was dispatched but the block log does not show it closed (still running, "
+                           "or its outcome was never recorded)")
+    return reasons
+
+
+# ------------------------------------------------------------------ usage-limit detection and the block runner
+
+# NOT VERIFIED against the real CLI: these are the shapes the mock emits and the error names test_cc_adapter.py uses
+# for api_retry events. An unrecognised session-ending error stays a run-level provider error, which the resolver
+# already makes infrastructure (block_invalidated:provider_error): a miss changes the cause's label and whether the
+# runner skips the block's second run, never whether a run counts.
+USAGE_PATTERNS = (re.compile(r"usage limit", re.I), re.compile(r"hit your (?:usage )?limit", re.I),
+                  re.compile(r"out of (?:extra )?usage", re.I))
+LEGACY_USAGE_RESULT = re.compile(r"Claude AI usage limit reached\|[0-9]+")  # a "success" result with only this text
+RATE_ERRORS = ("rate_limit", "rate_limit_error", "too_many_requests")
+OUTAGE_ERRORS = ("overloaded", "overloaded_error", "server_error", "api_error", "service_unavailable",
+                 "internal_server_error", "timeout")
+
+
+def _retry_cause(error):
+    error = str(error).lower()
+    if error in RATE_ERRORS:
+        return "rate_limit"
+    if error in OUTAGE_ERRORS:
+        return "service_outage"
+    return None
+
+
+def classify_session(transcript):
+    """usage_limit, rate_limit or service_outage when the transcript shows the session ENDED on one; otherwise None
+    (a clean end, a recovered retry, or an error this does not recognise)."""
+    if not os.path.isfile(transcript):
+        return None
+    events, _ = cc_adapter.read_events(transcript, allow_truncated_tail=True)
+    result = next((e for e in reversed(events) if e.get("type") == "result"), None)
+    last_turn = max((i for i, e in enumerate(events) if e.get("type") == "assistant"), default=-1)
+    trailing = [e.get("error") for i, e in enumerate(events)
+                if i > last_turn and e.get("type") == "system" and e.get("subtype") == "api_retry"]
+    text = result.get("result") if isinstance(result, dict) and isinstance(result.get("result"), str) else ""
+    if result is not None and cc_adapter.result_outcome(result) is not None:
+        return "usage_limit" if LEGACY_USAGE_RESULT.fullmatch(text.strip()) else None
+    if any(p.search(text) for p in USAGE_PATTERNS):
+        return "usage_limit"
+    if re.search(r"rate.?limit", text, re.I):
+        return "rate_limit"
+    if re.search(r"overloaded|service unavailable|internal server error", text, re.I):
+        return "service_outage"
+    return _retry_cause(trailing[-1]) if trailing else None
+
+
+def after_run(exit_code, capture, run_id, task, group, stop_file_present):
+    """The block runner's decision after one launcher exit (launch-run-cc.sh codes):
+      * continue: exit 0 or 1 (an invalid run is recorded; the resolver applies the block rule), nothing else found;
+      * cancel the block (D4, no stage STOP): the session ended on a usage limit, rate limit or service outage;
+      * stop: the stage STOP is written to the block log, and holds every later dispatch until a stop_cleared entry:
+        a non-empty placeholder (owner decision 7; the block is cancelled as sandbox_failure), exit 22 (the Bash
+        sandbox could not start; cancelled as sandbox_failure), exit 21 (isolation failure), exit 20 (auth or
+        billing blocked), exit 2 (the launcher refused), any other exit, or a STOP file the harness wrote."""
+    if exit_code in (0, 1):
+        try:
+            record = results_record.record_run(capture, run_id, task, group)
+        except (OSError, ValueError):  # a record results_record.py refuses: fail closed
+            return {"action": "stop", "block_event": "stopped", "block_cause": "stop", "stop_cause": "launcher_error"}
+        placeholders = record.get("placeholders_not_empty")
+        if placeholders is None and not record.get("recorded"):
+            placeholders = []
+        if placeholders != []:
+            return {"action": "stop", "block_event": "cancelled", "block_cause": "sandbox_failure",
+                    "stop_cause": "sandbox_failure"}
+        if stop_file_present:
+            return {"action": "stop", "block_event": "stopped", "block_cause": "stop", "stop_cause": "launcher_error"}
+        cause = classify_session(os.path.join(capture, "driver", "transcript.ndjson"))
+        if cause is not None:
+            return {"action": "cancel", "block_event": "cancelled", "block_cause": cause, "stop_cause": None}
+        return {"action": "continue", "block_event": None, "block_cause": None, "stop_cause": None}
+    if exit_code == 22:
+        return {"action": "stop", "block_event": "cancelled", "block_cause": "sandbox_failure",
+                "stop_cause": "sandbox_failure"}
+    stop_cause = {21: "isolation_failure", 20: "auth_blocked", 2: "launcher_refused"}.get(exit_code, "launcher_error")
+    return {"action": "stop", "block_event": "stopped", "block_cause": "stop", "stop_cause": stop_cause}
+
+
+# ------------------------------------------------------------------ the analysis store
+
+def _store_schedule(store):
+    path = os.path.join(store, "sealed", "schedule.json")
+    try:
+        sub = _json_bytes(_read(path), f"{store}: sealed/schedule.json")
+    except OSError:
+        raise DispatchError(f"{store}: no sealed/schedule.json") from None
+    if not isinstance(sub, dict) or sub.get("kind") != schedule.STAGE1_BLOCK_KIND or schedule.validate(sub):
+        raise DispatchError(f"{store}: the sealed schedule is not a valid block schedule")
+    return sub
+
+
+def merge(final_bytes, log_bytes, stores, out):
+    """One analysis store for analyze.py from the per-block stores: their captures, the final Stage 1 schedule and
+    the final block log. Refused: a store whose block schedule was not cut from a version of the final schedule
+    (the same seed and design, its runs a prefix of the final runs, its block's runs the final ones), two stores of
+    one block, a capture outside its store's block, a block the log shows dispatched without a store, a store of a
+    block the log never started, or an output directory that exists."""
+    sched = load_stage1(final_bytes)
+    try:
+        log = schedule.parse_block_log(log_bytes)
+        schedule.check_block_log_against(log, sched)
+    except schedule.BlockLogError as exc:
+        raise DispatchError(f"block log: {exc}") from None
+    final_runs = sorted(sched["runs"], key=lambda r: r["order"])
+    seen = {}
+    for store in stores:
+        sub = _store_schedule(store)
+        full = sub["stage1_schedule"]
+        if (full["seed"], full["design"], full["env_for_group"]) != (sched["seed"], sched["design"],
+                                                                     sched["env_for_group"]):
+            raise DispatchError(f"{store}: its block schedule was cut from another Stage 1 schedule")
+        version = sorted(full["runs"], key=lambda r: r["order"])
+        if _canon(final_runs[:len(version)]) != _canon(version):
+            raise DispatchError(f"{store}: its Stage 1 schedule is not an earlier version of the final one")
+        block = sub["block"]
+        if _canon([r for r in final_runs if r["block"] == block]) != _canon(sub["runs"]):
+            raise DispatchError(f"{store}: block {block}'s runs differ from the final schedule's")
+        if block in seen:
+            raise DispatchError(f"block {block} has two stores")
+        if log["state"].get(block, (None,))[0] in (None, "not_started"):
+            raise DispatchError(f"{store}: the block log never started block {block}")
+        captures = os.path.join(store, "captures")
+        names = sorted(os.listdir(captures)) if os.path.isdir(captures) else []
+        stray = sorted(set(names) - {r["run_id"] for r in sub["runs"]})
+        if stray:
+            raise DispatchError(f"{store}: captures outside its block ({len(stray)})")
+        seen[block] = (store, names)
+    dispatched = sorted(b for b, (state, _) in log["state"].items() if state != "not_started")
+    missing = [b for b in dispatched if b not in seen]
+    if missing:
+        raise DispatchError(f"blocks dispatched without a store: {missing[:3]}")
+    if os.path.lexists(out):
+        raise DispatchError("the output directory exists")
+    os.makedirs(os.path.join(out, "sealed"), mode=0o700)
+    os.makedirs(os.path.join(out, "captures"), mode=0o700)
+    _write_new(os.path.join(out, "sealed", "schedule.json"), final_bytes)
+    _write_new(os.path.join(out, "sealed", schedule.BLOCK_LOG_NAME), log_bytes)
+    for block, (store, names) in sorted(seen.items()):
+        for name in names:
+            src = os.path.join(store, "captures", name)
+            if not stat.S_ISDIR(os.lstat(src).st_mode):
+                raise DispatchError(f"{store}: a capture is not a directory")
+            shutil.copytree(src, os.path.join(out, "captures", name), symlinks=True)
+    return {"blocks": sorted(seen), "captures": sum(len(n) for _, n in seen.values())}
+
+
+# ------------------------------------------------------------------ command line
+
+def _load_json_file(path, what):
+    try:
+        return _json_bytes(_read(path), what)
+    except OSError:
+        raise DispatchError(f"{what} is unreadable") from None
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="command", required=True)
+    s = sub.add_parser("approval")
+    for name in ("--schedule", "--task-delivery", "--skill", "--cli-version", "--cli-sha256", "--cli-tarball-sha256",
+                 "--out"):
+        s.add_argument(name, required=True)
+    s = sub.add_parser("check-approval")
+    for name in ("--approval", "--schedule", "--skill"):
+        s.add_argument(name, required=True)
+    s.add_argument("--approval-sha256")
+    s.add_argument("--template", action="store_true", help="check the unfilled template (owner fields empty)")
+    s = sub.add_parser("plan")
+    s.add_argument("--schedule", required=True)
+    s = sub.add_parser("block-schedule")
+    for name in ("--schedule", "--block", "--out"):
+        s.add_argument(name, required=True)
+    s = sub.add_parser("log")
+    s.add_argument("--log", required=True)
+    s.add_argument("--event", required=True, choices=schedule.BLOCK_EVENTS + schedule.STAGE_EVENTS)
+    for name in ("--block", "--cause", "--note", "--utc"):
+        s.add_argument(name)
+    s = sub.add_parser("log-check")
+    s.add_argument("--log", required=True)
+    s.add_argument("--schedule")
+    s.add_argument("--prefix", action="append", default=[])
+    s = sub.add_parser("block-events")
+    for name in ("--log", "--schedule", "--out"):
+        s.add_argument(name, required=True)
+    s = sub.add_parser("check-dispatch")
+    for name in ("--block", "--approval", "--approval-sha256", "--schedule", "--skill", "--log-at-approval",
+                 "--log-now", "--deployments"):
+        s.add_argument(name, required=True)
+    s = sub.add_parser("classify")
+    s.add_argument("--transcript", required=True)
+    s = sub.add_parser("after-run")
+    s.add_argument("--exit", type=int, required=True)
+    for name in ("--capture", "--run-id", "--task", "--group"):
+        s.add_argument(name, required=True)
+    s.add_argument("--stop-file")
+    s = sub.add_parser("merge")
+    for name in ("--schedule", "--log", "--out"):
+        s.add_argument(name, required=True)
+    s.add_argument("--store", action="append", required=True)
+    args = p.parse_args(argv)
+    try:
+        return _run(args)
+    except (DispatchError, task_pack.PackError, schedule.BlockLogError) as exc:
+        print(f"[stage1-dispatch] refused: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"[stage1-dispatch] refused: unreadable or unwritable input ({type(exc).__name__})", file=sys.stderr)
+        return 2
+
+
+def _run(args):
+    if args.command == "approval":
+        sched = load_stage1(_read(args.schedule))
+        delivery = _load_json_file(args.task_delivery, "the task_delivery section")
+        pins = {"manifest_sha256": delivery.get("manifest_sha256") if isinstance(delivery, dict) else None,
+                "draw_sha256": delivery.get("draw_sha256") if isinstance(delivery, dict) else None,
+                "digests_sha256": delivery.get("digests_sha256") if isinstance(delivery, dict) else None,
+                "skill_sha256": sha256(_read(args.skill)), "cli_version": args.cli_version,
+                "cli_sha256": args.cli_sha256, "cli_tarball_sha256": args.cli_tarball_sha256}
+        approval = build_approval(sched, pins, delivery)
+        _write_new(args.out, (json.dumps(approval, indent=2) + "\n").encode("utf-8"))
+        print(f"[stage1-dispatch] approval template written: {len(approval['approved_runs'])} runs in "
+              f"{len(approval['blocks'])} blocks; schedule {approval['schedule']['sha256']}")
+        return 0
+    if args.command == "check-approval":
+        reasons = check_approval(_read(args.approval), _read(args.schedule), _read(args.skill), args.approval_sha256,
+                                 template=args.template)
+        for r in reasons:
+            print(f"approval: {r}")
+        print("stage 1 approval: " + ("VERIFIED" if not reasons else "REFUSED"))
+        return 0 if not reasons else 1
+    if args.command == "plan":
+        print(json.dumps(dispatch_plan(load_stage1(_read(args.schedule))), indent=2))
+        return 0
+    if args.command == "block-schedule":
+        sched = load_stage1(_read(args.schedule))
+        try:
+            sub = schedule.make_block_schedule(sched, args.block)
+        except ValueError as exc:
+            raise DispatchError(str(exc)) from None
+        _write_new(args.out, schedule.schedule_bytes(sub))
+        print(f"[stage1-dispatch] block schedule {args.block}: {len(sub['runs'])} run(s)")
+        return 0
+    if args.command == "log":
+        entry = append_log(args.log, args.event, args.block, args.cause, args.note, args.utc)
+        print(schedule.block_log_line(entry).decode("ascii"), end="")
+        return 0
+    if args.command == "log-check":
+        data = _read(args.log)
+        log = schedule.parse_block_log(data)
+        if args.schedule:
+            schedule.check_block_log_against(log, load_stage1(_read(args.schedule)))
+        for older in args.prefix:
+            check_prefix(_read(older), data)
+        print(f"[stage1-dispatch] block log valid: {len(log['entries'])} entries; STOP "
+              f"{'in force (' + log['stop'] + ')' if log['stop'] else 'not in force'}; open block {log['open']}")
+        return 0
+    if args.command == "block-events":
+        sched = load_stage1(_read(args.schedule))
+        events = block_events(schedule.parse_block_log(_read(args.log)), sched)
+        _write_new(args.out, (json.dumps(events, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        print(f"[stage1-dispatch] block events for {len(events)} blocks written")
+        return 0
+    if args.command == "check-dispatch":
+        approval_bytes, schedule_raw = _read(args.approval), _read(args.schedule)
+        reasons = check_approval(approval_bytes, schedule_raw, _read(args.skill), args.approval_sha256)
+        if not reasons:
+            try:
+                deployments = json.loads(_read(args.deployments).decode("utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError):
+                deployments = None
+            reasons = check_dispatch(args.block, json.loads(approval_bytes.decode("utf-8")),
+                                     load_stage1(schedule_raw), _read(args.log_at_approval), _read(args.log_now),
+                                     deployments)
+        for r in reasons:
+            print(f"dispatch: {r}")
+        print(f"stage 1 dispatch of block {args.block}: " + ("ALLOWED" if not reasons else "REFUSED"))
+        return 0 if not reasons else 1
+    if args.command == "classify":
+        print(classify_session(args.transcript) or "none")
+        return 0
+    if args.command == "after-run":
+        stop = bool(args.stop_file) and os.path.exists(args.stop_file)
+        print(json.dumps(after_run(args.exit, args.capture, args.run_id, args.task, args.group, stop), sort_keys=True))
+        return 0
+    if args.command == "merge":
+        summary = merge(_read(args.schedule), _read(args.log), args.store, args.out)
+        print(f"[stage1-dispatch] merged {len(summary['blocks'])} block store(s), {summary['captures']} capture(s)")
+        return 0
+    raise AssertionError(args.command)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
