@@ -219,7 +219,9 @@ class VerdictTests(Base):
                 ("a completed block", td.ran(b1) + [("not_replaced", b1, "not_eligible", None)]),
                 ("a second verdict", self.closed(b1, td.verdict(b1)) + [("not_replaced", b1, "not_eligible", None)]),
                 ("a later verdict", self.closed(b1)[:3] + [("not_replaced", b2, "not_eligible", None)]),
-                ("cap_reached under the cap", self.closed(b1, ("not_replaced", b1, "cap_reached", None)))):
+                ("cap_reached under the cap", self.closed(b1, ("not_replaced", b1, "cap_reached", None))),
+                ("no reason code", self.closed(b1, ("not_replaced", b1, None, "chosen by hand"))),
+                ("another reason", self.closed(b1, ("not_replaced", b1, "operator_choice", None)))):
             with self.subTest(case=name):
                 with self.assertRaises(d.DispatchError):
                     self.write(steps)
