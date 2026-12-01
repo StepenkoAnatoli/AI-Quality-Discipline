@@ -52,6 +52,11 @@ A valid scope-violating run under that mode whose evaluation or review is not cl
 invalid, review pending or not matching, a suspected, unverified, confirmed or unknown verdict) is an agent failure,
 cause `scope_violation`, as analyze.itt_slots counts it (A2.7); a clean one is scored and never strictly_correct.
 
+Amendment A3 (2026-12-01, contract v4; STAGE1-RECORD.md §9), harness item H3: the sealed schedule is
+`schedule.py stage1` (kind "aqd-phase-3.3-stage1-schedule"), with string block IDs, `kind` and `tier` on every run
+and `replaces_block` on a replacement block's runs; the resolver reads it unchanged. It also refuses a block whose
+runs differ in task, repetition or model, and a task scheduled under two tiers.
+
 The fixes from the GPT review of 6440345..8a6c92a (STAGE1-RECORD.md §7 A1.7): the null-timeout exception needs
 `run_record_present` false (finding 4); unrecorded runs with a non-empty placeholder stop (finding 2); the review's
 fields are checked (finding 5); stop_file is carried (finding 6). From the GPT review of PR #21 (§7 A1.8): only the
@@ -68,7 +73,7 @@ import re
 import sys
 
 SCHEMA = "aqd-phase-3.3-stage1-record-v2"
-CONTRACT = "STAGE1-RECORD.md v3"
+CONTRACT = "STAGE1-RECORD.md v4"  # amendment A3 (H3): block coherence; schedule.py's Stage 1 kind is the input
 GROUPS = ("control", "treatment")
 KINDS = ("paired", "calibration")
 TIERS = ("easy", "medium", "hard")
@@ -195,12 +200,20 @@ def _schedule_runs(schedule):
         if r["group"] not in GROUPS or r["kind"] not in KINDS or r["tier"] not in TIERS:
             raise ContractError(f"{r['run_id']}: group, kind or tier outside the contract")
         blocks.setdefault(r["block"], []).append(r)
+    # Amendment A3 (H3): a task has one tier in the whole schedule (the stop rule counts hard slots by it).
+    tiers = {}
+    for r in runs:
+        if tiers.setdefault(r["task"], r["tier"]) != r["tier"]:
+            raise ContractError(f"task {r['task']} is scheduled under two tiers")
     originals = {}
     for block, members in blocks.items():
         kinds = {m["kind"] for m in members}
         replaces = {m.get("replaces_block") for m in members}
         if len(kinds) != 1 or len(replaces) != 1:
             raise ContractError(f"block {block} mixes kinds or replacement targets")
+        # Amendment A3 (H3): a block is one task, one repetition and one model: its runs are one slot pair.
+        if len({(m["task"], m["repetition"], str(m.get("model"))) for m in members}) != 1:
+            raise ContractError(f"block {block} mixes tasks, repetitions or models")
         groups = sorted(m["group"] for m in members)
         expected = ["control", "treatment"] if kinds == {"paired"} else ["control"]
         if groups != expected:

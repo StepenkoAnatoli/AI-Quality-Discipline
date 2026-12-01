@@ -728,9 +728,10 @@ class AmendmentA2Tests(unittest.TestCase):
         import run_status
         self.assertEqual((s1.SCOPE_OUTCOME_MODE, s1.SCOPE_REASON), (run_status.SCOPE_OUTCOME_MODE,
                                                                      run_status.SCOPE_REASON))
-        self.assertEqual(s1.CONTRACT, "STAGE1-RECORD.md v3")
+        # H2 made the contract v3; amendment A3 (H3) made it v4. The record's schema is unchanged.
+        self.assertEqual(s1.CONTRACT, "STAGE1-RECORD.md v4")
         r = self.resolve(pair("b1"), {"b1-c": ok(True), "b1-t": ok(True)}, {"b1": done()})
-        self.assertEqual((r["contract"], r["schema"]), ("STAGE1-RECORD.md v3", "aqd-phase-3.3-stage1-record-v2"))
+        self.assertEqual((r["contract"], r["schema"]), ("STAGE1-RECORD.md v4", "aqd-phase-3.3-stage1-record-v2"))
 
     def test_h2_a_valid_scope_violation_under_the_mode_is_scored_never_strictly_correct(self):
         scoped = ok(True, scope=True)

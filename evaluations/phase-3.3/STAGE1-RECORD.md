@@ -4,6 +4,8 @@
 
 **Amended 2026-11-30 (amendment A2, §8): contract v3, harness item H2.** A scope violation alone is a valid, scored run under the recorded validity mode; §8 lists the changes.
 
+**Amended 2026-12-01 (amendment A3, §9): contract v4, harness item H3.** The sealed Stage 1 schedule is `schedule.py stage1`, with calibration blocks of one control run and `replaces_block` on replacement blocks; §9 lists the changes.
+
 **Status:**
 - **A proposal, to be ratified at the G3 freeze** (`STAGE0-PLAN.md` §5). It answers finding 3 of the external review (`REVIEW-2026-11-26.md`).
 - **Implemented and unit-rehearsed offline:** `live/stage1_record.py`, tested by `live/test_stage1_record.py`. The tests use synthetic records only: no model, no network, no private task material.
@@ -519,3 +521,74 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 **Existing cases changed:**
 - the `live/test_stage1_inputs.py` store fixture writes run-status.json in the H2 form, as the native launcher now does;
 - the recorded-keys case expects schema v3.
+
+## 9. Amendment A3 (2026-12-01): contract v4, harness item H3
+
+**Why:** harness item H3 (`G3-GAP-CHECK.md` §1; `DESIGN.md` §5 item 3 and §6). Before H3, `schedule.py` made paired blocks only, with integer block IDs and no `kind`, `tier` or `replaces_block`, so its output was refused here and the 4 control-only runs of Stage 1 could not be scheduled. No Stage 1 run exists, so no outcome is known. §1–§8 are unchanged except where this section says so.
+
+**Contract and schemas:**
+- `CONTRACT = "STAGE1-RECORD.md v4"`;
+- the record's schema stays `aqd-phase-3.3-stage1-record-v2`, and the results record stays v3: no output field changes.
+
+**A3.1 The sealed Stage 1 schedule is `schedule.py stage1`.**
+- **Input:** the sealed draw (`draw/draw-2026-11-30.json`) and exactly one model. The draw's calibration set must be two tasks per tier; the draw's label and the SHA-256 of its bytes are recorded in `design.draw`, and `check_stage1_against_draw` compares a schedule with a draw.
+- **Top level:** `schema_version` 1, `kind` `"aqd-phase-3.3-stage1-schedule"`, `seed`, `created_utc`, `design`, `env_for_group`, `runs`, and nothing else.
+- **Runs:** each has exactly `order`, `block`, `model`, `task`, `tier`, `kind`, `repetition`, `group`, `env`, `run_id` and `blind_id`. `block` is a string (`B01`–`B16`), `tier` is the draw's tier, `kind` is `paired` or `calibration`.
+- **The 28-run design** (`DESIGN.md` §6):
+  - 12 paired blocks: each calibration task × repetitions 1 and 2, one control and one treatment run each;
+  - 4 calibration blocks: repetitions 3 and 4 of each hard calibration task, each one control run;
+  - so 16 control runs, 12 treatment runs, and 8 hard control runs for the stop rule (`STOP_RULE`).
+- **Order:** the 16 blocks are in random order. A block's runs are consecutive.
+- **Counterbalancing:** the paired blocks use the rule of `create --counterbalance` (`_balanced_first_arms`): each task has one treatment-first and one control-first block. Calibration blocks have no arm order.
+- **The seed:** handled as by `create`: given, or drawn from the OS CSPRNG, and recorded. How the freeze derives it is a separate pre-freeze item (`FREEZE-RECORD.md`, "Before the freeze", item 4); H3 does not decide it, and no Stage 1 schedule has been made for the experiment.
+- **`schedule.validate`** refuses anything else, and checks the original blocks against a rebuild from the recorded seed and design, so a reordered, relabelled or hand-edited schedule is refused even when every structural rule holds. It never raises on malformed input. Without the Stage 1 `kind`, a schedule is validated exactly as before (pairs only).
+- **Phase 3.2 is unchanged:** `create`, with or without `--counterbalance`, gives byte-identical output. The committed probe, SMOKE and pilot schedules regenerate byte for byte, and two counterbalanced outputs are pinned by hash.
+
+**A3.2 Replacement blocks (§3 rule 2).** `schedule.py replace-block --block ID --reason TEXT` appends a block `ID-R`:
+- exactly the same slots as `ID`: task, group, repetition and kind, and also tier, model and env, in the original's arm order, with new `run_id` and `blind_id` from the OS CSPRNG;
+- each run also carries `replaces_block` (`ID`) and `replacement_reason` (non-blank);
+- it is ordered after every original block.
+
+**Refused by the tool and by `validate`:** a second replacement of a block, a replacement of a replacement, an unknown block, other slots, another name, an empty reason, and a replacement placed before the originals. `rerun` (per-run, `replaces_slot`) is refused for a Stage 1 schedule, and `replaces_slot` is an unknown key there.
+
+**Not the tool's to check:** whether the replaced block was infrastructure-invalid, cut by STOP or kept from starting. The tool has no block log. This resolver still refuses the replacement of a block that resolved normally (§3 rule 2, "no rerun for wrong code"), from the block events.
+
+**`schedule.py next`** skips every run of a replaced block, so a run of a cancelled block that never started is never started later; the replacement's runs come after the originals.
+
+**A3.3 The resolver reads the produced schedule unchanged, and checks two more rules.**
+- **Read unchanged:** the schedule `schedule.py stage1` writes, with its replacement blocks, resolves as §1–§8 describe. The extra fields (`order`, `model`, `env`, `blind_id`, `replacement_reason`) are ignored.
+- **New, refused** (`ContractError`, nothing written):
+  - a block whose runs differ in task, repetition or model. Before A3 a "paired" block could hold the control of one task and the treatment of another;
+  - a task scheduled under two tiers, since the stop rule counts hard slots by their tier.
+
+**A3.4 The native preflight.** `preflight-cc.sh` step 4 validates the sealed schedule with `schedule.validate`, so it now accepts a Stage 1 schedule, calibration blocks included.
+- **Refused as before or more strictly:** a calibration block holding a treatment run, two runs, or kind `paired` with one run; a paired block without both arms; and a Phase 3.2 schedule that is not all pairs.
+- **Per run, unchanged:** the approval (`cc_adapter.check_approval`), the launcher's `schedule.py get` and the preflight fingerprint (`schedule_sha256`, task manifests). A `replace-block` changes the schedule's hash, so the preflight must be run again before a replacement block, as for `rerun` (`INTEGRATION-DRYRUN.md`).
+
+**A3.5 `analyze.py` and the calibration feedback.**
+- **Validation:** a schedule of the Stage 1 kind must pass `schedule.validate`; otherwise exit 3.
+- **Calibration slots:** a calibration slot is a control slot of its task with no treatment twin, and nothing expects one. Effects, the difficulty analysis and the calibration feedback work per task. The feedback therefore counts 4 control runs for each hard calibration task and 2 for the others.
+- **Replacements:** a replacement run resolves the slot of the original run with the same task, group, repetition and kind. The original attempt is listed as `set_aside` and never counts, even a run that finished (§3 rules 1 and 3).
+  - Before A3, analyze.py made each replacement run a slot of its own. In the end-to-end case below that gave 29 valid slots and one missing slot, for 28 scheduled slots.
+- **Each Stage 1 slot** also carries its `kind`.
+
+**Tests:** `live/test_stage1_schedule.py`, 18 cases.
+- **Failing on `31f7f12`:** each fails there, except the Phase 3.2 pin, which passes on both, as a pin should.
+- **What they cover:** the 28-run shape from the real draw, with a throwaway seed; 40 seeds; 30 malformed originals; 10 malformed replacements; the tool's refusals; the command line (`stage1`, `replace-block`, `next`, `get`); and the exact `preflight-cc.sh` snippet.
+- **End to end:** `schedule.py stage1` → store → `results_record.build` → `stage1_inputs.build` → `stage1_record.resolve`, with a paired hard block cancelled by a usage limit after its first run and a calibration block kept from starting by an outage, both replaced.
+  - **The resolver:** 28 slots, both replaced slots resolved by their replacements, and the stop rule decided on 8 slots.
+  - **analyze.py, on the same store:** 28 valid slots, whose runs are exactly the resolver's counted resolving attempts; the 3 set-aside originals; and calibration feedback whose hard control successes equal the stop rule's.
+- **The block rules:** one test shows the resolver refuses a replacement of a completed block, and two cover A3.3.
+- **Existing tests:** one changed. `test_h2_the_mode_is_the_harness_constant_and_the_contract_is_v3` now expects contract v4.
+- **Broken on purpose:** 42 of the new rules were broken one at a time in a scratch copy, running `live/test_stage1*.py`. Each break made at least one test fail.
+- **Checks dropped as redundant:** three rules made no test fail when broken, because another rule already implies them, so they were removed rather than kept untested:
+  - the 28-run count (the exact slot set implies it);
+  - overall arm balance (per-task balance at 2 repetitions implies it);
+  - a draw re-check in the command line (it compared a schedule with the draw it was just made from).
+
+**Still open:**
+- **For H4:**
+  - **The block log:** `analyze.py` has none. A block cancelled and never replaced keeps its finished run in `analyze.py` and sets it aside here, so the two can differ until `analyze.py` reads slots through this resolver (§6), or takes the block log.
+  - **Dispatch:** H4 decides which runs a dispatch's sealed schedule holds, given one environment per block (`G3-GAP-CHECK.md` §6, decision 5). `results_record.py` requires a store's record to list exactly its sealed schedule's runs.
+  - **Approval:** the Stage 1 approval listing every run ID.
+- **At the freeze:** the seed procedure.

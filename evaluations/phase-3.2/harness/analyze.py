@@ -93,6 +93,17 @@ In `difficulty` a scope-violating run counts as a failure of its arm whatever
 its evaluation or tamper review, as it did before H2, when such a run was never
 evaluated. The Stage 1 resolver applies the same rule (STAGE1-RECORD.md section
 8, A2.7): such a run is an agent failure with cause scope_violation there too.
+
+Stage 1 schedules (H3; schedule.py stage1, STAGE1-RECORD.md section 9, A3) must
+pass schedule.validate (exit 3 otherwise). A calibration block holds one control
+run and no treatment twin: its slot is an ordinary control slot of its task, so
+the effects use the paired data plus those control runs, and the calibration
+feedback counts every control run of a calibration task. A replacement block's
+run resolves the slot of the original run with the same task, group, repetition
+and kind; the original block attempt is listed as set_aside and never counts,
+even a run that finished (STAGE1-RECORD.md section 3, rules 1 and 3). Whether a
+replacement was allowed is the Stage 1 resolver's check (the block log). Each
+Stage 1 slot also carries its kind. Every other schedule is read as before.
 """
 import argparse
 import itertools
@@ -105,6 +116,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import difficulty  # noqa: E402
 import run_status  # noqa: E402
+import schedule as schedule_py  # noqa: E402
 
 SECONDARY_DIMENSIONS = ("request_compliance", "evidence_verification", "scope_economy", "clarity_usability")
 SCORE_KIND = "aqd-phase-3.2-hidden-score"  # must match score_run.py
@@ -315,6 +327,21 @@ def _check_no_strays(runs, captures, scores_dir):
                 raise AnalysisError(f"score directory {name} is not a scheduled blind id")
 
 
+def _stage1_twins(schedule):
+    """{replacement run_id: the original run_id whose slot it replaces} of a Stage 1 schedule (H3), which must pass
+    schedule.validate: one replacement per block, never chained, with exactly the same slots."""
+    problems = schedule_py.validate(schedule)
+    if problems:
+        raise AnalysisError("the Stage 1 schedule is not valid: " + "; ".join(problems[:3]))
+    twins = {}
+    for run in schedule["runs"]:
+        if "replaces_block" in run:
+            slot = schedule_py.stage1_slot(run)
+            twins[run["run_id"]] = next(r["run_id"] for r in schedule["runs"]
+                                        if r["block"] == run["replaces_block"] and schedule_py.stage1_slot(r) == slot)
+    return twins
+
+
 def resolve_slots(schedule, captures, scores_dir):
     """Return (rows, problems): rows are the valid slots; problems every other slot, with its status."""
     runs = schedule.get("runs") or []
@@ -323,10 +350,12 @@ def resolve_slots(schedule, captures, scores_dir):
     ids = [r["run_id"] for r in runs] + [r["blind_id"] for r in runs]
     if len(ids) != len(set(ids)):
         raise AnalysisError("duplicate run_id or blind_id in the schedule")
+    stage1 = schedule.get("kind") == schedule_py.STAGE1_KIND
+    twins = _stage1_twins(schedule) if stage1 else {}
     _check_no_strays(runs, captures, scores_dir)
     slots = {}
     for run in sorted(runs, key=lambda r: r["order"]):
-        slots.setdefault(run.get("replaces_slot", run["run_id"]), []).append(run)
+        slots.setdefault(twins.get(run["run_id"], run.get("replaces_slot", run["run_id"])), []).append(run)
 
     rows, problems, signatures, records, modes = [], [], {}, [], {}
     for slot, attempts in slots.items():
@@ -335,6 +364,14 @@ def resolve_slots(schedule, captures, scores_dir):
         for run in attempts[1:]:
             if (run.get("model"), run["task"], run["group"]) != (first.get("model"), first["task"], first["group"]):
                 raise AnalysisError(f"rerun {run['run_id']} does not match its slot's model/task/group")
+        if stage1:
+            # H3 (STAGE1-RECORD.md section 3, rules 1 and 3): a replaced block's original attempt is set aside, even
+            # a run that finished, and the replacement resolves the slot. Whether the replacement was allowed (the
+            # original block infrastructure-invalid or stopped) is the Stage 1 resolver's check, from the block log.
+            label["kind"] = first["kind"]
+            if any("replaces_block" in r for r in attempts):
+                label["set_aside"] = [r["run_id"] for r in attempts if "replaces_block" not in r]
+                attempts = [r for r in attempts if "replaces_block" in r]
         valid_attempts, invalid_attempts = [], []
         for run in attempts:
             status_path = os.path.join(captures, run["run_id"], "run-status.json")
