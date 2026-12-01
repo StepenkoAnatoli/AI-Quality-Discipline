@@ -5,6 +5,7 @@ stage1_inputs.build -> stage1_record.resolve, and analyze.py on the same stores.
 credential, no private task material. The seeds here are throwaway values; the sealed Stage 1 schedule is made at the
 freeze with the seed procedure decided there, not here."""
 import copy
+import datetime
 import hashlib
 import io
 import json
@@ -59,32 +60,50 @@ def forged_schedules():
             schedule._stage1_schedule(SEED, MODEL, CALIBRATION, dict(ref, sha256="ab" * 32))]
 
 
-def outage_log(path, sched, cut, cause="external_outage", lost=None, replaced=(), tail=()):
+def outage_log(path, sched, cut, cause="external_outage", lost=None, replaced=(), tail=(), fail=None):
     """A6: a block log in the sealed order where `cut` was cancelled by `cause` under its STOP, `lost` (if any) was
-    kept from starting by an external outage, the blocks in `replaced` were then replaced, and every other block
-    completed; `tail` steps follow. Returns the bytes."""
-    utc = "2026-12-01T10:00:00Z"
-    stage1_dispatch.append_log(path, "opened", note=f"seed={sched['seed']}", utc=utc)
+    kept from starting by an external outage (its not_started entry followed by its STOP, A6.7), the blocks in
+    `replaced` were then replaced, the blocks in `fail` ({block: cause}) were cancelled by that cause under their
+    STOP, and every other block completed; `tail` steps follow. Each entry is a minute after the one before, and a
+    resource STOP clears with a cool-down that ends 30 minutes later (A6.7: the log's times never go back). Returns
+    the bytes."""
+    clock = [datetime.datetime(2026, 12, 1, 10, 0, 0)]
+
+    def tick(minutes=1):
+        clock[0] += datetime.timedelta(minutes=minutes)
+        return clock[0].strftime("%Y-%m-%dT%H:%M:%SZ")
+    stage1_dispatch.append_log(path, "opened", note=f"seed={sched['seed']}", utc=tick(0))
     blocks = blocks_of(sched)
     originals = [b for b, ms in blocks.items() if "replaces_block" not in ms[0]]
     repls = sorted((b for b, ms in blocks.items() if "replaces_block" in ms[0]),
                    key=lambda b: originals.index(blocks[b][0]["replaces_block"]))
-    note = "cool-down until 2026-12-01T11:00:00Z; reviewed"
+    fail = dict(fail or {})
+    if cut is not None:
+        fail[cut] = cause
+    stop = [None]
     for b in originals + repls:
         if b == repls[0] if repls else False:
             for orig in replaced:
-                stage1_dispatch.append_log(path, "replaced", orig, None, "verified external outage", utc=utc)
-        if b == cut:
-            steps = [("started", b, None, None), ("stop", None, cause, None), ("cancelled", b, cause, None),
-                     ("stop_cleared", None, None, note)]
+                stage1_dispatch.append_log(path, "replaced", orig, None, "verified external outage", utc=tick())
+        if b in fail:
+            steps = [("started", b, None, None), ("stop", None, fail[b], None), ("cancelled", b, fail[b], None),
+                     ("stop_cleared", None, None, None)]
         elif b == lost:
-            steps = [("not_started", b, "external_outage", None)]
+            steps = [("not_started", b, "external_outage", None), ("stop", None, "external_outage", None),
+                     ("stop_cleared", None, None, None)]
         else:
             steps = [("started", b, None, None), ("completed", b, None, None)]
-        for event, block, c, n in steps:
+        for event, block, c, n in steps + (list(tail) if b == (originals + repls)[-1] else []):
+            utc = tick()
+            if event == "stop":
+                stop[0] = c
+            if event == "stop_cleared" and n is None:
+                if stop[0] in schedule.RESOURCE_CAUSES:
+                    utc = tick(30)
+                    n = f"cool-down until {utc}; reviewed"
+                else:
+                    n = "reviewed"
             stage1_dispatch.append_log(path, event, block, c, n, utc=utc)
-    for event, block, c, n in tail:
-        stage1_dispatch.append_log(path, event, block, c, n, utc=utc)
     with open(path, "rb") as h:
         return h.read()
 
@@ -524,9 +543,9 @@ class Stage1CommandLineTests(unittest.TestCase):
             finished(r)
         # A6: replace-block takes the block log and the outage evidence, and derives eligibility from them.
         log_path, ev_path = os.path.join(self.tmp, "log.jsonl"), os.path.join(self.tmp, "evidence.json")
-        outage_log(log_path, s, block)
+        log = schedule.parse_block_log(outage_log(log_path, s, block))
         with open(ev_path, "w") as h:
-            json.dump(a6_fixtures.evidence(block, run_id=members[0]["run_id"]), h)
+            json.dump(a6_fixtures.for_attempt(log, block, run_id=members[0]["run_id"]), h)
         args = ["replace-block", "--schedule", path, "--block", block, "--reason", "verified outage"]
         with self.assertRaises(SystemExit):
             self.cli(*args)  # without the log and the evidence
@@ -630,14 +649,18 @@ class Stage1EndToEndTests(unittest.TestCase):
         # status-page incident, the lost block by a GitHub Actions incident before its dispatch reached a run.
         self.events[self.cut] = {"state": "cancelled", "cause": "external_outage"}
         self.events[self.lost] = {"state": "not_started", "cause": "external_outage"}
-        self.evidence = {self.cut: a6_fixtures.evidence(self.cut, run_id=self.cut_runs[0]["run_id"]),
-                         self.lost: a6_fixtures.github_evidence(self.lost)}
         self.log = schedule.parse_block_log(outage_log(os.path.join(self.tmp, "block-log.jsonl"), self.sched,
                                                        self.cut, lost=self.lost, replaced=(self.cut, self.lost)))
+        # A6.7: the evidence is bound to each block's attempt in the log, and the cited run's own record shows the
+        # provider error the session ended on.
+        self.store.native(self.cut_runs[0], status={"valid": False, "invalid_reasons": [a6_fixtures.PROVIDER_REASON]})
+        self.evidence = {self.cut: a6_fixtures.for_attempt(self.log, self.cut, run_id=self.cut_runs[0]["run_id"]),
+                         self.lost: a6_fixtures.for_attempt(self.log, self.lost)}
 
     def record(self, events=None):
         attempts = si.build([(self.store.results(), self.store.root)], self.scores)
-        return s1.resolve(self.sched, attempts, events or self.events, outage_evidence_by_block=self.evidence)
+        return s1.resolve(self.sched, attempts, events or self.events, outage_evidence_by_block=self.evidence,
+                          block_log=self.log)
 
     def analyze(self, sched=None):
         """analyze.py on the store, with the block log and the outage evidence (A6)."""
@@ -664,7 +687,9 @@ class Stage1EndToEndTests(unittest.TestCase):
                         and r["group"] == original["group"])
             self.assertEqual((slot["resolving_attempt"], slot["disposition"]), (twin["run_id"], "scored"))
         finished = next(a for a in rec["attempts"] if a["run_id"] == self.cut_runs[0]["run_id"])
-        self.assertEqual(finished["outcome_before_block_rule"]["class"], "counted")  # kept, never counted
+        # A6.7: the cited run ended on the provider error its evidence cites; kept, never counted.
+        before = finished["outcome_before_block_rule"]
+        self.assertEqual((before["class"], before["cause"]), ("infrastructure", "provider_error"))
         self.assertTrue(all(x["counted"] for x in slots))
         stop = rec["summary"]["hard_control_stop_rule"]
         self.assertEqual((stop["slots"], stop["successes"], stop["not_counted"], stop["decided"]), (8, 7, 0, True))
@@ -738,7 +763,7 @@ class Stage1EndToEndTests(unittest.TestCase):
             for block in (blocks[done], repl):
                 with self.subTest(case=name, block=block[0]["block"]):
                     for r in self.sched["runs"]:  # reset every recorded run
-                        if r["run_id"] not in [x["run_id"] for x in self.cut_runs[1:] + self.lost_runs]:
+                        if r["run_id"] not in [x["run_id"] for x in self.cut_runs + self.lost_runs]:
                             self.store.native(r, fraction=0.5 if r is wrong else 1.0)
                     treatment = next(r for r in block if r["group"] == "treatment")
                     control = next(r for r in block if r["group"] == "control")
@@ -758,7 +783,7 @@ class Stage1EndToEndTests(unittest.TestCase):
 
         def reset():
             for r in self.sched["runs"]:
-                if r["run_id"] not in [x["run_id"] for x in self.cut_runs[1:] + self.lost_runs]:
+                if r["run_id"] not in [x["run_id"] for x in self.cut_runs + self.lost_runs]:
                     self.store.native(r, fraction=0.5 if r is wrong else 1.0)
         # A run of a completed block without run-status.json is `no_record` there: its sibling is set aside too.
         reset()
@@ -790,7 +815,9 @@ class Stage1EndToEndTests(unittest.TestCase):
         events = dict(self.events, **{self.cut: {"state": "completed"}})
         # The cut block's second run has no record, so mark the block completed with both runs recorded.
         self.store.native(self.cut_runs[1])
-        with self.assertRaisesRegex(s1.ContractError, "no rerun for wrong code"):
+        # A6.7: the block events are the log's, and the log never replaces a completed block (no rerun for wrong
+        # code), so the claim is refused as soon as it differs from the log.
+        with self.assertRaisesRegex(s1.ContractError, "not the block log's"):
             self.record(events)
 
     def test_analyze_refuses_a_malformed_stage1_schedule(self):
@@ -811,6 +838,10 @@ class Stage1EndToEndTests(unittest.TestCase):
         out = os.path.join(self.tmp, "record.json")
         cmd = [sys.executable, "-I", s1.__file__, "--schedule", self.store.schedule_path, "--attempts", attempts,
                "--blocks", events, "--out", out]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 2)  # A6.7: a Stage 1 schedule is resolved with its block log
+        self.assertIn("--block-log", proc.stderr)
+        cmd += ["--block-log", os.path.join(self.tmp, "block-log.jsonl")]
         proc = subprocess.run(cmd, capture_output=True, text=True)
         self.assertEqual(proc.returncode, 2)  # A6: the replacements need their outage evidence
         evidence = os.path.join(self.tmp, "evidence.json")

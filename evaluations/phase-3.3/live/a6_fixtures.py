@@ -1,17 +1,26 @@
 """Synthetic outage evidence for the A6 tests (STAGE1-RECORD.md section 12). Not a test module; invented incidents
-with the Statuspage v2 shape, no real incident and nothing fetched."""
+with the Statuspage v2 shape, no real incident and nothing fetched. As on the real pages, the raw times carry
+milliseconds (A6.7, finding 1); the cited times are whole seconds."""
 import json
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "phase-3.2", "harness"))
+import schedule  # noqa: E402
 
 INCIDENT_START = "2026-12-01T09:30:00Z"
 INCIDENT_END = "2026-12-01T12:00:00Z"
 ERROR_AT = "2026-12-01T10:05:00Z"
+START_MS, END_MS = ".796", ".312"  # non-zero milliseconds, as status pages give them
+# What run_status.py records when a session ends on a provider error: the cited run's own record (A6.7, finding 2c).
+PROVIDER_REASON = "session ended with a provider/API error (infrastructure failure; see export-checks.json errors)"
 
 
 def raw_incident(incident_id="inc-test-0001", component="Claude API (api.anthropic.com)",
                  page="https://status.anthropic.com", started=INCIDENT_START, resolved=INCIDENT_END, **over):
     incident = {"id": incident_id, "name": "Elevated errors (synthetic)", "status": "resolved",
-                "started_at": started.replace("Z", ".000Z"),
-                "resolved_at": None if resolved is None else resolved.replace("Z", ".000Z"),
+                "started_at": started.replace("Z", START_MS + "Z"),
+                "resolved_at": None if resolved is None else resolved.replace("Z", END_MS + "Z"),
                 "components": [{"id": "c1", "name": component, "status": "operational"}]}
     incident.update(over)
     return json.dumps({"page": {"id": "p1", "name": "Status", "url": page}, "incident": incident})
@@ -33,7 +42,22 @@ def evidence(block, run_id="r-0123456789", error_type="overloaded_error", http_s
             "window": {"start_utc": window[0], "end_utc": window[1]}}
 
 
-def github_evidence(block):
+def github_evidence(block, **kw):
     """A valid record for a block a GitHub Actions outage kept from reaching its run (run_id null)."""
     return evidence(block, run_id=None, source="github", provider="github", error_type="actions_service_unavailable",
-                    http_status=503, component="Actions")
+                    http_status=503, component="Actions", **kw)
+
+
+def attempt(state="cancelled", start="2026-12-01T10:00:00Z", end="2026-12-01T10:20:00Z"):
+    """A block attempt as schedule.block_attempt reads it from a log, matching evidence()'s default window."""
+    return {"state": state, "cause": "external_outage", "start_utc": start, "end_utc": end}
+
+
+def for_attempt(log, block, run_id=None, **kw):
+    """Evidence bound to `block`'s attempt in the parsed block log (A6.7): the window is the attempt's interval and
+    the error its first second; a block that never started gets a GitHub record with no run."""
+    att = schedule.block_attempt(log, block)
+    window = (att["start_utc"], att["end_utc"])
+    if att["state"] == "not_started":
+        return github_evidence(block, window=window, error_at=window[0], **kw)
+    return evidence(block, run_id=run_id, window=window, error_at=window[0], **kw)

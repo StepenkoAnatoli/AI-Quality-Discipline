@@ -63,7 +63,7 @@ class TaxonomyTests(Base):
         b1 = self.order[0]
         for cause in schedule.BLOCK_CANCEL_CAUSES:
             with self.subTest(cause=cause):
-                with self.assertRaisesRegex(d.DispatchError, "needs the stage STOP logged before it"):
+                with self.assertRaisesRegex(d.DispatchError, "needs the stage STOP with that cause logged before it"):
                     self.log([("started", b1, None, None), ("cancelled", b1, cause, None)])
                 self.log([("started", b1, None, None), ("stop", None, cause, None), ("cancelled", b1, cause, None)])
 
@@ -75,7 +75,7 @@ class TaxonomyTests(Base):
                 with self.subTest(cause=cause, note=note):
                     with self.assertRaisesRegex(d.DispatchError, "cool-down"):
                         self.log(self.cut(b1, cause, note))
-            self.log(self.cut(b1, cause, "cool-down until 2026-12-01T10:00:00Z (the STOP's own time)"))
+            self.log(self.cut(b1, cause, "cool-down until 2026-12-01T10:30:00Z; reviewed"))
         self.log(self.cut(b1, "unknown_error", "reviewed in git"))  # other STOPs need no cool-down
 
     def test_the_runner_stops_the_stage_on_every_cause(self):
@@ -109,10 +109,11 @@ class TaxonomyTests(Base):
 class EvidenceTests(Base):
     def test_a_valid_record_is_eligible_and_each_rule_refuses(self):
         b = self.order[0]
-        self.assertTrue(oe.eligible(fx.evidence(b), b, "external_outage"))
-        self.assertTrue(oe.eligible(fx.github_evidence(b), b, "external_outage"))
-        self.assertTrue(oe.eligible(fx.evidence(b, resolved=None), b, "external_outage"))  # an ongoing incident
-        self.assertTrue(oe.eligible(fx.evidence(b, http_status=None), b, "external_outage"))
+        att, skipped = fx.attempt(), fx.attempt("not_started")  # the block attempts the default windows match
+        self.assertTrue(oe.eligible(fx.evidence(b), b, att))
+        self.assertTrue(oe.eligible(fx.github_evidence(b), b, skipped))
+        self.assertTrue(oe.eligible(fx.evidence(b, resolved=None), b, att))  # an ongoing incident
+        self.assertTrue(oe.eligible(fx.evidence(b, http_status=None), b, att))
 
         def edit(record, path, value):
             r = copy.deepcopy(record)
@@ -122,58 +123,66 @@ class EvidenceTests(Base):
             target[path[-1]] = value
             return r
         good = fx.evidence(b)
+        before = ("2026-12-01T08:00:00Z", "2026-12-01T09:00:00Z")
+        after = ("2026-12-01T12:30:00Z", "2026-12-01T13:00:00Z")
         cases = {
-            "a usage limit": (good, "usage_limit"),
-            "a rate limit": (good, "rate_limit"),
-            "an interruption": (good, "operator_cancel"),
-            "a STOP cut": (good, "stop"),
-            "a rate-limit error type": (edit(good, ("run_error", "error_type"), "rate_limit_error"), None),
-            "HTTP 429": (edit(good, ("run_error", "http_status"), 429), None),
-            "a generic error": (edit(good, ("run_error", "error_type"), "error"), None),
-            "an unknown source": (edit(good, ("run_error", "source"), "runner"), None),
-            "a CLI error without its run": (edit(good, ("run_id",), None), None),
-            "a malformed run id": (edit(good, ("run_id",), "r-1"), None),
-            "a boolean HTTP status": (edit(good, ("run_error", "http_status"), True), None),
-            "a blank request id": (edit(good, ("run_error", "request_id"), " "), None),
-            "a malformed error time": (edit(good, ("run_error", "utc"), "2026-12-01 10:05:00"), None),
-            "another provider": (fx.evidence(b, provider="github", component="Actions"), None),
-            "an irrelevant component": (fx.evidence(b, component="claude.ai"), None),
+            "a usage limit": (good, dict(att, cause="usage_limit")),
+            "a rate limit": (good, dict(att, cause="rate_limit")),
+            "an interruption": (good, dict(att, cause="operator_cancel")),
+            "a STOP cut": (good, dict(att, state="stopped", cause="stop")),
+            "a rate-limit error type": (edit(good, ("run_error", "error_type"), "rate_limit_error"), att),
+            "HTTP 429": (edit(good, ("run_error", "http_status"), 429), att),
+            "a generic error": (edit(good, ("run_error", "error_type"), "error"), att),
+            "an unknown source": (edit(good, ("run_error", "source"), "runner"), att),
+            "a CLI error without its run": (edit(good, ("run_id",), None), att),
+            "a malformed run id": (edit(good, ("run_id",), "r-1"), att),
+            "a boolean HTTP status": (edit(good, ("run_error", "http_status"), True), att),
+            "a blank request id": (edit(good, ("run_error", "request_id"), " "), att),
+            "a malformed error time": (edit(good, ("run_error", "utc"), "2026-12-01 10:05:00"), att),
+            "another provider": (fx.evidence(b, provider="github", component="Actions"), att),
+            "an irrelevant component": (fx.evidence(b, component="claude.ai"), att),
             "another status page": (edit(good, ("incident", "raw_json"),
-                                         fx.raw_incident(page="https://status.example.com")), None),
-            "another incident": (edit(good, ("incident", "incident_id"), "inc-other"), None),
+                                         fx.raw_incident(page="https://status.example.com")), att),
+            "another incident": (edit(good, ("incident", "incident_id"), "inc-other"), att),
             "a component the incident does not list": (edit(good, ("incident", "raw_json"),
-                                                            fx.raw_incident(component="Claude Code")), None),
-            "another start": (edit(good, ("incident", "started_utc"), "2026-12-01T09:00:00Z"), None),
-            "another end": (edit(good, ("incident", "resolved_utc"), "2026-12-01T13:00:00Z"), None),
-            "an end the raw incident lacks": (edit(good, ("incident", "resolved_utc"), None), None),
-            "raw JSON that is not JSON": (edit(good, ("incident", "raw_json"), "{"), None),
-            "raw JSON that is not text": (edit(good, ("incident", "raw_json"), {}), None),
-            "an error outside the window": (fx.evidence(b, error_at="2026-12-01T11:00:00Z"), None),
-            "a window before the incident": (fx.evidence(b, window=("2026-12-01T08:00:00Z", "2026-12-01T09:00:00Z"),
-                                                         error_at="2026-12-01T08:30:00Z"), None),
-            "a window after the incident": (fx.evidence(b, window=("2026-12-01T12:30:00Z", "2026-12-01T13:00:00Z"),
-                                                        error_at="2026-12-01T12:45:00Z"), None),
-            "a replacement block": (fx.evidence(b + "-R"), None),
-            "another block": (fx.evidence(self.order[1]), None),
-            "an extra key": (dict(good, note="x"), None),
-            "another schema": (dict(good, schema_version=2), None),
-            "a boolean schema": (dict(good, schema_version=True), None),
-            "not a record": ([], None),
+                                                            fx.raw_incident(component="Claude Code")), att),
+            "another start": (edit(good, ("incident", "started_utc"), "2026-12-01T09:00:00Z"), att),
+            "another end": (edit(good, ("incident", "resolved_utc"), "2026-12-01T13:00:00Z"), att),
+            "an end the raw incident lacks": (edit(good, ("incident", "resolved_utc"), None), att),
+            "raw JSON that is not JSON": (edit(good, ("incident", "raw_json"), "{"), att),
+            "raw JSON that is not text": (edit(good, ("incident", "raw_json"), {}), att),
+            "an error outside the window": (fx.evidence(b, error_at="2026-12-01T11:00:00Z"), att),
+            "a window before the incident": (fx.evidence(b, window=before, error_at="2026-12-01T08:30:00Z"),
+                                             fx.attempt(start=before[0], end=before[1])),
+            "a window after the incident": (fx.evidence(b, window=after, error_at="2026-12-01T12:45:00Z"),
+                                            fx.attempt(start=after[0], end=after[1])),
+            "a replacement block": (fx.evidence(b + "-R"), att),
+            "another block": (fx.evidence(self.order[1]), att),
+            "an extra key": (dict(good, note="x"), att),
+            "another schema": (dict(good, schema_version=2), att),
+            "a boolean schema": (dict(good, schema_version=True), att),
+            "not a record": ([], att),
+            "no attempt": (good, None),
         }
-        for name, (record, cause) in cases.items():
+        for name, (record, attempt) in cases.items():
             with self.subTest(case=name):
                 block = b + "-R" if name == "a replacement block" else b
-                self.assertFalse(oe.eligible(record, block, cause or "external_outage"))
-        self.assertFalse(oe.eligible(fx.evidence(b, run_id=None, source="cli"), b, "external_outage"))
+                self.assertFalse(oe.eligible(record, block, attempt))
 
     def test_the_command_line(self):
+        b1 = self.order[0]
+        log_path = self.path("log.jsonl")
+        log = schedule.parse_block_log(td.write_log(log_path, self.sched, self.cut(b1, "external_outage")))
         path = self.path("e.json")
         with open(path, "w") as h:
-            json.dump(fx.evidence("B01"), h)
-        self.assertEqual(oe.main(["verify", "--evidence", path, "--block", "B01", "--cause", "external_outage"]), 0)
-        self.assertEqual(oe.main(["verify", "--evidence", path, "--block", "B01", "--cause", "usage_limit"]), 1)
-        self.assertEqual(oe.main(["verify", "--evidence", self.path("none"), "--block", "B01",
-                                  "--cause", "external_outage"]), 2)
+            json.dump(fx.for_attempt(log, b1, run_id=self.blocks[b1][0]["run_id"]), h)
+        self.assertEqual(oe.main(["verify", "--evidence", path, "--block-log", log_path, "--block", b1]), 0)
+        usage = self.path("usage.jsonl")
+        td.write_log(usage, self.sched, self.cut(b1, "usage_limit"))
+        self.assertEqual(oe.main(["verify", "--evidence", path, "--block-log", usage, "--block", b1]), 1)
+        self.assertEqual(oe.main(["verify", "--evidence", self.path("none"), "--block-log", log_path,
+                                  "--block", b1]), 2)
+        self.assertEqual(oe.main(["verify", "--evidence", path, "--block-log", self.path("none"), "--block", b1]), 2)
 
 
 class EligibilityTests(Base):
@@ -191,7 +200,7 @@ class EligibilityTests(Base):
                 ("a sandbox failure", self.cut(b1, "sandbox_failure")),
                 ("a STOP cut", [("started", b1, None, None), ("stop", None, "operator", None),
                                 ("stopped", b1, "stop", None), ("stop_cleared", None, None, "reviewed")]),
-                ("a refused dispatch", [("not_started", b1, "operator_cancel", None)]),
+                ("a refused dispatch", td.skipped(b1, "operator_cancel")),
                 ("a completed block", td.ran(b1))):
             with self.subTest(case=name):
                 with self.assertRaisesRegex(d.DispatchError, "only a block closed by an external_outage is replaced"):
@@ -201,12 +210,15 @@ class EligibilityTests(Base):
     def test_eligibility_is_verified_wherever_a_replacement_is_read(self):
         b1 = self.order[0]
         sched = copy.deepcopy(self.sched)
-        ev = {b1: fx.evidence(b1, run_id=self.blocks[b1][0]["run_id"])}
+        cited = next(r for r in self.blocks[b1] if r["group"] == "control")
         log_steps = self.cut(b1, "external_outage") + [e for b in self.order[1:] for e in td.ran(b)]
         log = schedule.parse_block_log(self.log(log_steps, name="before"))
+        ev = {b1: fx.for_attempt(log, b1, run_id=cited["run_id"])}
         # replace-block: derived from the log and the evidence, never supplied.
-        for bad, why in ((None, "keys"), (fx.evidence(b1, error_type="rate_limit_error"), "outage-type"),
-                         (fx.evidence(b1, run_id=self.blocks[self.order[1]][0]["run_id"]), "not block")):
+        for bad, why in ((None, "keys"), (fx.for_attempt(log, b1, error_type="rate_limit_error",
+                                                         run_id=cited["run_id"]), "outage-type"),
+                         (fx.for_attempt(log, b1, run_id=self.blocks[self.order[1]][0]["run_id"]), "not block"),
+                         (fx.evidence(b1, run_id=cited["run_id"]), "the window")):
             with self.subTest(replace_block=why):
                 with self.assertRaisesRegex(ValueError, "not replacement-eligible"):
                     schedule.replace_block_verified(copy.deepcopy(sched), b1, "x", log, bad)
@@ -221,23 +233,28 @@ class EligibilityTests(Base):
         final = schedule.parse_block_log(self.log(log_steps + [("replaced", b1, None, "verified outage")]
                                                   + td.ran(b1 + "-R"), sched=sched, name="final"))
         # The final states (analyze.py and the resolver's block events), and the gate.
-        for evidence, ok in ((None, False), ({b1: fx.evidence(b1, run_id="r-0000000000")}, False), (ev, True)):
+        for evidence, ok in ((None, False), ({b1: fx.for_attempt(log, b1, run_id="r-0000000000")}, False),
+                             (ev, True)):
             with self.subTest(final_states=ok):
                 if ok:
                     schedule.final_block_states(final, sched, evidence)
                 else:
                     with self.assertRaisesRegex(schedule.BlockLogError, "not replacement-eligible"):
                         schedule.final_block_states(final, sched, evidence)
-        # The resolver: no evidence, or evidence citing another block's run, is refused.
+        # The resolver: no log, no evidence, or evidence citing another block's run, is refused; the cited run's own
+        # record shows the provider error (A6.7).
         runs = [r for r in sched["runs"]]
-        events = {b: {"state": "completed"} for b in ts.blocks_of(sched)}
-        events[b1] = {"state": "cancelled", "cause": "external_outage"}
+        events = d.block_events(final, sched, ev)
+        attempts = {cited["run_id"]: tr.stamp_v2(tr.invalid(fx.PROVIDER_REASON))}
+        attempts[cited["run_id"]]["results"].update(run_id=cited["run_id"], task=cited["task"], group=cited["group"])
+        with self.assertRaisesRegex(s1.ContractError, "needs the block log"):
+            s1.resolve(sched, copy.deepcopy(attempts), events, outage_evidence_by_block=ev)
         with self.assertRaisesRegex(s1.ContractError, "not replacement-eligible"):
-            s1.resolve(sched, {}, events)
-        with self.assertRaisesRegex(s1.ContractError, "not the block's"):
-            s1.resolve(sched, {}, events, outage_evidence_by_block={
-                b1: fx.evidence(b1, run_id=self.blocks[self.order[1]][0]["run_id"])})
-        s1.resolve(sched, {}, events, outage_evidence_by_block=ev)
+            s1.resolve(sched, copy.deepcopy(attempts), events, block_log=final)
+        with self.assertRaisesRegex(s1.ContractError, "not block"):
+            s1.resolve(sched, copy.deepcopy(attempts), events, block_log=final, outage_evidence_by_block={
+                b1: fx.for_attempt(log, b1, run_id=self.blocks[self.order[1]][0]["run_id"])})
+        s1.resolve(sched, attempts, events, outage_evidence_by_block=ev, block_log=final)
         self.assertEqual(len(runs), 28 + len(self.blocks[b1]))
         # analyze.py: a schedule with a replacement block is never read without the log and the evidence.
         captures, scores = self.path("caps"), self.path("sc")
@@ -247,6 +264,11 @@ class EligibilityTests(Base):
             analyze.resolve_slots(sched, captures, scores)
         with self.assertRaisesRegex(analyze.AnalysisError, "not replacement-eligible"):
             analyze.resolve_slots(sched, captures, scores, final)
+        with self.assertRaisesRegex(analyze.AnalysisError, "its cited run"):  # A6.7: no record of its error
+            analyze.resolve_slots(sched, captures, scores, final, ev)
+        os.makedirs(os.path.join(captures, cited["run_id"]))
+        with open(os.path.join(captures, cited["run_id"], "run-status.json"), "w") as h:
+            json.dump({"valid": False, "invalid_reasons": [fx.PROVIDER_REASON]}, h)
         analyze.resolve_slots(sched, captures, scores, final, ev)
 
     def test_clearing_a_stop_never_makes_a_block_eligible(self):
@@ -285,7 +307,7 @@ class CapTests(Base):
             self.log(steps + [("replaced", b, None, "x") for b in targets])
         events = {b: {"state": "completed"} for b in ts.blocks_of(s)}
         events.update({b: {"state": "cancelled", "cause": "external_outage"} for b in targets})
-        ev = {b: fx.evidence(b, run_id=self.blocks[b][0]["run_id"]) for b in targets}
+        ev = {b: fx.evidence(b, run_id=self.blocks[b][0]["run_id"]) for b in targets}  # the cap is checked first
         with self.assertRaisesRegex(s1.ContractError, "at most 2"):
             s1.resolve({"runs": s["runs"]}, {}, events, outage_evidence_by_block=ev)
 
@@ -329,14 +351,11 @@ class RateTests(unittest.TestCase):
         self.assertTrue(s["infrastructure_limit_exceeded"])
 
     def test_a_successful_replacement_never_erases_the_original_count(self):
-        runs = self.schedule(replaced=("b1",))
-        events = {f"b{i}": tr.done() for i in range(1, 15)}
-        events.update(b1={"state": "cancelled", "cause": "external_outage"}, b1r=tr.done())
-        ev = {"b1": fx.github_evidence("b1")}
-        s = self.resolve(runs, events, evidence=ev)["summary"]
+        resolve, _, _ = tr.Stage1RecordTests.replaced_stage(self)  # a real schedule and log (A6.7)
+        s = resolve()["summary"]
         self.assertEqual((s["infrastructure_invalid_attempts"], s["infrastructure_rate_denominator"]), (2, 28))
-        events["b1r"] = {"state": "cancelled", "cause": "rate_limit"}  # the failed replacement counts too
-        s = self.resolve(runs, events, evidence=ev)["summary"]
+        resolve, _, _ = tr.Stage1RecordTests.replaced_stage(self, fail="rate_limit")  # the failed one counts too
+        s = resolve()["summary"]
         self.assertEqual(s["infrastructure_invalid_attempts"], 4)
         self.assertTrue(s["infrastructure_limit_exceeded"])
         self.assertEqual(sorted(s["infrastructure_invalid_by_class"]), ["external_outage", "resource_constraint"])

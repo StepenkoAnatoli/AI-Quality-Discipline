@@ -395,6 +395,11 @@ def check_dispatch(block, approval, sched, log_at_approval, log_now, deployments
     reasons = []
     if log["stop"] is not None:
         reasons.append(f"a STOP ({log['stop']}) is in force in the block log: it holds every later block")
+    if log["pending"] is not None:
+        # A6.7 (finding 4): a not_started entry is followed at once by its STOP; until that line is there the block
+        # is not resolved, and nothing else is dispatched.
+        reasons.append(f"block {log['pending'][0]} is logged not_started without its STOP line: log `stop "
+                       f"{log['pending'][1]}` first")
     if block in log["state"]:
         reasons.append(f"the block log already shows this block {log['state'][block][0]}: a block attempt runs once")
     # An open block in the log is always the first unclosed block of the sealed order (check_block_log_against), so

@@ -2,7 +2,11 @@
 """Stage 1 per-run record and slot resolution (contract v2, STAGE1-RECORD.md). Offline, no model, no network.
 
     python3 -I stage1_record.py --schedule SEALED_STAGE1_SCHEDULE.json --attempts ATTEMPTS.json \
-        --blocks BLOCK_EVENTS.json --out STAGE1-RECORD.json [--sandbox-reviews SANDBOX_REVIEWS.json]
+        --blocks BLOCK_EVENTS.json --block-log BLOCK_LOG.jsonl --out STAGE1-RECORD.json \
+        [--sandbox-reviews SANDBOX_REVIEWS.json] [--outage-evidence OUTAGE_EVIDENCE.json]
+
+--block-log is required for a Stage 1 schedule (A6.7): the block events must be the log's, and each replacement's
+outage evidence is verified against the replaced block's attempt there.
 
 ATTEMPTS.json is written by stage1_inputs.py from the real per-run artifacts.
 
@@ -84,6 +88,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "phase-3.2", "harness"))
 import outage_evidence  # noqa: E402  (A6: replacement eligibility, stdlib only)
+import schedule as schedule_py  # noqa: E402  (A6.7: the block log, which binds the block events and the evidence)
 
 SCHEMA = "aqd-phase-3.3-stage1-record-v2"
 CONTRACT = "STAGE1-RECORD.md v5"  # amendment A6: replacement policy, fixed-denominator rate, stop rule by bounds
@@ -543,7 +548,25 @@ def _sandbox_stop(attempt_out, reviews):
     return {"required": bool(open_), "reason": STOP_REASON if open_ else None, "run_ids": open_, "cases": cases}
 
 
-def resolve(schedule, attempts, block_events, sandbox_reviews=None, outage_evidence_by_block=None):
+def _log_events(block_log, schedule, evidence):
+    """The block events the final block log gives (what stage1_dispatch.block_events writes for --blocks), with every
+    replacement's outage evidence verified against its block attempt in the log (schedule.final_block_states)."""
+    try:
+        states = schedule_py.final_block_states(block_log, schedule, evidence)
+    except (schedule_py.BlockLogError, TypeError, KeyError, AttributeError) as exc:
+        raise ContractError(f"block log: {exc}") from None
+    events = {}
+    for block, (state, cause) in states.items():
+        if state == "stopped":
+            state, cause = "cancelled", "stop"
+        events[block] = {"state": state} if cause is None else {"state": state, "cause": cause}
+    return events
+
+
+def resolve(schedule, attempts, block_events, sandbox_reviews=None, outage_evidence_by_block=None, block_log=None):
+    """block_log: the parsed final block log (schedule.parse_block_log). A6.7: when given, the block events must be
+    exactly the log's; a schedule with a replacement block needs it, since the outage evidence is bound to the
+    replaced block's attempt in the log."""
     blocks = _schedule_runs(schedule)
     if not isinstance(attempts, dict) or not isinstance(block_events, dict):
         raise ContractError("attempts and block events must be objects keyed by run_id and block")
@@ -563,22 +586,29 @@ def resolve(schedule, attempts, block_events, sandbox_reviews=None, outage_evide
     if len(replacement) > MAX_REPLACEMENTS:
         raise ContractError(f"{len(replacement)} replacement blocks: at most {MAX_REPLACEMENTS} per stage (A6)")
     evidence = outage_evidence_by_block if isinstance(outage_evidence_by_block, dict) else {}
+    if replacement and block_log is None:
+        raise ContractError("a schedule with a replacement block needs the block log: the outage evidence is bound to "
+                            "the replaced block's attempt there (A6.7)")
+    if block_log is not None and _log_events(block_log, schedule, evidence) != block_events:
+        # A6.7: the --blocks file is the log's, never a separate claim (a cause relabelled there would move a block
+        # in or out of the infrastructure rate, or make it look replaceable).
+        raise ContractError("the block events are not the block log's (stage1_dispatch.py block-events)")
     for original in replacement:
-        if block_out[original] not in ("infrastructure_invalid", "stopped", "not_run"):
-            raise ContractError(f"block {original} was replaced but was not infrastructure-invalid or stopped "
-                                f"(no rerun for wrong code or agent failure)")
-        # A6 ("Adopt consensus"): eligibility is derived, never supplied. Only a block cancelled (or kept from
-        # starting) by an external outage whose evidence verifies is replaceable: not a usage or rate limit, an
-        # interruption, a sandbox failure, a STOP cut, or an outage without two matching sources.
-        event = block_events.get(original) or {}
-        try:
-            outage_evidence.verify(evidence.get(original), original, event.get("cause"))
-        except outage_evidence.EvidenceError as exc:
-            raise ContractError(f"block {original} was replaced but is not replacement-eligible: {exc}")
-        cited = evidence[original].get("run_id")
-        if cited is not None and cited not in [m["run_id"] for m in blocks[original]]:
-            raise ContractError(f"block {original} was replaced but is not replacement-eligible: the evidence cites a "
-                                "run that is not the block's")
+        # A6 ("Adopt consensus"): eligibility is derived, never supplied. _log_events verified the evidence against
+        # the block attempt in the log (an external outage, its window, its cited run one of the block's).
+        # A6.7 (finding 2c): the cited run's own record must show the error: a CLI error is the provider error
+        # run_status.py records when the session ends on one; any cited run is infrastructure, never clean or valid.
+        record = evidence[original]
+        cited = record["run_id"]
+        if cited is None:
+            continue  # a block that never started (outage_evidence.verify: a GitHub outage before any run)
+        before = attempt_out[cited]["outcome_before_block_rule"]
+        expected = ("infrastructure", "provider_error") if record["run_error"]["source"] == "cli" \
+            else ("infrastructure", before["cause"])
+        if (before["class"], before["cause"]) != expected:
+            raise ContractError(f"block {original} was replaced but is not replacement-eligible: its cited run "
+                                f"{cited} is recorded as {before['class']}/{before['cause']}, not the run's own "
+                                "outage error")
 
     slots = []
     for block, members in blocks.items():
@@ -715,6 +745,8 @@ def main(argv=None):
     p.add_argument("--sandbox-reviews", help="recorded reviews of sandbox failures, keyed by run_id (decision 7)")
     p.add_argument("--outage-evidence", help="outage evidence records keyed by replaced block (A6); a replacement "
                                              "without verified evidence is refused")
+    p.add_argument("--block-log", help="the final block log (A6.7): required for a Stage 1 schedule; the block events "
+                                       "must be the log's, and replacements are verified against it")
     args = p.parse_args(argv)
     try:
         loaded = []
@@ -724,7 +756,12 @@ def main(argv=None):
                 continue
             with open(path, encoding="utf-8") as h:
                 loaded.append(json.load(h))
-        result = resolve(*loaded)
+        log = None if args.block_log is None else schedule_py.load_block_log(args.block_log)
+        if args.block_log is not None and log is None:
+            raise ContractError("no block log at --block-log")
+        if isinstance(loaded[0], dict) and loaded[0].get("kind") == schedule_py.STAGE1_KIND and log is None:
+            raise ContractError("a Stage 1 schedule is resolved with its final block log (--block-log, A6.7)")
+        result = resolve(*loaded, block_log=log)
     except (OSError, ValueError) as exc:
         print(f"[stage1] refused: {exc}", file=sys.stderr)
         return 2

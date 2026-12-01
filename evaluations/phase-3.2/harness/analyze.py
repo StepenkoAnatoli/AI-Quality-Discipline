@@ -424,6 +424,19 @@ def _stage1_log_cancelled(schedule, captures, block_log, outage_evidence=None):
         states = schedule_py.final_block_states(block_log, schedule, outage_evidence)
     except schedule_py.BlockLogError as exc:
         raise AnalysisError(f"block log: {exc}")
+    for block in sorted(block_log["replaced"]):
+        # A6.7 (the independent review of 977bf6e, finding 2c): the cited run's own record shows its error. A CLI
+        # error is the provider error run_status.py records when a session ends on one; any cited run is
+        # infrastructure (stage1_infrastructure_cause), never a valid run.
+        record = outage_evidence[block]
+        cited = record["run_id"]
+        if cited is None:
+            continue  # a block that never started: outage_evidence.verify allows only a GitHub outage there
+        path = os.path.join(captures, cited, "run-status.json")
+        cause = stage1_infrastructure_cause(_read_status(path, cited)[0] if os.path.exists(path) else None)
+        if cause is None or (record["run_error"]["source"] == "cli" and cause != "provider_error"):
+            raise AnalysisError(f"block {block} was replaced, but its cited run {cited} is recorded as "
+                                f"{cause or 'valid'}, not the run's own outage error")
     out = {}
     for block, (state, cause) in states.items():
         if state == "not_started":

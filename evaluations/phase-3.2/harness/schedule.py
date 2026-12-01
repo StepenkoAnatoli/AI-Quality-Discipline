@@ -589,11 +589,11 @@ def replace_block_verified(schedule, block, reason, log, evidence):
     never supplied: a reason, an operator's note or a cleared STOP grants nothing."""
     if not isinstance(log, dict) or log.get("seed") != schedule.get("seed"):
         raise ValueError("the block log is not this schedule's")
-    state, cause = log["state"].get(block, (None, None))
+    state, _ = log["state"].get(block, (None, None))
     if state not in ("cancelled", "not_started"):
         raise ValueError(f"block {block} is {state or 'not closed'} in the block log: not replaceable")
     try:
-        outage_evidence.verify(evidence, block, cause)
+        outage_evidence.verify(evidence, block, block_attempt(log, block))
     except outage_evidence.EvidenceError as exc:
         raise ValueError(f"block {block} is not replacement-eligible: {exc}") from None
     problem = evidence_run_problem(evidence, block, schedule)
@@ -667,8 +667,11 @@ INTERRUPTION_CAUSES = ("operator_cancel", "timeout", "runner_loss", "unknown_err
 BLOCK_CANCEL_CAUSES = (OUTAGE_CAUSE,) + RESOURCE_CAUSES + ("sandbox_failure",) + INTERRUPTION_CAUSES
 # Why the stage stopped. A STOP holds every later block until a stop_cleared entry with a note (the review; for a
 # resource constraint, the cool-down). Since A6 every cancellation comes with a STOP, logged before it.
-STOP_CAUSES = BLOCK_CANCEL_CAUSES + ("isolation_failure", "auth_blocked", "launcher_refused", "launcher_error",
-                                     "operator")
+# A6.7 (the independent review of 977bf6e, finding 3): a block open under a STOP closes as `cancelled` with the
+# STOP's own cause (a block cause), or as `stopped` only under a launcher or operator STOP (never under a block cause,
+# which would move the block out of the infrastructure rate).
+LAUNCHER_STOP_CAUSES = ("isolation_failure", "auth_blocked", "launcher_refused", "launcher_error", "operator")
+STOP_CAUSES = BLOCK_CANCEL_CAUSES + LAUNCHER_STOP_CAUSES
 CLOSED_STATES = ("cancelled", "stopped", "not_started")
 MAX_REPLACEMENTS = 2  # owner decision 2026-12-01 ("2 per stage"): at most 2 replacement blocks, one per original
 _COOL_DOWN = re.compile(r"cool-down until ([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)")
@@ -788,14 +791,18 @@ def parse_block_log(data):
 
     Rules: the first entry, and only it, is `opened`. A block is started at most once, only while no STOP is in force
     and no other block is open, and a replacement (Bnn-R) only after `replaced Bnn`. Only a started block is completed,
-    cancelled (a D4 cause) or stopped (STOP in force). A block that never started may be logged not_started (an
-    infrastructure cause, or `stop` while a STOP is in force). Only an original block that was cancelled, stopped or
-    not started is replaced, once. A STOP is set by `stop` and lifted only by `stop_cleared` with a note."""
+    cancelled or stopped. A6.7 (the independent review of 977bf6e): `cancelled` only under the STOP with its own cause;
+    `stopped` only under a launcher or operator STOP (LAUNCHER_STOP_CAUSES); a block that never started is logged
+    not_started (a block cause other than sandbox_failure, never while a STOP holds) and the very next entry is the
+    `stop` with that cause. Only an original block closed by an external_outage is replaced, at most twice per stage.
+    A STOP is set by `stop` and lifted only by `stop_cleared` with a note; a resource STOP's note gives a cool-down
+    that ends after the STOP, and the clearing is logged no earlier than its end. The entries' times never go back."""
     if not isinstance(data, (bytes, bytearray)) or not data:
         raise BlockLogError("the block log is empty (it opens with an `opened` entry)")
     if not data.endswith(b"\n"):
         raise BlockLogError("the block log does not end with a newline (a truncated or altered last line)")
-    out = {"entries": [], "seed": None, "state": {}, "replaced": {}, "stop": None, "stop_utc": None, "open": None}
+    out = {"entries": [], "seed": None, "state": {}, "replaced": {}, "stop": None, "stop_utc": None, "open": None,
+           "pending": None}
     offset = 0
     for seq, raw in enumerate(data[:-1].split(b"\n"), start=1):
         line = raw + b"\n"
@@ -806,6 +813,9 @@ def parse_block_log(data):
         problem = _log_entry_problem(entry, seq, hashlib.sha256(data[:offset]).hexdigest())
         if problem is None and block_log_line(entry) != line:
             problem = "not in the canonical form (sorted keys, no spaces)"
+        if problem is None and out["entries"] and entry["utc"] < out["entries"][-1]["utc"]:
+            # A6.7 (finding 5): the log's times never go back, so a STOP cannot be backdated before its cool-down.
+            problem = "utc is earlier than the entry before it (the log's times never go back)"
         if problem is None:
             problem = _replay(out, entry, seq)
         if problem is not None:
@@ -830,6 +840,12 @@ def _replay(out, entry, seq):
     if event == "opened":
         out["seed"] = _LOG_SEED.fullmatch(entry["note"]).group(1)
         return None
+    if out["pending"] is not None:
+        # A6.7 (finding 4): a not_started entry raises the stage STOP with its own cause, on the very next line.
+        held, why = out["pending"]
+        if event != "stop" or cause != why:
+            return f"block {held} was logged not_started ({why}): the next entry is `stop` with that cause"
+        out["pending"] = None
     if event == "stop":
         if out["stop"] is not None:
             return "a STOP is already in force"
@@ -843,18 +859,22 @@ def _replay(out, entry, seq):
         if out["stop"] in RESOURCE_CAUSES:
             # A6: a resource constraint pauses the stage; its clearing note records the cool-down, which ends no
             # earlier than the STOP itself.
+            # A6.7 (finding 5): the cool-down ends after the STOP, and the clearing is logged no earlier than its end
+            # (with the log's times never going back, no block starts inside it).
             match = _COOL_DOWN.search(entry["note"])
-            if not match or not _real_utc(match.group(1)) or match.group(1) < out["stop_utc"]:
-                return ("a resource STOP is cleared only with a note `cool-down until YYYY-MM-DDTHH:MM:SSZ`, no "
-                        "earlier than the STOP")
+            if not match or not _real_utc(match.group(1)) or match.group(1) <= out["stop_utc"] \
+                    or entry["utc"] < match.group(1):
+                return ("a resource STOP is cleared only with a note `cool-down until YYYY-MM-DDTHH:MM:SSZ`, later "
+                        "than the STOP, and no earlier than that time")
         out["stop"] = None
         return None
     state = out["state"].get(block, (None, None))[0]
-    if event == "cancelled" and out["stop"] is None:
+    if event == "cancelled" and out["stop"] != cause:
         # A6 (owner decision: "Any interruption STOPs the stage"), and decision 7 before it: every cancellation comes
         # with the stage STOP, logged BEFORE the block entry; a log that lost the STOP line is refused rather than read
-        # as "no STOP" (the review of 835fc62, 1).
-        return f"block {block}: a cancellation needs the stage STOP logged before it"
+        # as "no STOP" (the review of 835fc62, 1). A6.7 (finding 3): with the STOP's own cause, so a limit is never
+        # relabelled as an outage, nor an operator STOP's block as a limit cleared without its cool-down.
+        return f"block {block}: a cancellation ({cause}) needs the stage STOP with that cause logged before it"
     if event == "started":
         if state is not None:
             return f"block {block} was already {state}: a block attempt starts once (no replay)"
@@ -868,8 +888,9 @@ def _replay(out, entry, seq):
     elif event in ("completed", "cancelled", "stopped"):
         if state != "started":
             return f"block {block} is {state or 'not started'}: only a started block is {event}"
-        if event == "stopped" and out["stop"] is None:
-            return f"block {block} is logged as cut by STOP, but no STOP is in force"
+        if event == "stopped" and out["stop"] not in LAUNCHER_STOP_CAUSES:
+            return (f"block {block} is logged as cut by STOP, but no launcher or operator STOP is in force (under a "
+                    "block cause the block is cancelled with it)")
         if out["stop"] is not None and event == "completed":
             # A STOP cuts the open block: it is never `completed` after the STOP, which would let a block count past
             # it (GPT review round 1 of 02c8ac8, finding 2; since A6 every cancellation needs the STOP).
@@ -886,6 +907,7 @@ def _replay(out, entry, seq):
             return f"block {block}: no not_started entry while a STOP ({out['stop']}) is in force"
         if block.endswith(REPLACEMENT_SUFFIX) and block[:-len(REPLACEMENT_SUFFIX)] not in out["replaced"]:
             return f"replacement block {block} exists only after `replaced {block[:-len(REPLACEMENT_SUFFIX)]}`"
+        out["pending"] = (block, cause)
     elif event == "replaced":
         if block.endswith(REPLACEMENT_SUFFIX):
             return f"block {block} is a replacement; a replacement is never itself replaced"
@@ -927,7 +949,7 @@ def blocks_held_back(log, blocks):
     if log is None:
         return set()
     held = {b for b in blocks if log["state"].get(b, (None,))[0] in CLOSED_STATES}
-    if log["stop"] is not None:
+    if log["stop"] is not None or log["pending"] is not None:
         held |= {b for b in blocks if b not in log["state"]}
     return held
 
@@ -1017,6 +1039,26 @@ def check_dispatch_log(sub, dispatch_log, final_log, final):
     return log
 
 
+def block_attempt(log, block):
+    """The attempt of `block` as the block log records it, which its outage evidence is bound to (A6.7, the
+    independent review of 977bf6e, finding 2): {"state", "cause", "start_utc", "end_utc"}. A block that started runs
+    from its `started` entry to its closing entry; a block logged not_started, from the entry before that one (the
+    moment it became due) to the not_started entry. Times are None for a block in any other state."""
+    state, cause = log["state"].get(block, (None, None))
+    out = {"state": state, "cause": cause, "start_utc": None, "end_utc": None}
+    entries = log["entries"]
+    for i, entry in enumerate(entries):
+        if entry["block"] != block:
+            continue
+        if entry["event"] == "started":
+            out["start_utc"] = entry["utc"]
+        elif entry["event"] == state and state in ("cancelled", "not_started"):
+            out["end_utc"] = entry["utc"]
+            if state == "not_started":
+                out["start_utc"] = entries[i - 1]["utc"]
+    return out
+
+
 def evidence_run_problem(record, block, schedule):
     """The cited run of an outage evidence record must be a run of the replaced block (or null, for a GitHub outage
     before any run, which outage_evidence.verify checks). None when it is; a reason otherwise."""
@@ -1033,9 +1075,8 @@ def verify_replacements(log, evidence, schedule=None):
     when the schedule is given. A6."""
     evidence = evidence if isinstance(evidence, dict) else {}
     for block in sorted(log["replaced"]):
-        _, cause = log["state"].get(block, (None, None))
         try:
-            outage_evidence.verify(evidence.get(block), block, cause)
+            outage_evidence.verify(evidence.get(block), block, block_attempt(log, block))
         except outage_evidence.EvidenceError as exc:
             raise BlockLogError(f"block {block} was replaced but is not replacement-eligible: {exc}") from None
         problem = evidence_run_problem(evidence[block], block, schedule) if schedule is not None else None
@@ -1053,6 +1094,9 @@ def final_block_states(log, schedule, evidence=None):
     verify_replacements(log, evidence, schedule)
     if log["open"] is not None:
         raise BlockLogError(f"block {log['open']} is still open: the stage is not finished")
+    if log["pending"] is not None:
+        raise BlockLogError(f"block {log['pending'][0]} was logged not_started, but its STOP line is missing: the "
+                            "stage is not finished")
     out = {}
     for run in sorted(schedule["runs"], key=lambda r: r["order"]):
         block = run["block"]
