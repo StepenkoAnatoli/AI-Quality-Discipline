@@ -104,6 +104,14 @@ and kind; the original block attempt is listed as set_aside and never counts,
 even a run that finished (STAGE1-RECORD.md section 3, rules 1 and 3). Whether a
 replacement was allowed is the Stage 1 resolver's check (the block log). Each
 Stage 1 slot also carries its kind. Every other schedule is read as before.
+Block rule (STAGE1-RECORD.md section 3, rule 1; section 9, A3.6): when one run of
+the block attempt that resolves a slot failed on infrastructure, as far as
+run-status.json shows it (stage1_infrastructure_cause: no run-status.json, or an
+invalid run without the scope reason, exactly as stage1_record.run_cause classes
+it), every other run of that block attempt is set aside too, status "invalid",
+even a valid one. The resolver's other infrastructure causes (a sandbox failure
+from the placeholders, an arm mismatch, a block-level cancellation in the block
+log) are not in run-status.json and are not applied here.
 """
 import argparse
 import itertools
@@ -125,6 +133,9 @@ CHECK_OUTCOMES = ("pass", "fail", "error", "timeout", "memory_limit")
 REVIEW_VERDICTS = ("none", "suspected", "confirmed")
 SLOT_STATUSES = ("valid", "invalid", "excluded", "unresolved", "missing")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
+# stage1_record.PROVIDER_MARK and LAUNCHER_MARK (run_status.py's reasons; a test pins the equality).
+PROVIDER_MARK = "provider/API error"
+LAUNCHER_MARK = "launcher stopped at step"
 
 
 class AnalysisError(Exception):
@@ -342,6 +353,56 @@ def _stage1_twins(schedule):
     return twins
 
 
+def _read_status(path, run_id):
+    """run-status.json, checked as resolve_slots checks it, with its (mode, scope_violation)."""
+    status = _load(path)
+    if not isinstance(status.get("valid"), bool):
+        raise AnalysisError(f"{run_id}: run-status.json has no boolean 'valid'")
+    try:
+        return status, run_status.scope_outcome(status)
+    except ValueError as exc:
+        raise AnalysisError(f"{run_id}: {exc}")
+
+
+def stage1_infrastructure_cause(status):
+    """The cause stage1_record.run_cause classes as infrastructure, as far as run-status.json shows it, or None.
+
+    None (no run-status.json) is `no_record`. An invalid run is infrastructure unless the scope reason is among its
+    reasons (an agent failure, or unattributed with other reasons, there): `provider_error`, `launcher_stopped` or
+    `run_invalid`. A valid run is not, here: the resolver's other infrastructure causes (`sandbox_failure` from the
+    placeholders, `arm_mismatch` from the results record) and the block log's are not in run-status.json."""
+    if status is None:
+        return "no_record"
+    if status.get("valid") is not False:
+        return None
+    reasons = status.get("invalid_reasons")
+    if not isinstance(reasons, list) or not all(isinstance(x, str) for x in reasons):
+        return None  # record_malformed there: unattributed, never infrastructure
+    if run_status.SCOPE_REASON in reasons:
+        return None
+    if any(PROVIDER_MARK in x for x in reasons):
+        return "provider_error"
+    if any(LAUNCHER_MARK in x for x in reasons):
+        return "launcher_stopped"
+    return "run_invalid"
+
+
+def _stage1_block_infrastructure(schedule, captures):
+    """{block: (cause, run_id)} for each Stage 1 block attempt (an original block or its replacement) that one of its
+    runs makes infrastructure-invalid (stage1_infrastructure_cause). STAGE1-RECORD.md section 3, rule 1: both runs
+    of that block attempt are set aside, even one that finished, as the resolver does."""
+    out = {}
+    for run in sorted(schedule["runs"], key=lambda r: r["order"]):
+        if run["block"] in out:
+            continue
+        path = os.path.join(captures, run["run_id"], "run-status.json")
+        status = _read_status(path, run["run_id"])[0] if os.path.exists(path) else None
+        cause = stage1_infrastructure_cause(status)
+        if cause is not None:
+            out[run["block"]] = (cause, run["run_id"])
+    return out
+
+
 def resolve_slots(schedule, captures, scores_dir):
     """Return (rows, problems): rows are the valid slots; problems every other slot, with its status."""
     runs = schedule.get("runs") or []
@@ -353,6 +414,7 @@ def resolve_slots(schedule, captures, scores_dir):
     stage1 = schedule.get("kind") == schedule_py.STAGE1_KIND
     twins = _stage1_twins(schedule) if stage1 else {}
     _check_no_strays(runs, captures, scores_dir)
+    block_infra = _stage1_block_infrastructure(schedule, captures) if stage1 else {}
     slots = {}
     for run in sorted(runs, key=lambda r: r["order"]):
         slots.setdefault(twins.get(run["run_id"], run.get("replaces_slot", run["run_id"])), []).append(run)
@@ -377,13 +439,7 @@ def resolve_slots(schedule, captures, scores_dir):
             status_path = os.path.join(captures, run["run_id"], "run-status.json")
             if not os.path.exists(status_path):
                 continue
-            status = _load(status_path)
-            if not isinstance(status.get("valid"), bool):
-                raise AnalysisError(f"{run['run_id']}: run-status.json has no boolean 'valid'")
-            try:
-                mode, scope = run_status.scope_outcome(status)
-            except ValueError as exc:
-                raise AnalysisError(f"{run['run_id']}: {exc}")
+            status, (mode, scope) = _read_status(status_path, run["run_id"])
             modes.setdefault(mode, run["run_id"])
             if len(modes) > 1:
                 raise AnalysisError(f"{run['run_id']}: run-status.json validity modes {sorted(map(str, modes))} are "
@@ -405,6 +461,13 @@ def resolve_slots(schedule, captures, scores_dir):
             continue
         run, status = valid_attempts[0]
         where = run["run_id"]
+        if run["block"] in block_infra:
+            # H3 (the independent review of 7dfde08, finding 1): another run of this block attempt failed on
+            # infrastructure, so this valid run is set aside with it (STAGE1-RECORD.md section 3, rule 1).
+            cause, other = block_infra[run["block"]]
+            problems.append(dict(label, run_id=run["run_id"], status="invalid",
+                                 problem=f"block attempt invalidated: {cause} of {other}"))
+            continue
         record_path = os.path.join(captures, run["run_id"], "run-record.json")
         if not os.path.exists(record_path):
             raise AnalysisError(f"{where}: valid run without run-record.json")

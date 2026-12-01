@@ -531,7 +531,7 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 - the record's schema stays `aqd-phase-3.3-stage1-record-v2`, and the results record stays v3: no output field changes.
 
 **A3.1 The sealed Stage 1 schedule is `schedule.py stage1`.**
-- **Input:** the sealed draw (`draw/draw-2026-11-30.json`) and exactly one model. The draw's calibration set must be two tasks per tier; the draw's label and the SHA-256 of its bytes are recorded in `design.draw`, and `check_stage1_against_draw` compares a schedule with a draw.
+- **Input:** the sealed draw (`draw/draw-2026-11-30.json`) and exactly one model. The draw's calibration set must be two tasks per tier; the draw's label and the SHA-256 of its bytes are recorded in `design.draw`. Since A3.6 only the committed sealed draw is accepted (its pinned label, SHA-256 and calibration set); the helper `check_stage1_against_draw` of `7dfde08`, which nothing called, is removed.
 - **Top level:** `schema_version` 1, `kind` `"aqd-phase-3.3-stage1-schedule"`, `seed`, `created_utc`, `design`, `env_for_group`, `runs`, and nothing else.
 - **Runs:** each has exactly `order`, `block`, `model`, `task`, `tier`, `kind`, `repetition`, `group`, `env`, `run_id` and `blind_id`. `block` is a string (`B01`–`B16`), `tier` is the draw's tier, `kind` is `paired` or `calibration`.
 - **The 28-run design** (`DESIGN.md` §6):
@@ -571,13 +571,14 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 - **Replacements:** a replacement run resolves the slot of the original run with the same task, group, repetition and kind. The original attempt is listed as `set_aside` and never counts, even a run that finished (§3 rules 1 and 3).
   - Before A3, analyze.py made each replacement run a slot of its own. In the end-to-end case below that gave 29 valid slots and one missing slot, for 28 scheduled slots.
 - **Each Stage 1 slot** also carries its `kind`.
+- **The block rule** (§3 rule 1; added by A3.6): see A3.6 for when `analyze.py` and this resolver count the same runs.
 
 **Tests:** `live/test_stage1_schedule.py`, 18 cases.
 - **Failing on `31f7f12`:** each fails there, except the Phase 3.2 pin, which passes on both, as a pin should.
 - **What they cover:** the 28-run shape from the real draw, with a throwaway seed; 40 seeds; 30 malformed originals; 10 malformed replacements; the tool's refusals; the command line (`stage1`, `replace-block`, `next`, `get`); and the exact `preflight-cc.sh` snippet.
 - **End to end:** `schedule.py stage1` → store → `results_record.build` → `stage1_inputs.build` → `stage1_record.resolve`, with a paired hard block cancelled by a usage limit after its first run and a calibration block kept from starting by an outage, both replaced.
   - **The resolver:** 28 slots, both replaced slots resolved by their replacements, and the stop rule decided on 8 slots.
-  - **analyze.py, on the same store:** 28 valid slots, whose runs are exactly the resolver's counted resolving attempts; the 3 set-aside originals; and calibration feedback whose hard control successes equal the stop rule's.
+  - **analyze.py, on the same store:** 28 valid slots, whose runs are exactly the resolver's counted resolving attempts; the 3 set-aside originals; and calibration feedback whose hard control successes equal the stop rule's in this case. A3.6 states when that equality holds in general.
 - **The block rules:** one test shows the resolver refuses a replacement of a completed block, and two cover A3.3.
 - **Existing tests:** one changed. `test_h2_the_mode_is_the_harness_constant_and_the_contract_is_v3` now expects contract v4.
 - **Broken on purpose:** 42 of the new rules were broken one at a time in a scratch copy, running `live/test_stage1*.py`. Each break made at least one test fail.
@@ -586,9 +587,55 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
   - overall arm balance (per-task balance at 2 repetitions implies it);
   - a draw re-check in the command line (it compared a schedule with the draw it was just made from).
 
-**Still open:**
+**Still open** (as amended by A3.6):
 - **For H4:**
-  - **The block log:** `analyze.py` has none. A block cancelled and never replaced keeps its finished run in `analyze.py` and sets it aside here, so the two can differ until `analyze.py` reads slots through this resolver (§6), or takes the block log.
+  - **The block log:** `analyze.py` has none. A block cancelled, or cut by STOP, after all its runs have a run-status.json, and never replaced, keeps a valid run in `analyze.py` that is set aside here. A run that never started has no run-status.json, so it already sets its siblings aside in both (A3.6). The two can differ in that case until `analyze.py` reads slots through this resolver (§6), or takes the block log.
+  - **`schedule.py next` and the block log:** `next` skips the runs of a *replaced* block only. A cancelled or STOP-cut block attempt that is not (yet) replaced still has its unstarted runs handed out by `next`. H4's block log must make `next` (or whatever launches the runs) skip every run of a cancelled or stopped block attempt. It must also open the scoring gate for a stopped block that is never replaced, since `score-all.sh` waits until `next` has no run left.
   - **Dispatch:** H4 decides which runs a dispatch's sealed schedule holds, given one environment per block (`G3-GAP-CHECK.md` §6, decision 5). `results_record.py` requires a store's record to list exactly its sealed schedule's runs.
   - **Approval:** the Stage 1 approval listing every run ID.
 - **At the freeze:** the seed procedure.
+
+**A3.6 Fixes from the independent review of 7dfde08 (2026-12-01).** No Stage 1 run exists, so no outcome is known. Each fix has a regression test that failed on `7dfde08`.
+
+1. **`analyze.py` applies the block rule (§3 rule 1) as far as run-status.json shows it.**
+   - **The defect:** a block attempt marked completed (an original block, or a replacement) whose treatment run was invalid for an infrastructure reason, such as a provider error. The resolver sets the whole block attempt aside (`block_invalidated:run_invalid`), but `analyze.py` counted the valid control run. In the reviewer's case the calibration feedback showed 7 of 8 hard control successes, while the stop rule had 6 and one slot not counted, so it was undecided.
+   - **The fix:** for a Stage 1 schedule, `analyze.stage1_infrastructure_cause` classes each run of a block attempt as `stage1_record.run_cause` does, on what run-status.json shows:
+     - no run-status.json is `no_record`;
+     - an invalid run is `provider_error`, `launcher_stopped` or `run_invalid`, with the resolver's own marks (a test pins them equal);
+     - an invalid run with the scope reason is not infrastructure. With other reasons it is unattributed in both. Alone, under the mode, it contradicts the mode: `analyze.py` and `stage1_inputs.py` refuse it, and the resolver leaves it unattributed (A2.5).
+     - a valid run is not infrastructure here.
+   - **When one run is,** every other run of that block attempt is set aside, even a valid one. Its slot is `invalid`, with problem `block attempt invalidated: <cause> of <run_id>`. It is not counted in the effects, the difficulty analysis or the calibration feedback, which carries it as a non-valid control slot. That is what the resolver does.
+   - **When `analyze.py` and this resolver agree:** they count the same runs, and the feedback's hard control successes and non-valid hard control slots equal the stop rule's `successes` and `not_counted`, when every infrastructure cause of the block attempts is visible in run-status.json. That is a missing record or an invalid run.
+   - **When they can differ:** the resolver also uses three things that run-status.json does not show:
+     - a sandbox failure from the placeholders (decision 7, A1.3);
+     - an arm mismatch from the results record (`arm_matches`, a control that loaded the skill);
+     - a block-level cause in the block log (a cancelled or stopped block whose runs all have records).
+
+     With any of these the two can differ, until `analyze.py` reads slots through this resolver (§6, H4). The stop rule is the resolver's.
+2. **The sealed draw is checked, not only recorded.**
+   - **The defect:** `design.draw` was recorded but checked against nothing: `check_stage1_against_draw` had no caller, and `validate` rebuilt the schedule from its own `design.tiers`. A schedule built consistently from an edited draw passed `validate` and the native preflight, for example with an easy task labelled hard.
+   - **The fix, one authoritative place:** `schedule.py` pins the committed draw: `SEALED_DRAW` (its label and SHA-256 `78071b4a…`) and `SEALED_CALIBRATION_TIERS` (E5, E9 easy; M4, M10 medium; H1, H6 hard). A test pins both to the committed file.
+     - `validate_stage1` requires `design.draw` to equal `SEALED_DRAW` and `design.tiers` to equal `SEALED_CALIBRATION_TIERS`. The native preflight calls `validate`, so it applies the same check with no second copy.
+     - `make_stage1_schedule`, and so `schedule.py stage1`, refuses any draw whose label, hash or calibration set differs.
+     - The unused helper is removed.
+   - A new sealed draw would need a reviewed change to these pins.
+3. **A replacement keeps the original's arm order.** Its runs are compared with the original's in `order` sequence, not sorted, so swapping the replacement's two runs is refused (A3.2).
+4. **No trailing newline in identifiers.** The seed, SHA-256, run and blind IDs and block IDs are matched with `fullmatch`. With `$`, `"r-…\n"` validated but could not be launched.
+5. **Recorded as open, no code:** `schedule.py next` still hands out the unstarted runs of a cancelled or STOP-cut block attempt that is not (yet) replaced. That is now an explicit H4 requirement under "Still open" above.
+
+**Tests** (`live/test_stage1_schedule.py`, 22 cases now):
+- **New and changed cases:**
+  - `test_analyze_sets_aside_the_runs_of_a_block_attempt_that_failed_on_infrastructure`, with subtests:
+    - a provider error, a launcher stop and another run-level reason, each in a completed original block and in a replacement block;
+    - a run of a completed block with no run-status.json;
+    - a scope violation alone, and with another reason, where the block stands.
+
+    Each checks that `analyze.py`'s counted runs equal the resolver's, and that the feedback's hard control successes and non-valid slots equal the stop rule's. The first end-to-end case now checks the same.
+  - `test_a_schedule_from_another_draw_is_refused`: another calibration set, moved tiers, and another draw hash, each refused by `validate`. The real draw passes.
+  - The preflight case runs the same forged schedules through the exact `preflight-cc.sh` snippet.
+  - `test_the_pinned_sealed_draw_is_the_committed_file`.
+  - `test_the_marks_are_the_resolvers`.
+  - New subtests in the malformed-schedule cases: the draw hash, a trailing newline in the seed, run ID and blind ID, and a replacement in the other arm order.
+  - `test_the_design_and_the_draw_are_checked_when_the_schedule_is_made` (from `7dfde08`) now expects a refusal for every draw that is not the committed one, where it used the removed helper.
+- **Failing on `7dfde08`:** each new case fails or errors there: 15 failing subtests or cases and 4 errors. The two scope subtests pass there as well: they guard the scope exclusion, and are the ones that catch its mutant.
+- **Broken on purpose:** 14 of the rules added here were broken one at a time, and each made a test fail. Two needed new subtests first: a missing record (`no_record`) and the scope exclusion. The 40 applicable mutants of `7dfde08` are still all caught; its two draw-check mutants target code this fix replaced.

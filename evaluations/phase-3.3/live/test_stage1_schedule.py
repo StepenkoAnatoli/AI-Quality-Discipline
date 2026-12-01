@@ -46,6 +46,17 @@ def stage1(seed=SEED):
     return schedule.make_stage1_schedule(seed, [MODEL], DRAW, DRAW_SHA)
 
 
+def forged_schedules():
+    """Self-consistent Stage 1 schedules made from edited draws: another calibration set (repro_validate.py case 1),
+    tiers moved within the sealed set, and the sealed set under another draw hash."""
+    other = {"E1": "easy", "E2": "easy", "M1": "medium", "M2": "medium", "E3": "hard", "E4": "hard"}
+    moved = dict(CALIBRATION, H1="medium", M4="hard")
+    ref = {"label": DRAW["label"], "sha256": DRAW_SHA}
+    return [schedule._stage1_schedule(SEED, MODEL, other, dict(ref, sha256="ab" * 32)),
+            schedule._stage1_schedule(SEED, MODEL, moved, ref),
+            schedule._stage1_schedule(SEED, MODEL, CALIBRATION, dict(ref, sha256="ab" * 32))]
+
+
 def blocks_of(sched):
     out = {}
     for r in sorted(sched["runs"], key=lambda r: r["order"]):
@@ -84,7 +95,6 @@ class Stage1ScheduleShapeTests(unittest.TestCase):
         # each hard calibration task (4 runs): 28 runs, 8 of them hard control runs for the stop rule.
         s = stage1()
         self.assertEqual(schedule.validate(s), [])
-        self.assertEqual(schedule.check_stage1_against_draw(s, DRAW, DRAW_SHA), [])
         self.assertEqual((s["kind"], s["schema_version"], s["seed"]), (schedule.STAGE1_KIND, 1, SEED))
         self.assertEqual(s["design"]["tiers"], CALIBRATION)
         self.assertEqual(s["design"]["draw"], {"label": DRAW["label"], "sha256": DRAW_SHA})
@@ -134,20 +144,25 @@ class Stage1ScheduleShapeTests(unittest.TestCase):
             schedule.make_stage1_schedule("5EED", [MODEL], DRAW, DRAW_SHA)
         with self.assertRaisesRegex(ValueError, "SHA-256"):
             schedule.make_stage1_schedule(SEED, [MODEL], DRAW, "x")
+        # Only the committed sealed draw (the independent review of 7dfde08, finding 2).
         three_hard = copy.deepcopy(DRAW)
         three_hard["tasks"]["H2"]["set"] = "calibration"
         with self.assertRaisesRegex(ValueError, "hard tier has 3"):
             schedule.make_stage1_schedule(SEED, [MODEL], three_hard, DRAW_SHA)
         with self.assertRaisesRegex(ValueError, "not a sealed draw"):
             schedule.make_stage1_schedule(SEED, [MODEL], dict(DRAW, kind="x"), DRAW_SHA)
-        moved = copy.deepcopy(DRAW)
+        moved = copy.deepcopy(DRAW)  # a consistent draw, but not the sealed one
         moved["tasks"]["H1"]["tier"] = "medium"
         moved["tasks"]["M4"]["tier"] = "hard"
-        s = schedule.make_stage1_schedule(SEED, [MODEL], moved, DRAW_SHA)  # a consistent draw, but not this one
-        self.assertIn("the schedule's calibration tasks or tiers differ from the draw's",
-                      schedule.check_stage1_against_draw(s, DRAW, DRAW_SHA))
-        self.assertIn("the schedule does not record this draw's label and SHA-256",
-                      schedule.check_stage1_against_draw(stage1(), DRAW, "00" * 32))
+        for draw, sha in ((moved, DRAW_SHA), (moved, hashlib.sha256(json.dumps(moved).encode()).hexdigest()),
+                          (DRAW, "00" * 32), (dict(DRAW, label="aqd-phase-3.3-sealed-draw-v2"), DRAW_SHA)):
+            with self.assertRaisesRegex(ValueError, "not the committed sealed draw"):
+                schedule.make_stage1_schedule(SEED, [MODEL], draw, sha)
+
+    def test_the_pinned_sealed_draw_is_the_committed_file(self):
+        self.assertEqual(schedule.SEALED_DRAW, {"label": DRAW["label"], "sha256": DRAW_SHA})
+        self.assertEqual(schedule.SEALED_CALIBRATION_TIERS, CALIBRATION)
+        self.assertEqual(DRAW_SHA, "78071b4a817cd8518780bfeff9f4cbfee41703d10c3a506c22cd1dea2da6f43b")
 
     def test_phase_32_schedules_are_unchanged(self):
         # The committed probe, SMOKE and pilot schedules regenerate byte for byte from their recorded design.
@@ -261,7 +276,13 @@ class Stage1ValidationTests(unittest.TestCase):
             (lambda x: x["design"].update(repetitions=3), "design repetitions is not 2"),
             (lambda x: x["design"]["calibration_control_runs"].update(H1=1), "two per hard calibration task"),
             (lambda x: x["design"].update(counterbalanced=False), "is counterbalanced"),
-            (lambda x: x["design"].update(draw={"label": "x"}), "design draw must be"),
+            (lambda x: x["design"].update(draw={"label": "x"}), "design draw is not the committed"),
+            (lambda x: x["design"]["draw"].update(sha256="00" * 32), "design draw is not the committed"),
+            (lambda x: x.update(seed=x["seed"] + "\n"), "not lowercase hex"),
+            (lambda x: runs_of(x, paired)[0].update(run_id=runs_of(x, paired)[0]["run_id"] + "\n"),
+             "run_id must be"),
+            (lambda x: runs_of(x, paired)[0].update(blind_id=runs_of(x, paired)[0]["blind_id"] + "\n"),
+             "run_id must be"),
             (lambda x: x["design"]["tiers"].update(H1="medium"), "tier has"),
             (lambda x: x.update(seed="0f" * 16), "not what the recorded seed gives"),
             (lambda x: x.update(seed="XYZ"), "not lowercase hex"),
@@ -273,6 +294,15 @@ class Stage1ValidationTests(unittest.TestCase):
         for mutate, expected in cases:
             with self.subTest(expected=expected):
                 self.refused(mutate, expected, s)
+
+    def test_a_schedule_from_another_draw_is_refused(self):
+        # The independent review of 7dfde08, finding 2 (repro_validate.py case 1): a schedule built, consistently,
+        # from an edited draw must not pass because it is self-consistent.
+        for schedule_ in forged_schedules():
+            with self.subTest(tiers=schedule_["design"]["tiers"], draw=schedule_["design"]["draw"]["sha256"][:8]):
+                problems = schedule.validate(schedule_)
+                self.assertTrue(any("committed sealed draw" in p for p in problems), problems)
+        self.assertEqual(schedule.validate(stage1()), [])
 
     def test_a_reordered_but_balanced_schedule_is_not_the_seeds(self):
         # Swapping two whole blocks keeps every structural rule; only the rebuild from the seed sees it.
@@ -379,6 +409,10 @@ class Stage1ReplacementTests(unittest.TestCase):
             for i, r in enumerate(members(x, repl), start=1):
                 r["order"] = i
 
+        def swap_arms(x):  # the replacement's two runs in the other arm order
+            a, b = members(x, repl)
+            a["order"], b["order"] = b["order"], a["order"]
+
         cases = [
             (other_slots, "does not have the same slots"),
             (second, "must be named"),
@@ -391,6 +425,8 @@ class Stage1ReplacementTests(unittest.TestCase):
             (lambda x: members(x, repl)[0].update(env="env-b" if members(x, repl)[0]["env"] == "env-a" else "env-a"),
              "env does not match"),
             (before, "replacement block is ordered before"),
+            (swap_arms, "does not have the same slots"),
+            (lambda x: members(x, repl)[0].update(run_id=members(x, repl)[0]["run_id"] + "\n"), "run_id must be"),
         ]
         for mutate, expected in cases:
             with self.subTest(expected=expected):
@@ -510,6 +546,10 @@ class NativePreflightTests(unittest.TestCase):
             proc = self.preflight(x)
             self.assertEqual(proc.returncode, 1)
             self.assertIn("preflight-cc: schedule:", proc.stderr)
+        for forged in forged_schedules():  # the independent review of 7dfde08, finding 2
+            proc = self.preflight(forged)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("committed sealed draw", proc.stderr)
         with open(os.path.join(LIVE, "pilot-schedule.json"), encoding="utf-8") as h:
             pilot = json.load(h)
         self.assertEqual(self.preflight(pilot).returncode, 0)
@@ -581,6 +621,7 @@ class Stage1EndToEndTests(unittest.TestCase):
         self.assertEqual((len(rows), problems), (28, []))
         self.assertEqual(sorted(r["run_id"] for r in rows),
                          sorted(x["resolving_attempt"] for x in slots if x["counted"]))
+        self.assert_analyze_agrees(rec)
         aside = sorted(a for r in rows for a in r.get("set_aside", []))
         self.assertEqual(aside, sorted(r["run_id"] for r in self.cut_runs + self.lost_runs))
         self.assertEqual(sorted(r["kind"] for r in rows).count("calibration"), 4)
@@ -598,6 +639,93 @@ class Stage1EndToEndTests(unittest.TestCase):
             n = report["primary"]["fully_correct"][MODEL]["by_task"][task]
             self.assertEqual((n["control"]["n"], n["treatment"]["n"]),
                              (4 if CALIBRATION[task] == "hard" else 2, 2))
+
+    def assert_analyze_agrees(self, rec):
+        """analyze.py's counted slots and calibration feedback equal the resolver's counted slots and stop rule."""
+        rows, problems = analyze.resolve_slots(self.sched, os.path.join(self.store.root, "captures"), self.scores)
+        self.assertEqual(sorted(r["run_id"] for r in rows),
+                         sorted(x["resolving_attempt"] for x in rec["slots"] if x["counted"]))
+        self.assertEqual(len(rows) + len(problems), len(rec["slots"]))
+        plan = {"plan": {}, "rubric_sha256": "00" * 32,
+                "tasks": {t: {"tier": tier, "set": "calibration", "provenance": "prospective"}
+                          for t, tier in CALIBRATION.items()}}
+        feedback = analyze.calibration_feedback(rows, problems, plan)["by_model"][MODEL]
+        stop = rec["summary"]["hard_control_stop_rule"]
+        self.assertEqual(sum(feedback[t]["control_successes"] for t in HARD), stop["successes"])
+        self.assertEqual(sum(feedback[t]["control_nonvalid_slots"] for t in HARD), stop["not_counted"])
+        return rows, problems, stop
+
+    def test_analyze_sets_aside_the_runs_of_a_block_attempt_that_failed_on_infrastructure(self):
+        # The independent review of 7dfde08, finding 1 (repro_disagree.py, repro_disagree2.py): a completed block
+        # whose treatment run is invalid for an infrastructure reason, and a replacement block whose treatment run
+        # is. The resolver sets the whole block attempt aside (rule 1); so must analyze.py, or its calibration
+        # feedback shows a control success the stop rule does not count.
+        blocks = blocks_of(self.sched)
+        done = next(b for b, ms in blocks.items() if ms[0]["kind"] == "paired" and ms[0]["tier"] == "hard"
+                    and b != self.cut)
+        repl = blocks[self.cut + "-R"]
+        wrong = next(r for r in self.sched["runs"] if r["kind"] == "calibration" and "replaces_block" not in r
+                     and r["block"] != self.lost)
+        self.store.native(wrong, fraction=0.5)
+        cases = {
+            "provider error": {"valid": False, "invalid_reasons": [
+                "session ended with a provider/API error (infrastructure failure; see export-checks.json errors)"]},
+            "launcher stopped": {"valid": False, "invalid_reasons": ["launcher stopped at step 'run'"]},
+            "other run-level": {"valid": False, "invalid_reasons": ["provider error: HTTP 529 overloaded"]},
+        }
+        expected_cause = {"provider error": "provider_error", "launcher stopped": "launcher_stopped",
+                          "other run-level": "run_invalid"}
+        for name, status in cases.items():
+            for block in (blocks[done], repl):
+                with self.subTest(case=name, block=block[0]["block"]):
+                    for r in self.sched["runs"]:  # reset every recorded run
+                        if r["run_id"] not in [x["run_id"] for x in self.cut_runs[1:] + self.lost_runs]:
+                            self.store.native(r, fraction=0.5 if r is wrong else 1.0)
+                    treatment = next(r for r in block if r["group"] == "treatment")
+                    control = next(r for r in block if r["group"] == "control")
+                    self.store.native(treatment, status=status)
+                    rec = self.record()
+                    self.assertEqual(rec["blocks"][block[0]["block"]], "infrastructure_invalid")
+                    slot = next(x for x in rec["slots"] if x["resolving_attempt"] == control["run_id"])
+                    self.assertEqual((slot["counted"], slot["cause"]),
+                                     (False, "block_invalidated:" + expected_cause[name]))
+                    rows, problems, stop = self.assert_analyze_agrees(rec)
+                    self.assertEqual((stop["successes"], stop["not_counted"], stop["decided"]), (6, 1, False))
+                    item = next(p for p in problems if p.get("run_id") == control["run_id"])
+                    self.assertEqual((item["status"], item["problem"]), (
+                        "invalid", f"block attempt invalidated: {expected_cause[name]} of {treatment['run_id']}"))
+        treatment = next(r for r in blocks[done] if r["group"] == "treatment")
+        control = next(r for r in blocks[done] if r["group"] == "control")
+
+        def reset():
+            for r in self.sched["runs"]:
+                if r["run_id"] not in [x["run_id"] for x in self.cut_runs[1:] + self.lost_runs]:
+                    self.store.native(r, fraction=0.5 if r is wrong else 1.0)
+        # A run of a completed block without run-status.json is `no_record` there: its sibling is set aside too.
+        reset()
+        os.remove(os.path.join(self.store.cap(treatment), "run-status.json"))
+        rec = self.record()
+        self.assertEqual(next(x for x in rec["slots"] if x["resolving_attempt"] == control["run_id"])["cause"],
+                         "block_invalidated:no_record")
+        rows, problems, stop = self.assert_analyze_agrees(rec)
+        self.assertEqual(next(p for p in problems if p.get("run_id") == control["run_id"])["problem"],
+                         f"block attempt invalidated: no_record of {treatment['run_id']}")
+        # A scope violation is the agent's outcome, never infrastructure: alone (a valid run under the mode) or with
+        # another reason (unattributed there), the block stands in both and its control run counts.
+        scope = "immutable files changed or missing"
+        for status in ({"scope_violation": True, "outcome_reasons": [scope]},
+                       {"valid": False, "invalid_reasons": [scope, "model did not match"], "scope_violation": True}):
+            with self.subTest(scope_status=status):
+                reset()
+                self.store.native(treatment, status=status)
+                rec = self.record()
+                self.assertEqual(rec["blocks"][done], "resolved")
+                rows, _, stop = self.assert_analyze_agrees(rec)
+                self.assertEqual((stop["successes"], stop["not_counted"]), (7, 0))
+                self.assertIn(control["run_id"], [r["run_id"] for r in rows])
+
+    def test_the_marks_are_the_resolvers(self):
+        self.assertEqual((analyze.PROVIDER_MARK, analyze.LAUNCHER_MARK), (s1.PROVIDER_MARK, s1.LAUNCHER_MARK))
 
     def test_a_replacement_of_a_completed_block_is_refused(self):
         events = dict(self.events, **{self.cut: {"state": "completed"}})

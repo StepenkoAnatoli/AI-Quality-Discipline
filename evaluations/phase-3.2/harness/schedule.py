@@ -45,6 +45,9 @@ model, and nothing else; `create` and every Phase 3.2 schedule are unchanged.
   * Every run has order, block ("B01".."B16", a string), model, task, tier
     (from the draw), kind, repetition, group, env, run_id and blind_id. The
     design records the draw's label and SHA-256, the tiers and the counts.
+  * Only the committed sealed draw: its label, SHA-256 and calibration set are
+    pinned (SEALED_DRAW, SEALED_CALIBRATION_TIERS), and both `stage1` and
+    validate() refuse a schedule of any other draw or calibration set.
   * The seed is handled as in `create` (given or CSPRNG, recorded); how the
     freeze derives it is decided separately. validate() rebuilds the original
     blocks from the recorded seed and design and refuses any difference.
@@ -253,11 +256,18 @@ STAGE1_RUN_KEYS = ("order", "block", "model", "task", "tier", "kind", "repetitio
                    "blind_id")
 STAGE1_REPLACEMENT_KEYS = STAGE1_RUN_KEYS + ("replaces_block", "replacement_reason")
 REPLACEMENT_SUFFIX = "-R"
-_SEED = re.compile(r"^[0-9a-f]+$")
-_SHA256 = re.compile(r"^[0-9a-f]{64}$")
-_RUN_ID = re.compile(r"^r-[0-9a-f]{10}$")
-_BLIND_ID = re.compile(r"^b-[0-9a-f]{8}$")
-_BLOCK = re.compile(r"^B[0-9]{2}$")
+# The committed sealed draw, evaluations/phase-3.3/draw/draw-2026-11-30.json (G3-GAP-CHECK.md section 8): a Stage 1
+# schedule is made from it and from nothing else. A test pins these values to the committed file; validate() and so
+# the native preflight check every Stage 1 schedule against them (the independent review of 7dfde08, finding 2).
+SEALED_DRAW = {"label": "aqd-phase-3.3-sealed-draw-v1",
+               "sha256": "78071b4a817cd8518780bfeff9f4cbfee41703d10c3a506c22cd1dea2da6f43b"}
+SEALED_CALIBRATION_TIERS = {"E5": "easy", "E9": "easy", "M10": "medium", "M4": "medium", "H1": "hard", "H6": "hard"}
+# Used with fullmatch only: "$" also accepts a trailing newline (the independent review of 7dfde08, finding 4).
+_SEED = re.compile(r"[0-9a-f]+")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_RUN_ID = re.compile(r"r-[0-9a-f]{10}")
+_BLIND_ID = re.compile(r"b-[0-9a-f]{8}")
+_BLOCK = re.compile(r"B[0-9]{2}")
 
 
 def _int(value):
@@ -333,25 +343,13 @@ def _stage1_original_runs(seed_hex, model, tiers):
     return tasks, env_for, runs
 
 
-def make_stage1_schedule(seed_hex, models, draw, draw_sha256):
-    """The Stage 1 calibration schedule (module docstring) from the sealed draw, for exactly one model."""
-    for ref in models:
-        parse_model(ref)
-    if len(models) != 1:
-        raise ValueError("a Stage 1 schedule has exactly one model (the resolver's slots carry no model)")
-    if not isinstance(seed_hex, str) or not _SEED.match(seed_hex):
-        raise ValueError("the seed must be lowercase hex")
-    if not isinstance(draw_sha256, str) or not _SHA256.match(draw_sha256):
-        raise ValueError("the draw's SHA-256 must be 64 lowercase hex")
-    tiers = stage1_tiers(draw)
-    if not isinstance(draw.get("label"), str) or not draw["label"]:
-        raise ValueError("the draw has no label")
-    tasks, env_for, runs = _stage1_original_runs(seed_hex, models[0], tiers)
-    design = {"stage": STAGE1_STAGE, "models": [models[0]], "tasks": tasks, "tiers": {t: tiers[t] for t in tasks},
+def _stage1_schedule(seed_hex, model, tiers, draw_ref):
+    """The Stage 1 schedule for a calibration set; make_stage1_schedule checks that it is the sealed draw's."""
+    tasks, env_for, runs = _stage1_original_runs(seed_hex, model, tiers)
+    design = {"stage": STAGE1_STAGE, "models": [model], "tasks": tasks, "tiers": {t: tiers[t] for t in tasks},
               "repetitions": STAGE1_REPETITIONS,
               "calibration_control_runs": {t: _stage1_extra(tiers[t]) for t in tasks if _stage1_extra(tiers[t])},
-              "groups": list(GROUPS), "counterbalanced": True,
-              "draw": {"label": draw["label"], "sha256": draw_sha256}}
+              "groups": list(GROUPS), "counterbalanced": True, "draw": dict(draw_ref)}
     return {
         "schema_version": STAGE1_SCHEMA_VERSION,
         "kind": STAGE1_KIND,
@@ -363,19 +361,22 @@ def make_stage1_schedule(seed_hex, models, draw, draw_sha256):
     }
 
 
-def check_stage1_against_draw(schedule, draw, draw_sha256):
-    """Problems if a Stage 1 schedule was not made from this sealed draw (its calibration set, tiers and hash)."""
-    problems = []
-    try:
-        tiers = stage1_tiers(draw)
-    except ValueError as exc:
-        return [str(exc)]
-    design = schedule.get("design") if isinstance(schedule, dict) else None
-    if not isinstance(design, dict) or design.get("tiers") != tiers:
-        problems.append("the schedule's calibration tasks or tiers differ from the draw's")
-    if not isinstance(design, dict) or design.get("draw") != {"label": draw.get("label"), "sha256": draw_sha256}:
-        problems.append("the schedule does not record this draw's label and SHA-256")
-    return problems
+def make_stage1_schedule(seed_hex, models, draw, draw_sha256):
+    """The Stage 1 calibration schedule (module docstring) from the committed sealed draw, for exactly one model.
+    `draw` is the draw's content and `draw_sha256` the SHA-256 of its bytes; both must be the sealed draw's."""
+    for ref in models:
+        parse_model(ref)
+    if len(models) != 1:
+        raise ValueError("a Stage 1 schedule has exactly one model (the resolver's slots carry no model)")
+    if not isinstance(seed_hex, str) or not _SEED.fullmatch(seed_hex):
+        raise ValueError("the seed must be lowercase hex")
+    if not isinstance(draw_sha256, str) or not _SHA256.fullmatch(draw_sha256):
+        raise ValueError("the draw's SHA-256 must be 64 lowercase hex")
+    tiers = stage1_tiers(draw)
+    if {"label": draw.get("label"), "sha256": draw_sha256} != SEALED_DRAW or tiers != SEALED_CALIBRATION_TIERS:
+        raise ValueError(f"not the committed sealed draw ({SEALED_DRAW['label']}, SHA-256 "
+                         f"{SEALED_DRAW['sha256'][:12]}...): its label, hash or calibration set differs")
+    return _stage1_schedule(seed_hex, models[0], tiers, SEALED_DRAW)
 
 
 def _stage1_design_problems(design):
@@ -406,10 +407,10 @@ def _stage1_design_problems(design):
         problems.append(f"design groups are not {list(GROUPS)}")
     if design["counterbalanced"] is not True:
         problems.append("a Stage 1 schedule is counterbalanced")
-    draw = design["draw"]
-    if not isinstance(draw, dict) or sorted(draw) != ["label", "sha256"] or not isinstance(draw["label"], str) \
-            or not draw["label"] or not isinstance(draw["sha256"], str) or not _SHA256.match(draw["sha256"]):
-        problems.append("design draw must be {label, sha256} of the sealed draw")
+    if design["draw"] != SEALED_DRAW:
+        problems.append("design draw is not the committed sealed draw's label and SHA-256")
+    if not tier_problems and tiers != SEALED_CALIBRATION_TIERS:
+        problems.append("design tiers are not the committed sealed draw's calibration set")
     return problems
 
 
@@ -422,8 +423,8 @@ def _stage1_run_problems(r, envs):
     problems = []
     if not _int(r["order"]) or not _int(r["repetition"]) or r["repetition"] < 1:
         problems.append(f"{where}: order and repetition must be integers")
-    if not isinstance(r["run_id"], str) or not _RUN_ID.match(r["run_id"]) \
-            or not isinstance(r["blind_id"], str) or not _BLIND_ID.match(r["blind_id"]):
+    if not isinstance(r["run_id"], str) or not _RUN_ID.fullmatch(r["run_id"]) \
+            or not isinstance(r["blind_id"], str) or not _BLIND_ID.fullmatch(r["blind_id"]):
         problems.append(f"{where}: run_id must be r-<10 hex> and blind_id b-<8 hex>")
     if not isinstance(r["block"], str) or not r["block"] or not isinstance(r["task"], str) \
             or not isinstance(r["model"], str):
@@ -449,7 +450,7 @@ def validate_stage1(schedule):
         return [f"Stage 1 schedule keys are not {list(STAGE1_KEYS)}"]
     if not _int(schedule["schema_version"]) or schedule["schema_version"] != STAGE1_SCHEMA_VERSION:
         return [f"Stage 1 schedule schema_version is not {STAGE1_SCHEMA_VERSION}"]
-    if not isinstance(schedule["seed"], str) or not _SEED.match(schedule["seed"]):
+    if not isinstance(schedule["seed"], str) or not _SEED.fullmatch(schedule["seed"]):
         return ["the recorded seed is not lowercase hex"]
     if not isinstance(schedule["created_utc"], str):
         return ["created_utc is not a string"]
@@ -498,7 +499,7 @@ def validate_stage1(schedule):
 
     originals = [r for r in runs if "replaces_block" not in r]
     original_blocks = {b: ms for b, ms in blocks.items() if "replaces_block" not in ms[0]}
-    if any(not _BLOCK.match(b) for b in original_blocks):
+    if any(not _BLOCK.fullmatch(b) for b in original_blocks):
         problems.append("original block ids must be B<2 digits>")
     want = sorted([(t, g, rep, "paired") for t in tiers for g in GROUPS for rep in range(1, reps + 1)]
                   + [(t, "control", rep, "calibration") for t in tiers
@@ -536,9 +537,9 @@ def validate_stage1(schedule):
         elif block != target + REPLACEMENT_SUFFIX:
             problems.append(f"replacement block {block} must be named {target + REPLACEMENT_SUFFIX}")
         else:
-            def shape(ms):
-                return sorted((m["task"], m["group"], m["repetition"], m["kind"], m["tier"], m["model"], m["env"])
-                              for m in ms)
+            def shape(ms):  # in order, so the original's arm order too (the independent review of 7dfde08, 3)
+                return [(m["task"], m["group"], m["repetition"], m["kind"], m["tier"], m["model"], m["env"])
+                        for m in sorted(ms, key=lambda m: m["order"])]
             if shape(members) != shape(blocks[target]):
                 problems.append(f"block {block} does not have the same slots as {target}")
     return problems
