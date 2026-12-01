@@ -683,8 +683,8 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 | The project, every file and nothing else | the task pack alone: `project` digest and count | before the runs |
 | The drawn prompt is the committed `prompts/<V>.md` of that task | the drawn prompt's hash and the other variant's hash: `prompts` digest and count. The path is in the digest, so the other variant's text under the drawn name fails | before the runs |
 | The variant is the drawn one | the committed sealed draw, pinned by SHA-256 (`schedule.SEALED_DRAW`) | before the runs |
-| The hidden tests | the hidden pack's tests and the oracle complement: `oracle` digest and count | in memory before the runs; on disk only after the lock |
-| The allowlist, and both packs together being the frozen package | the whole-package digest, from both packs and the complements | with the hidden pack |
+| The hidden tests | the hidden pack's tests and the oracle complement: `oracle` digest and count | only after the runs and the lockdown, when the hidden pack is first opened. Before that, the pack is bound by the approval's SHA-256 pin (A4.10) |
+| The allowlist, and both packs together being the frozen package | the whole-package digest, from both packs and the complements | with the hidden pack, after the lockdown. The offline `check` proves it before the approval is written |
 
 - **Not provable from the manifest alone:**
   - the allowlist before the hidden pack is verified. The manifest has no allowlist digest of its own. Before the runs, the allowlist is bound by the approval's pin of the task pack, and that pin is written only after an offline verification of both packs. A test shows that a category change keeps the `project` digest, and is refused by the whole-package digest and by the pin;
@@ -694,14 +694,18 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 
 **A4.6 Transport: the order of decoding.**
 - **Secrets** (decision 5: one GitHub environment per block): `AQD_TASK_PACK_B64` and `AQD_HIDDEN_PACK_B64`, environment-scoped, so every block's environment uses the same names. The environment of block `Bnn` (or `Bnn-R`) is `aqd-stage1-Bnn` (`block_environment`). H4 makes the environments and may rename them; only this function changes.
-- **Before the runs:** `verify` reads both secrets from the environment and verifies them in memory. Then `deliver-task` verifies the task pack against the approval and writes the task root.
-- **After the runs** (as corrected by A4.9): `deliver-hidden` verifies both packs against the approval, then:
+- **Before the runs** (as corrected by A4.10):
+  - `verify` reads both secrets from the environment. It checks the raw SHA-256 and size of both packs against the approval before anything is decompressed, then opens and fully verifies the task pack. **The hidden pack is not decompressed or parsed** (owner decision 6).
+  - `deliver-task` does the same for the task pack and writes the task root.
+  - The full verification of both packs together is `check`, run offline on the orchestrator's machine before the approval is written.
+- **After the runs** (as corrected by A4.9 and A4.10): `deliver-hidden` first checks the raw SHA-256 and size of both packs against the approval, without decompressing the hidden pack, then:
   1. **The schedule.** It refuses unless the sealed schedule passes `schedule.validate`, holds at least one run of the task, every run of every block holding the task has its `run-status.json` (a replaced block is set aside, as `schedule.py next` sets it aside), and `schedule.py next` reports no run left (exit 3, as `score-all.sh` requires). The sealed schedule must therefore both validate, as the native preflight already requires, and be finished. H4 decides which runs a dispatch's schedule holds.
   2. **The lockdown, done by the tool itself.** For every named agent user it runs `sudo -n usermod -L -e 1` (locked and expired) and `sudo -n pkill -KILL -u`, then waits up to 5 s for `pgrep -u` to find nothing. It refuses if an account does not exist (`getent passwd`), or if `usermod` or `pkill` fails.
   3. **The check.** For each user, `sudo -n getent shadow` must name that user, with a password starting with `!` and an expiry field set to a day not after today. `pgrep -u` must exit 1; an error refuses.
      - **Why the expiry:** `setup-host.sh` already leaves every agent account locked (`useradd --system` sets `!`, and it runs `passwd -l`), so `passwd -S` reports `L` from setup onward. Only this lockdown sets an expiry. Checked with the real `useradd -R --system`, `passwd -l` and `usermod -L -e 1` in a scratch chroot: `aqd-a:!:20788::::::` after setup, and `aqd-a:!:20788:::::1:` after the lockdown. `passwd -S` reports `L` in both.
      - **What the expiry does and does not do:** on this host (root, sudo), `sudo -n -u` still ran a command as an expired account. The expiry is the evidence that the lockdown ran, and it should block PAM account checks for the agent account (su, login, cron); that blocking was not verified here. What guarantees that no agent code runs when the hidden tests appear is the finished schedule, since only the operator's launcher starts agent processes, together with the kill and the `pgrep` check.
-  4. **The evaluator directory** must be empty, 0700 and the operator's, under an operator-only parent.
+  4. **Only now is the hidden pack decompressed and fully verified:** layout, inventory, the `oracle` digest, the whole-package digest together with the task pack, and the task pack's SHA-256 named in its `PACK.json` (A4.10).
+  5. **The evaluator directory** must be empty, 0700 and the operator's, under an operator-only parent.
 
   Only then does it write the hidden tests and the inventory, with no link followed and nothing beyond the verified files. This mirrors the Phase 3.2 decode step (`phase3-ab-run.yml` on `main`), with the lockdown done and checked by the tool itself. The account commands can be replaced only through the library call, which the tests and the rehearsal use with a simulated host (`h5_fixtures.FakeHost`). The command line always runs the real commands.
   - **Phase 3.2 is unchanged:** `score-all.sh` still runs its own `usermod -L` before scoring.
@@ -716,7 +720,7 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 
 **A4.8 Refused** (exit 1; the message names the rule and the task, never a file name or content):
 - **The secret:** empty; not base64; above 48 KB.
-- **The archive:** not xz; truncated; trailing data; expanding beyond 2 MB; more than 400 members; a symbolic or hard link; a directory, device or FIFO; an absolute path; `..` or a backslash; a dot-file, `__pycache__` or `.pyc` name; a duplicate member; non-canonical order or metadata.
+- **The archive:** raw SHA-256 or size other than the approval's pin, checked before decompression wherever an approval is given (A4.10); not xz; truncated; trailing data; a decompression bomb, meaning output beyond 2 MB or an xz stream declaring more than 72 MiB of decoder memory (A4.10); more than 400 members; a symbolic or hard link; a directory, device or FIFO; an absolute path; `..` or a backslash; a dot-file, `__pycache__` or `.pyc` name; a duplicate member; non-canonical order or metadata.
 - **The task pack:**
   - another task, kind or schema, or an unknown field;
   - a variant other than the drawn one;
@@ -804,11 +808,15 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 
 **Still open:**
 - **For H4:**
-  - the per-block job: it calls `verify` (both packs, in memory) before the runs, `deliver-task` before setup, and `deliver-hidden` after the lock, with `AQD_TASK_ROOT` and `AQD_TASKS` set and `--agent-users` naming every agent account;
+  - the per-block job: it must call `verify` (the task pack in full, the hidden pack by its pin only) before launching any agent, `deliver-task` before setup, and `deliver-hidden` after the runs, with `AQD_TASK_ROOT` and `AQD_TASKS` set and `--agent-users` naming every agent account;
   - the approval listing every run ID, with the `task_delivery` section and `check_run_against_delivery`;
   - creating the per-block environments, and checking with `check_environment.py` that they hold the two secrets;
   - each dispatch's sealed schedule holding only its block's runs, which the lock gate relies on;
-  - its security audit should re-check that neither secret reaches an agent process: the job's environment, `sudo` and the launcher's environment scrubbing.
+  - its security audit should re-check that neither secret reaches an agent process: the job's environment, command-line arguments, logs, subprocesses, `sudo` and the launcher's environment scrubbing;
+  - the authenticity of the captures directory: every `run-status.json` must be written by the operator's launcher, and impossible for an agent or anything else to place in advance, since the release gate trusts it;
+  - the binding of each environment to its block: an environment's secrets must serve only its own block's dispatch;
+  - no concurrent dispatch, and no replay of a dispatch;
+  - the approval, `task_delivery` included, committed and pinned before dispatch, never generated by the job.
 - **Before the freeze:**
   - build the packs once from the frozen private commit, on the orchestrator's machine;
   - record the pack hashes in the approval, not in this file;
@@ -856,3 +864,59 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
     - 6 targeted the replaced `passwd -S` gate, and their rules are now in the 28 above;
     - 1 targeted the canonical-form check, which was restructured. Re-targeted at the new code, it is caught.
 - **The 28 real packages:** rebuilt, byte-identical to before, so every hash and size in this section stands. Verified 28 of 28 against the private manifest v2, and `check-digests` passes. The deliver-and-score pass was repeated with the lockdown on the simulated host: 28 of 28, with the reference fully correct and the pristine project failing at least one hidden check in every task.
+
+**A4.10 Fixes from GPT review round 1 of `02d8f35` (2026-12-01).** No Stage 1 run exists, so no outcome is known. Each fix has a regression test that fails at `02d8f35`.
+
+1. **The hidden pack was decompressed before the release gate.**
+   - **The defect:** `verify`, and `deliver-hidden` before its gates, opened the hidden pack, decompressing it into memory. Owner decision 6 allows that only after both runs and the lockdown.
+   - **The fix:**
+     - `verify` (the live job, before the runs) and `deliver-task` check both packs' raw SHA-256 and size against the approval first. They then open and fully verify only the task pack (`verify_before_runs`). `verify` now requires `--approval`.
+     - `deliver-hidden` checks the raw pins, then runs the schedule gate and the lockdown, and only then decompresses and fully verifies the hidden pack (A4.6).
+     - The full check of both packs is the new offline subcommand `check`. `build` and `secret-commands` also open both packs, offline, before the approval exists.
+   - **The trust argument:** before the runs, the hidden pack is bound by the approval's SHA-256 pin, which is written only after an offline full verification (`check`). After the lockdown, the hidden pack is verified again in full, including the whole-package relationship with the task pack, before anything is written.
+   - **Tests:** a pinned "hidden pack" that is not xz at all passes `verify` and `verify_before_runs`. `read_members` is spied on and never sees it until both gates have passed, through a refusal at the schedule gate and one at the lockdown; only then is it opened and refused. A hidden pack whose raw bytes differ from the pin is refused unopened. `check` opens and refuses the same junk. A well-formed but wrong hidden pack, pinned by a mistaken approval, is refused after the gates by its full verification.
+   - **Removed as redundant:** the separate "approval required" checks in `verify_before_runs` and `deliver_hidden`, since `check_delivery` refuses a missing section. Also removed: a re-check of the pins after opening, which re-hashed bytes already checked. Breaking these on purpose made no test fail, because the remaining code already enforces them.
+2. **No memory limit on the xz decoder.**
+   - **The fix:** `XZ_MEMLIMIT` = 72 MiB.
+   - **Measured:** `XZ_PRESET` (9, extreme) fixes a 64 MiB dictionary. Python's liblzma does not shrink it for small inputs, so every one of the 56 real packs needs exactly 67,175,064 bytes (64.06 MiB) to decode. 72 MiB leaves about 12% margin. An xz stream can declare up to 1.5 GiB.
+   - **Unchanged:** only the reader changed, so the pack bytes are unchanged.
+   - **A smaller bound, not taken:** the builder could use a smaller dictionary, such as 1 MiB, since a tar is at most about 100 KB. That would allow a bound of a few MiB, but would change every pack's bytes and hashes. It is left for the owner to decide before the packs are pinned.
+   - **The raw SHA-256 comes first:** wherever an approval pin is available, it is checked before decompression, for both packs, in `verify` (offline, when given an approval), `verify_before_runs` and `deliver_hidden`.
+   - **Tests:** an xz stream whose block header declares a 256 MiB dictionary, with its CRC fixed, is refused (`PackError`, exit 1, "more decoder memory than allowed"); and decompression is never reached when the raw pin differs.
+3. **There was no automated test of a real lockdown.**
+   - **The fix:** `live/realhost_lockdown_check.py`, opt-in. It is skipped unless `AQD_H5_REAL_LOCKDOWN=1` and root or passwordless sudo, and is not in CI. Its name does not match `test_*.py`, because the CI job that discovers `live/test_*.py` refuses any skip.
+   - **What it does:**
+     - creates two throwaway users with random `h5lockt…` names, using `setup-host.sh`'s `useradd` flags and then `passwd -l`;
+     - starts `sleep 600` as one of them;
+     - runs the real `lockdown` and `verify_locked`, with no simulated host;
+     - checks that the process is gone and the shadow entry shows `!` and expiry 1;
+     - checks that `verify_locked` refuses the second user, which was set up only;
+     - always deletes both users.
+   - **Run once on this host (2026-12-01, as root):** passed. Both users reported `passwd -S` `L` after setup.
+     - The target's shadow entry: `…:!:20788::::::` with a process running, then `…:!:20788:::::1:` with `pgrep` exit 1 after the lockdown.
+     - `verify_locked` passed on the target and refused the set-up-only user ("not locked and expired").
+     - Both users were deleted.
+
+     This is the evidence for the real lockdown; the unit tests and the rehearsal use the simulated host.
+
+**Tests now:** `live/test_task_pack.py` has 49 cases; the live suite has 338; the opt-in real-lockdown test is 1 more.
+- **Failing at `02d8f35`:**
+  - `verify` accepting a pinned junk hidden pack fails there on its assertion: exit 1, "not a readable xz stream";
+  - the raw-pin-first test fails there with "decompressed";
+  - the memory-limit test fails there with "PackError not raised";
+  - the decompression-spy test errors, because `verify_before_runs` does not exist there.
+- **Broken on purpose:** 15 rules were broken one at a time on the first pass.
+  - 10 were caught.
+  - Of the 5 survivors:
+    - 3 were redundant checks, removed as described above;
+    - the command line requiring `--approval` got a test;
+    - the full verification of the hidden pack after the gates got a test.
+  - After that, and with 2 mutants re-targeted at changed code, all 12 remaining rules were caught.
+  - **Rerun on this code:**
+    - the A4 set: 71 apply and are caught; 2 more were re-targeted at changed code and are caught; 6 target the superseded `passwd -S` gate;
+    - the A4.9 set: 28 of 28 caught.
+- **The 28 real packages:**
+  - rebuilt byte-identical, so no hash or size in this section changed;
+  - `check` against the private manifest v2: 28 of 28;
+  - `verify` in job mode, against an approval section built from their pins, in scratch: 28 of 28;
+  - the deliver-and-score pass, repeated: 28 of 28, with the reference fully correct and the pristine project failing at least one hidden check in every task.
