@@ -6,7 +6,8 @@
 Steps, each through the real command line or the exact harness snippet:
   1. pack       task_pack.py build on a synthetic private package (task E5, drawn variant S), pins and approval entry
   2. verify     task_pack.py verify with both packs read from environment variables, as the job reads its secrets
-  3. deliver    task_pack.py deliver-task writes the operator-only task root (AQD_TASK_ROOT)
+  3. deliver    task_pack.py deliver-task (both secrets: raw pins first, hidden pack unopened) writes the
+                operator-only task root (AQD_TASK_ROOT)
   4. setup      setup-host.sh's own pristine-store loop, run as written with AQD_TASK_ROOT and AQD_TASKS=E5: the
                 pristine project holds TASK.md = the drawn prompt, and the run approval's prompt and workspace SHA-256
                 equal the approval's task_delivery pins
@@ -121,7 +122,8 @@ def rehearse(work):
     pin = fx.file_sha256(digests)
 
     # 1. pack
-    p = cli("build", "--package", os.path.join(private, "packages", TASK), "--task", TASK, "--out-dir", out, *common, digests_sha256=pin)
+    p = cli("build", "--package", os.path.join(private, "packages", TASK), "--task", TASK, "--out-dir", out, *common,
+            digests_sha256=pin)
     step("pack", p.returncode == 0, p.stderr.strip())
     approval = os.path.join(work, "approval.json")
     p = cli("approval-entry", "--pins", os.path.join(out, f"{TASK}.pins.json"), *common, digests_sha256=pin)
@@ -142,8 +144,7 @@ def rehearse(work):
 
     # 3. deliver the task pack
     task_root = os.path.join(operator, "task-root")
-    p = cli("deliver-task", "--task", TASK, "--task-pack-env", tp.TASK_SECRET, "--dest", task_root,
-            "--approval", approval, *common, digests_sha256=pin, env=env)
+    p = cli("deliver-task", *packs, "--dest", task_root, "--approval", approval, *common, digests_sha256=pin, env=env)
     step("deliver-task", p.returncode == 0 and stat.S_IMODE(os.stat(task_root).st_mode) == 0o700, p.stderr.strip())
 
     # 4. setup-host.sh's pristine-store loop, as written
@@ -252,7 +253,8 @@ def rehearse(work):
     deliver(sched, host)
     locked = all(host.shadow[u].split(":")[7] == "1" and not host.procs[u] for u in USERS) \
         and all(["sudo", "-n", "usermod", "-L", "-e", "1", u] in host.calls for u in USERS)
-    step("hidden pack after the lockdown", locked and os.path.isfile(os.path.join(evaluator, "inventory", f"{TASK}.json"))
+    step("hidden pack after the lockdown",
+         locked and os.path.isfile(os.path.join(evaluator, "inventory", f"{TASK}.json"))
          and os.path.isdir(os.path.join(evaluator, "hidden_tests", TASK, "hidden_tests")))
 
     # 9. score-all.sh's evaluator checks and score_run.py command, as written, with the docker shim

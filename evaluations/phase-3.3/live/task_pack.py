@@ -26,14 +26,16 @@ v2 (private build-log/manifest-2026-11-30.json, SHA-256 MANIFEST_V2_SHA256), thr
     task_pack.py check-digests --manifest FILE [--digests FILE]
         The committed digest table is exactly the projection of the manifest whose SHA-256 is MANIFEST_V2_SHA256.
     task_pack.py verify --task ID (--task-pack-file F | --task-pack-env VAR)
-                        [--hidden-pack-file F | --hidden-pack-env VAR] --approval FILE [--draw FILE] [--digests FILE]
+                        (--hidden-pack-file F | --hidden-pack-env VAR) --approval FILE [--draw FILE] [--digests FILE]
         THE LIVE JOB, before the runs: both packs' raw SHA-256 and size against the approval first; then the task pack
         is opened and fully verified. The hidden pack is NEVER decompressed here (owner decision 6).
     task_pack.py check  (as verify, --approval optional, --manifest allowed)
         OFFLINE ONLY, on the orchestrator's machine before the approval is written: opens and fully verifies both.
     task_pack.py deliver-task  --task ID --dest NEW_DIR --approval FILE (--task-pack-file F | --task-pack-env VAR)
+                               (--hidden-pack-file F | --hidden-pack-env VAR)
                                [--draw FILE] [--digests FILE]
-        Verify, then write the TASK ROOT (AQD_TASK_ROOT): allowlist.json (the package's, with TASK.md added as an
+        As verify (both packs' raw pins first; the hidden pack is required and never opened), then write the TASK
+        ROOT (AQD_TASK_ROOT): allowlist.json (the package's, with TASK.md added as an
         immutable file), tasks/ID/project/... and tasks/ID/project/TASK.md (the drawn prompt, byte for byte).
         NEW_DIR must not exist; its parent must be an operator-only directory. Files 0600, directories 0700.
     task_pack.py deliver-hidden --task ID --dest EVALUATOR_DIR --approval FILE --schedule F --captures DIR
@@ -649,11 +651,14 @@ def verify_before_runs(task, task_data, hidden_data, variants, digests, delivery
     """The live job before the runs (GPT review round 1 of 02d8f35, finding 1): the approval's pins are checked on the
     raw bytes of both packs before anything is decompressed; then the task pack is opened and fully verified. The
     hidden pack is NEVER decompressed or parsed here: before the runs it is bound only by the approval's SHA-256 pin,
-    which was written after an offline full verification (`check`). Returns (task_pack, summary)."""
+    which was written after an offline full verification (`check`). Both packs are required (GPT review round 2 of
+    b8fad8c, finding 1): a job that never presents its hidden secret before the runs must not pass. Returns
+    (task_pack, summary)."""
+    if hidden_data is None:
+        raise PackError("the hidden pack is required: its raw SHA-256 is checked against the approval before the runs")
     check_delivery(delivery, task, raw_pins(task_data, hidden_data), digests, digests_sha256, draw_sha256)
     task_pack, _, summary = verify(task, task_data, None, variants, digests, delivery, digests_sha256, draw_sha256)
-    if hidden_data is not None:
-        summary.update(raw_pins(hidden_data=hidden_data))
+    summary.update(raw_pins(hidden_data=hidden_data))
     return task_pack, summary
 
 
@@ -970,7 +975,7 @@ def main(argv=None):
     s.add_argument("--approval")
     inputs(s)
     s = sub.add_parser("deliver-task")
-    packs(s, False)
+    packs(s, True)
     s.add_argument("--dest", required=True)
     s.add_argument("--approval", required=True)
     inputs(s, manifest=False)
@@ -1057,9 +1062,9 @@ def main(argv=None):
         task_data = _read_pack_arg(args, "task")
         if task_data is None:
             raise PackError("no task pack given")
-        hidden_data = _read_pack_arg(args, "hidden") if args.command != "deliver-task" else None
-        if args.command == "deliver-hidden" and hidden_data is None:
-            raise PackError("no hidden pack given")
+        hidden_data = _read_pack_arg(args, "hidden")
+        if hidden_data is None and args.command != "check":
+            raise PackError("no hidden pack given: its raw SHA-256 is checked against the approval (not opened)")
         delivery = load_delivery(args.approval) if args.approval else None
         if args.command == "check":  # offline only: opens both packs
             _, hidden_pack, summary = verify(task, task_data, hidden_data, variants, digests, delivery,

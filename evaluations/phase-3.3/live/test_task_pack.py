@@ -680,6 +680,13 @@ class DeliveryTests(Fixture):
         self.refused(lambda: tp.verify_before_runs(fx.TASK_S, self.tpk.data, bad, self.variants, self.digests, None,
                                                    self.digests_sha, self.draw_sha), "malformed")
 
+    def test_verify_before_runs_has_no_path_without_the_hidden_pack(self):
+        """GPT review round 2 of b8fad8c, finding 1."""
+        with mock.patch.object(tp, "read_members", side_effect=AssertionError("decompressed")):
+            self.refused(lambda: tp.verify_before_runs(fx.TASK_S, self.tpk.data, None, self.variants, self.digests,
+                                                       self.delivery, self.digests_sha, self.draw_sha),
+                         "hidden pack is required")
+
     def test_raw_pins_are_checked_before_any_decompression(self):
         """GPT review round 1 of 02d8f35, finding 2: wherever an approval pin exists, the raw SHA-256 comes first."""
         junk = b"\xfd7zXZ\0 junk that is not the pinned task pack"
@@ -879,6 +886,30 @@ class CommandLineTests(Fixture):
         self.assertEqual(p.returncode, 1)
         self.assertIn("empty", p.stderr)
 
+    def test_the_live_commands_require_the_hidden_pack_and_its_pin(self):
+        """GPT review round 2 of b8fad8c, finding 1: `verify` and `deliver-task` refuse (exit 1) without the hidden
+        pack, and `deliver-task` refuses a hidden pack whose raw bytes differ from the pin before writing anything,
+        without opening it."""
+        task = ["--task", fx.TASK_S, "--task-pack-file", self.pack_file(fx.TASK_S, "task"), "--approval", self.approval,
+                *self.common]
+        p = self.cli("verify", *task)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("no hidden pack given", p.stderr)
+        op = os.path.join(self.tmp, "op2")
+        os.mkdir(op, 0o700)
+        root = os.path.join(op, "task-root")
+        junk = os.path.join(self.tmp, "junk-hidden.b64")
+        with open(junk, "wb") as fh:
+            fh.write(tp.b64(b"not the pinned hidden pack, and not xz either " * 3))
+        p = self.cli("deliver-task", *task, "--hidden-pack-file", junk, "--dest", root)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("hidden_pack_sha256 differs", p.stderr)  # refused on the pin, not "not a readable xz"
+        self.assertFalse(os.path.lexists(root))
+        p = self.cli("deliver-task", *task, "--hidden-pack-file", self.pack_file(fx.TASK_D, "hidden"), "--dest", root)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("hidden_pack_sha256 differs", p.stderr)
+        self.assertFalse(os.path.lexists(root))
+
     def test_verify_never_opens_the_hidden_pack(self):
         """GPT review round 1 of 02d8f35, finding 1, through the command line: a pinned 'hidden pack' that is not even
         xz passes `verify` (only its SHA-256 and size are checked); `check`, offline, opens it and refuses."""
@@ -921,9 +952,14 @@ class CommandLineTests(Fixture):
         os.mkdir(op, 0o700)
         root = os.path.join(op, "task-root")
         args = ["--task", fx.TASK_S, "--task-pack-file", self.pack_file(fx.TASK_S, "task")]
-        p = self.cli("deliver-task", *args, "--dest", root, *self.common)
+        hidden_file = ["--hidden-pack-file", self.pack_file(fx.TASK_S, "hidden")]
+        p = self.cli("deliver-task", *args, *hidden_file, "--dest", root, *self.common)
         self.assertEqual(p.returncode, 2)  # --approval is required
         p = self.cli("deliver-task", *args, "--dest", root, "--approval", self.approval, *self.common)
+        self.assertEqual(p.returncode, 1)  # the hidden pack is required (GPT review round 2 of b8fad8c)
+        self.assertIn("no hidden pack given", p.stderr)
+        self.assertFalse(os.path.lexists(root))
+        p = self.cli("deliver-task", *args, *hidden_file, "--dest", root, "--approval", self.approval, *self.common)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertTrue(os.path.isfile(os.path.join(root, "tasks", fx.TASK_S, "project", "TASK.md")))
         ev = os.path.join(op, "evaluator")
