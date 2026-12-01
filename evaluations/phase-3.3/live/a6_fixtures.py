@@ -17,10 +17,11 @@ PROVIDER_REASON = "session ended with a provider/API error (infrastructure failu
 
 
 def raw_incident(incident_id="inc-test-0001", component="Claude API (api.anthropic.com)",
-                 page="https://status.anthropic.com", started=INCIDENT_START, resolved=INCIDENT_END, **over):
+                 page="https://status.anthropic.com", started=INCIDENT_START, resolved=INCIDENT_END,
+                 start_ms=START_MS, end_ms=END_MS, **over):
     incident = {"id": incident_id, "name": "Elevated errors (synthetic)", "status": "resolved",
-                "started_at": started.replace("Z", START_MS + "Z"),
-                "resolved_at": None if resolved is None else resolved.replace("Z", END_MS + "Z"),
+                "started_at": started.replace("Z", start_ms + "Z"),
+                "resolved_at": None if resolved is None else resolved.replace("Z", end_ms + "Z"),
                 "components": [{"id": "c1", "name": component, "status": "operational"}]}
     incident.update(over)
     return json.dumps({"page": {"id": "p1", "name": "Status", "url": page}, "incident": incident})
