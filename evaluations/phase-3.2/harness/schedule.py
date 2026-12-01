@@ -665,12 +665,8 @@ def validate_block_schedule(sub):
         return [f"block schedule keys are not {list(STAGE1_BLOCK_KEYS)}"]
     if not _int(sub["schema_version"]) or sub["schema_version"] != STAGE1_SCHEMA_VERSION:
         return [f"block schedule schema_version is not {STAGE1_SCHEMA_VERSION}"]
-    if not isinstance(sub["block"], str) or not _ANY_BLOCK.fullmatch(sub["block"]):
-        return ["the block schedule's block is not B<2 digits> or B<2 digits>-R"]
+    # make_block_schedule refuses an embedded schedule that validate_stage1 refuses, and a block it does not hold.
     full = sub["stage1_schedule"]
-    problems = validate_stage1(full)
-    if problems:
-        return ["the embedded Stage 1 schedule is not valid: " + problems[0]]
     try:
         expected = make_block_schedule(full, sub["block"])
     except (TypeError, ValueError) as exc:
@@ -733,10 +729,10 @@ def parse_block_log(data):
     not started is replaced, once. A STOP is set by `stop` and lifted only by `stop_cleared` with a note."""
     if not isinstance(data, (bytes, bytearray)) or not data:
         raise BlockLogError("the block log is empty (it opens with an `opened` entry)")
-    if not data.endswith(b"\n"):
-        raise BlockLogError("the block log does not end with a newline (a truncated last line)")
     out = {"entries": [], "seed": None, "state": {}, "replaced": {}, "stop": None, "open": None}
     offset = 0
+    # Every line ends with a newline: without one, dropping the last byte breaks the last JSON object, so a truncated
+    # or unterminated log is refused below.
     for seq, raw in enumerate(data[:-1].split(b"\n"), start=1):
         line = raw + b"\n"
         try:

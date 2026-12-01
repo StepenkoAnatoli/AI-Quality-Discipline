@@ -304,19 +304,21 @@ class BlockLogTests(Base):
         def entry(i):
             return json.loads(lines[i])
 
-        def rechain(entries):
+        def rechain(entries, renumber=True):
             out = b""
-            for e in entries:
-                e = dict(e, prev_sha256=hashlib.sha256(out).hexdigest())
+            for i, e in enumerate(entries, start=1):
+                e = dict(e, seq=i if renumber else e["seq"], prev_sha256=hashlib.sha256(out).hexdigest())
                 out += schedule.block_log_line(e)
             return out
 
         def with_entry(i, **over):
             es = [entry(k) for k in range(len(lines))]
             es[i].update(over)
-            return rechain(es)
+            return rechain(es, renumber="seq" not in over)
         bad = {
             "an edited line": good.replace(b'"completed"', b'"cancelled"'),
+            "an edited time (the next line's chain)": lines[0] + lines[1].replace(b"10:00:00", b"11:00:00") + lines[2],
+            "a date without zero padding": with_entry(1, utc="2026-12-1T10:00:00Z"),
             "a dropped line": lines[0] + lines[2],
             "reordered lines": lines[0] + lines[2] + lines[1],
             "no final newline": good[:-1],
@@ -512,6 +514,11 @@ class NextAndGateTests(Base):
         os.remove(self.log_path)
         os.symlink(self.path("nowhere"), self.log_path)
         self.assertEqual(self.next_run()[0], 2)
+        os.remove(self.log_path)
+        valid = self.path("valid-log")
+        write_log(valid, self.sched, ran(self.order[0]))
+        os.symlink(valid, self.log_path)  # a link to a valid log is refused too
+        self.assertEqual(self.next_run()[0], 2)
 
     def test_the_hidden_pack_gate_releases_a_closed_block_and_nothing_else(self):
         sub = schedule.make_block_schedule(self.sched, self.paired)
@@ -637,6 +644,14 @@ class PerBlockStoreTests(Base):
             with self.subTest(case=name):
                 with self.assertRaises(d.DispatchError):
                     d.merge(final, self.log_bytes, stores, self.path(f"m-{abs(hash(name))}"))
+        # The same block, cut from a schedule version the final one does not extend (another replacement appended).
+        b = next(x for x in self.order if x not in (self.paired, self.calib))
+        v = self.first_version()
+        schedule.add_block_replacement(v, b, "a replacement the final schedule does not have")
+        alt = ts.Stage1Store(self.tmp, "alt", schedule.make_block_schedule(v, b), self.path("scores5"))
+        with self.assertRaisesRegex(d.DispatchError, "earlier version"):
+            d.merge(final, self.log_bytes, [s.root for k, s in self.stores.items() if k != b] + [alt.root],
+                    self.path("m-version"))
         stray = os.path.join(roots[0], "captures", "r-0000000000")
         os.makedirs(stray)
         with self.assertRaisesRegex(d.DispatchError, "captures outside"):
@@ -777,6 +792,7 @@ class ApprovalTests(Base):
         self.assertEqual(self.check(a, template=True), [])
         self.assertNotEqual(self.check(a), [])  # an unfilled template is not an approval
         self.assertEqual(self.check(filled(a)), [])
+        self.assertEqual(self.check(filled(a), template=True), ["the template's owner fields are not empty"])
         data = jbytes(filled(a))
         self.assertEqual(self.check(data, expected_sha256=hashlib.sha256(data).hexdigest()), [])
         self.assertEqual(self.check(data, expected_sha256="00" * 32), ["the approval's SHA-256 is not the pinned one"])
@@ -830,7 +846,7 @@ class ApprovalTests(Base):
             "an extra pin": edit(lambda a: a["pins"].update(image_sha256="00" * 32)),
             "a task without pinned packs": edit(lambda a: a["task_delivery"]["tasks"].pop(first["task"])),
             "a task the schedule does not have": edit(lambda a: a["task_delivery"]["tasks"].update(
-                E1=dict(a["task_delivery"]["tasks"][first["task"]]))),
+                E1=dict(a["task_delivery"]["tasks"][first["task"]], variant=VARIANTS["E1"]))),
             "the other variant": edit(lambda a: a["task_delivery"]["tasks"][first["task"]].update(
                 variant="D" if VARIANTS[first["task"]] == "S" else "S")),
             "task_delivery pins another draw": edit(lambda a: a["task_delivery"].update(draw_sha256="00" * 32)),
@@ -843,9 +859,16 @@ class ApprovalTests(Base):
             "a malformed reviewed commit": edit(lambda a: a.update(reviewed_commit="abc")),
             "not an object": [],
         }
+        for key in ("manifest_sha256", "digests_sha256", "draw_sha256"):
+            # The pin and task_delivery changed together, consistently: only the committed value refuses it.
+            cases[f"another {key}, consistently"] = edit(lambda a, k=key: (a["pins"].update({k: "00" * 32}),
+                                                                         a["task_delivery"].update({k: "00" * 32})))
         for name, bad in cases.items():
             with self.subTest(case=name):
                 self.assertNotEqual(self.check(bad), [])
+        self.assertIn("approved_runs does not name each run once", self.check(cases["a run twice"]))
+        self.assertIn("approved_runs are not exactly the sealed schedule's runs",
+                      self.check(cases["a run not in the schedule"]))
         with self.subTest(case="not JSON"):
             self.assertNotEqual(self.check(b"{"), [])
         with self.subTest(case="another skill"):
@@ -966,6 +989,7 @@ class DispatchGateTests(Base):
         self.assertTrue(self.gate(self.second, self.log0, both))  # the first one's outcome is not in the log
         log = write_log(self.path("l1"), self.sched, [("started", self.first, None, None)])
         self.assertTrue(self.gate(self.second, log, both))  # still open
+        self.assertTrue(self.gate(self.second, log, [deployment(self.env(self.second))]))  # open, even unlisted
         log = write_log(self.path("l2"), self.sched, ran(self.first))
         self.assertEqual(self.gate(self.second, log, both), [])
         log = write_log(self.path("l3"), self.sched, [("started", self.first, None, None),
@@ -998,6 +1022,12 @@ class DispatchGateTests(Base):
 
     def test_the_log_and_the_listing_must_add_up(self):
         own = [deployment(self.env(self.first))]
+        ahead = write_log(self.path("l0"), self.sched, [("not_started", self.second, "service_outage", None)])
+        self.assertTrue(self.gate(self.first, self.log0, own, log_at_approval=ahead))  # main's log lost a line
+        stray = write_log(self.path("l5"), self.sched, [("not_started", "B17", "service_outage", None)])
+        self.assertTrue(self.gate(self.first, stray, own))  # main's log names a block the schedule does not have
+        crowded = [deployment("aqd-cc-live-pilot", i) for i in range(2, 101)] + own
+        self.assertTrue(self.gate(self.first, self.log0, crowded))  # a full page: refused rather than paged
         edited = write_log(self.path("l1"), self.sched, [])
         other = write_log(self.path("l2"), ts.stage1("abcd" * 8), [])
         self.assertTrue(self.gate(self.first, edited, own, log_at_approval=edited + b"x"))
@@ -1113,6 +1143,16 @@ class UsageLimitTests(Base):
             with self.subTest(case=name):
                 self.assertEqual(d.classify_session(self.mock_transcript(**scenario)), cause)
         self.assertIsNone(d.classify_session(self.path("missing.ndjson")))
+
+    def test_only_retries_after_the_last_turn_count(self):
+        path = self.path("early.ndjson")
+        with open(path, "w") as h:
+            for e in ({"type": "system", "subtype": "init"},
+                      {"type": "system", "subtype": "api_retry", "error": "rate_limit"},
+                      {"type": "assistant", "message": {"content": []}},
+                      {"type": "result", "subtype": "error_during_execution", "is_error": True}):
+                h.write(json.dumps(e) + "\n")
+        self.assertIsNone(d.classify_session(path))  # recovered early; the end is an unrecognised error
 
     def test_a_killed_session_still_retrying_is_classified_from_its_retries(self):
         path = self.path("t.ndjson")

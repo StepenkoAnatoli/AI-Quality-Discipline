@@ -442,8 +442,6 @@ def resolve_slots(schedule, captures, scores_dir, block_log=None):
     twins = _stage1_twins(schedule) if stage1 else {}
     _check_no_strays(runs, captures, scores_dir)
     block_infra = _stage1_block_infrastructure(schedule, captures) if stage1 else {}
-    if block_log is not None and not stage1:
-        raise AnalysisError("a block log belongs to a Stage 1 schedule only")
     log_cancelled = _stage1_log_cancelled(schedule, captures, block_log) if block_log is not None else {}
     slots = {}
     for run in sorted(runs, key=lambda r: r["order"]):

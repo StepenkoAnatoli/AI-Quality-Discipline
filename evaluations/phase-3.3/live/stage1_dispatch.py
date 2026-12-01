@@ -490,12 +490,12 @@ def merge(final_bytes, log_bytes, stores, out):
     for store in stores:
         sub = _store_schedule(store)
         full = sub["stage1_schedule"]
-        if (full["seed"], full["design"], full["env_for_group"]) != (sched["seed"], sched["design"],
-                                                                     sched["env_for_group"]):
-            raise DispatchError(f"{store}: its block schedule was cut from another Stage 1 schedule")
+        # Its runs a prefix of the final runs: the same seed, design and environments follow (validate_stage1
+        # rebuilds the runs from them).
         version = sorted(full["runs"], key=lambda r: r["order"])
         if _canon(final_runs[:len(version)]) != _canon(version):
-            raise DispatchError(f"{store}: its Stage 1 schedule is not an earlier version of the final one")
+            raise DispatchError(f"{store}: its block schedule was not cut from the final Stage 1 schedule or an "
+                                "earlier version of it")
         block = sub["block"]
         if _canon([r for r in final_runs if r["block"] == block]) != _canon(sub["runs"]):
             raise DispatchError(f"{store}: block {block}'s runs differ from the final schedule's")
