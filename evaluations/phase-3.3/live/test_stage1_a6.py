@@ -319,6 +319,14 @@ class RateTests(unittest.TestCase):
         self.assertTrue(s["infrastructure_limit_exceeded"])
         self.assertEqual(s["infrastructure_invalid_by_class"]["resource_constraint"], {"control": 1, "treatment": 1})
         self.assertEqual(s["infrastructure_invalid_by_class"]["run_level"], {"control": 1, "treatment": 1})
+        # Exactly 3 of 28 exceeds (more than 10%): 13 paired blocks and two one-run calibration blocks.
+        runs = [r for i in range(1, 14) for r in tr.pair(f"b{i}", rep=i)]
+        runs += [tr.run(f"b{i}-c", f"b{i}", "control", task="H5", kind="calibration", rep=i) for i in (14, 15)]
+        events = {f"b{i}": tr.done() for i in range(1, 16)}
+        events.update(b1={"state": "cancelled", "cause": "rate_limit"}, b14={"state": "cancelled", "cause": "timeout"})
+        s = self.resolve(runs, events)["summary"]
+        self.assertEqual((s["infrastructure_invalid_attempts"], s["infrastructure_rate_denominator"]), (3, 28))
+        self.assertTrue(s["infrastructure_limit_exceeded"])
 
     def test_a_successful_replacement_never_erases_the_original_count(self):
         runs = self.schedule(replaced=("b1",))
