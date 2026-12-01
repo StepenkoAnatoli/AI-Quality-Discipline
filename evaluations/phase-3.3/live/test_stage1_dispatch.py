@@ -990,6 +990,10 @@ class DispatchGateTests(Base):
         log = write_log(self.path("l1"), self.sched, [("started", self.first, None, None)])
         self.assertTrue(self.gate(self.second, log, both))  # still open
         self.assertTrue(self.gate(self.second, log, [deployment(self.env(self.second))]))  # open, even unlisted
+        # A later block's environment was deployed (an out-of-order dispatch its own gate refused) and nothing was
+        # logged: the earlier block waits until that deployment is closed honestly (not_started).
+        self.assertTrue(self.gate(self.first, self.log0, [deployment(self.env(self.first), 1),
+                                                          deployment(self.env(self.second), 2)]))
         later = write_log(self.path("l1b"), self.sched, [("started", self.second, None, None)])
         reasons = self.gate(self.first, later, [deployment(self.env(self.first))])  # a later block open, unlisted
         self.assertTrue(any("still open" in r for r in reasons))
