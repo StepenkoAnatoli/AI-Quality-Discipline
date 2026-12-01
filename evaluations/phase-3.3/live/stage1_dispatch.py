@@ -576,10 +576,6 @@ def merge(final_bytes, log_bytes, stores, out):
     for store in stores:
         sub = _store_schedule(store)
         block = sub["block"]
-        try:  # checked again, with the store's own log, by check_store_log below (one shared check)
-            schedule.check_block_schedule_version(sub, sched)
-        except schedule.BlockLogError as exc:
-            raise DispatchError(f"{store}: {exc}") from None
         if block in seen:
             raise DispatchError(f"block {block} has two stores")
         if log["state"].get(block, (None,))[0] in (None, "not_started"):
@@ -589,7 +585,7 @@ def merge(final_bytes, log_bytes, stores, out):
         stray = sorted(set(names) - {r["run_id"] for r in sub["runs"]})
         if stray:
             raise DispatchError(f"{store}: captures outside its block ({len(stray)})")
-        check_store_log(store, sub, log_bytes, sched)
+        check_store_log(store, sub, log_bytes, sched)  # the check stage1_inputs.py shares (A5.12)
         seen[block] = (store, names)
     dispatched = sorted(b for b, (state, _) in log["state"].items() if state != "not_started")
     missing = [b for b in dispatched if b not in seen]

@@ -922,8 +922,8 @@ def check_block_log_against(log, schedule, exact=True):
 def check_block_schedule_version(sub, final):
     """A per-block store's block schedule against the final Stage 1 schedule: it must validate, its embedded schedule
     must be the final one or an earlier version of it (its runs, in order, a prefix of the final runs: replace-block
-    only appends, and validate_stage1 rebuilds the originals from the seed and design), and its block's runs must be
-    the final schedule's. Raises BlockLogError. Shared by stage1_dispatch.merge and stage1_inputs.py."""
+    only appends, and validate_stage1 rebuilds the originals from the seed and design), so its block's runs are the
+    final schedule's. Raises BlockLogError. Shared by stage1_dispatch.merge and stage1_inputs.py."""
     if not isinstance(sub, dict) or sub.get("kind") != STAGE1_BLOCK_KIND or validate(sub):
         raise BlockLogError("the store's sealed schedule is not a valid block schedule")
     final_runs = sorted(final["runs"], key=lambda r: r["order"])
@@ -931,9 +931,8 @@ def check_block_schedule_version(sub, final):
     if json.dumps(final_runs[:len(version)], sort_keys=True) != json.dumps(version, sort_keys=True):
         raise BlockLogError(f"block {sub['block']}'s block schedule was not cut from the final Stage 1 schedule or an "
                             "earlier version of it")
-    if json.dumps([r for r in final_runs if r["block"] == sub["block"]], sort_keys=True) \
-            != json.dumps(sub["runs"], sort_keys=True):
-        raise BlockLogError(f"block {sub['block']}'s runs differ from the final schedule's")
+    # The block's runs are then the final schedule's: validate() requires them to be exactly the embedded schedule's
+    # runs of the block, all of which lie in that prefix (replace-block adds new blocks, never runs to a block).
 
 
 def check_dispatch_log(sub, dispatch_log, final_log, final):

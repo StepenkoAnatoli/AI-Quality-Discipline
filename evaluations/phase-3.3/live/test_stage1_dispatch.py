@@ -1700,6 +1700,14 @@ class GptRound2OfA0b9564Tests(PerBlockStoreBase):
             si.build([(s.results(), s.root) for s in stores], self.scores, self.log_bytes, self.sched)
         with self.assertRaises(d.DispatchError):
             d.merge(schedule.schedule_bytes(self.sched), self.log_bytes, [s.root for s in stores], self.path("m"))
+        # The final log alone is not enough, and the final schedule must be a valid Stage 1 schedule.
+        mine = [(s.results(), s.root) for s in self.stores.values()]
+        with self.assertRaisesRegex(s1.ContractError, "needs --stage1-schedule and --block-log"):
+            si.build(mine, self.scores, self.log_bytes)
+        for bad in (dict(self.sched, seed="XYZ"), {"runs": []}, []):
+            with self.subTest(final=str(bad)[:30]):
+                with self.assertRaisesRegex(s1.ContractError, "not a valid Stage 1 schedule"):
+                    si.build(mine, self.scores, self.log_bytes, bad)
 
     def test_f2_a_dispatch_log_must_be_valid_for_its_own_schedule_version(self):
         # The final log records `replaced` early (right after the cancellation), and a later original block's store
@@ -1782,9 +1790,13 @@ class GptRound2OfA0b9564Tests(PerBlockStoreBase):
         max_turns = [{"type": "system", "subtype": "init"},
                      {"type": "assistant", "message": {"model": "m", "content": []}},
                      {"type": "result", "subtype": "error_max_turns", "is_error": True, "num_turns": 200}]
+        success = [{"type": "system", "subtype": "init"},
+                   {"type": "assistant", "message": {"model": "m", "content": []}},
+                   {"type": "result", "subtype": "success", "is_error": False, "num_turns": 3}]
         for name, status, transcript in (("a scope violation", {"scope_violation": True, "outcome_reasons": [scope]},
                                           None),
                                          ("a valid run", None, None),
+                                         ("a clean success result", None, success),
                                          ("the turn limit (an outcome the CLI marks is_error)", None, max_turns)):
             with self.subTest(case=name):
                 store, sub, run = self.store_run(status, transcript)
