@@ -1004,6 +1004,8 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
   | `stop` | none | `sandbox_failure`, `isolation_failure`, `auth_blocked`, `usage_limit`, `rate_limit`, `service_outage`, `launcher_refused`, `launcher_error`, `operator` | not while a STOP already holds |
   | `stop_cleared` | none | none; note: the review | only while a STOP holds and no block is open |
 
+  **Corrected by A6 (§12):** the block causes are now `external_outage`, `usage_limit`, `rate_limit`, `sandbox_failure`, `operator_cancel`, `timeout`, `runner_loss`, `unknown_error` and `missing_record` (`service_outage` is gone); every `cancelled` entry needs the STOP logged before it, whatever its cause; `not_started` never takes `sandbox_failure`; `replaced` is accepted only for a block closed by `external_outage` (cancelled or not started), at most twice per stage, and only counts when its outage evidence verifies; a STOP for `usage_limit` or `rate_limit` is cleared only with a note `cool-down until <UTC>`, no earlier than the STOP. The `stop` causes are the block causes and `isolation_failure`, `auth_blocked`, `launcher_refused`, `launcher_error` and `operator`.
+
 - **Appending** (`append_log`): the file is created only by `opened`; each new line is checked by parsing the whole log with it before anything is written, then written with `O_APPEND`, `O_NOFOLLOW` and `fsync`. A refused entry writes nothing. The command line prints each accepted line, so the job's public log carries it (it holds block IDs, causes and times, no secret).
 - **Against a schedule** (`check_block_log_against`): the seed must be the schedule's, every block named must be the schedule's, and the `replaced` entries must be **exactly** the schedule's replacement blocks (corrected by A5.10, finding 3: before, only a subset was required). Only the gate's older copy of the log, from the approval commit, may lack a later `replaced` (`exact=False`).
 - **To the resolver** (`stage1_dispatch.py block-events`, from `schedule.final_block_states`, which `analyze.py` also reads since A5.10): `completed` → `completed`; `cancelled` → `cancelled` with its cause; `stopped` → `cancelled` with cause `stop` (the resolver's "STOP cut the block"); `not_started` → `not_started` with its cause; a block with no entry → `not_started`, cause `stop`, only while a STOP holds. Refused: a block still open; a block with no entry and no STOP; replacements in the log that are not exactly the schedule's replacement blocks. Every event produced is a state and cause the resolver accepts (a test).
@@ -1033,7 +1035,7 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 - **Tests** use the documented field set of a "List deployments" entry with fake values, and malformed listings (`null`, an error object, a list of strings, a full page). As for `check_single_use.py` since the probe, they are not recorded live responses.
 
 **A5.6 A STOP that survives the runner, and usage-limit detection.**
-- **The STOP persists in the committed block log.** `$AQD_SEALED/STOP` dies with the runner. The block runner (part B) writes the stage STOP into the dispatch's block log (`stop`, with a cause), prints the line, and the owner commits it to `main`'s log. Every later dispatch reads `main`'s log in its gate and refuses while a STOP holds. Only a `stop_cleared` entry with a note (the recorded review) lifts it, which matches decision 7's "an automatic STOP holds until the case is reviewed". A dispatch whose outcome was not recorded also blocks every later dispatch (A5.5). **Corrected by A5.10 (finding 1):** as first written, a STOP could be lost: a `cancelled sandbox_failure` line was accepted without a STOP, so dropping a trailing `stop` line let the next block go. Now a `sandbox_failure` block entry needs the STOP logged before it, and the runner logs the STOP first; dropping either line leaves the block open, which holds every later block. `stopped` and `not_started stop` already needed a STOP. A usage limit, rate limit, service outage or `operator_cancel` cancels the block without a stage STOP, by design (D4).
+- **The STOP persists in the committed block log.** `$AQD_SEALED/STOP` dies with the runner. The block runner (part B) writes the stage STOP into the dispatch's block log (`stop`, with a cause), prints the line, and the owner commits it to `main`'s log. Every later dispatch reads `main`'s log in its gate and refuses while a STOP holds. Only a `stop_cleared` entry with a note (the recorded review) lifts it, which matches decision 7's "an automatic STOP holds until the case is reviewed". A dispatch whose outcome was not recorded also blocks every later dispatch (A5.5). **Corrected by A5.10 (finding 1):** as first written, a STOP could be lost: a `cancelled sandbox_failure` line was accepted without a STOP, so dropping a trailing `stop` line let the next block go. Now a `sandbox_failure` block entry needs the STOP logged before it, and the runner logs the STOP first; dropping either line leaves the block open, which holds every later block. `stopped` and `not_started stop` already needed a STOP. A usage limit, rate limit, service outage or `operator_cancel` cancels the block without a stage STOP, by design (D4). **Corrected by A6 (§12):** no longer; every cancellation now comes with a stage STOP, logged first (owner decision: "Any interruption STOPs the stage").
 - **The block runner's decision after each run** (`after_run`, `stage1_dispatch.py after-run`), from `launch-run-cc.sh`'s exit codes:
 
   | Seen after the run | Block log | Stage STOP |
@@ -1051,8 +1053,10 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
   | any other exit | `stopped` | `launcher_error` |
 
   After the last run with "continue", the runner logs `completed`. A test checks that every decision makes a valid block log entry.
+
+  **Corrected by A6 (§12):** every decision but "continue" now stops the stage. A usage or rate limit is `cancelled` with that cause and STOP (a resource pause); an outage-type error is `external_outage`; a run-level infrastructure cause or an unrecognised CLI error is `unknown_error` (no longer `operator_cancel`); a missing or corrupt record is `missing_record` (no longer `stopped`); each with the same STOP cause, logged first.
 - **Usage-limit detection** (`classify_session`, `stage1_dispatch.py classify`) reads the run's `driver/transcript.ndjson`, as `cc_adapter` reads it:
-  - a session that ended on an error (no result event that `cc_adapter.result_outcome` accepts) is `usage_limit` when the result text says "usage limit", "hit your (usage) limit" or "out of (extra) usage"; `rate_limit` when it says "rate limit", or when the provider retries after the last assistant turn end in a rate-limit error; `service_outage` for "overloaded", "service unavailable", "internal server error" or retries ending in an overload or server error;
+  - a session that ended on an error (no result event that `cc_adapter.result_outcome` accepts) is `usage_limit` when the result text says "usage limit", "hit your (usage) limit" or "out of (extra) usage"; `rate_limit` when it says "rate limit", or when the provider retries after the last assistant turn end in a rate-limit error; `service_outage` for "overloaded", "service unavailable", "internal server error" or retries ending in an overload or server error (renamed `external_outage` by A6; such an error is replaceable only when its outage evidence verifies);
   - a session killed while still retrying is classified from its trailing retries;
   - a session that ended normally is never a limit, whatever its result text says: that text is the agent's own. **Corrected by A5.10 (finding 2):** as first written, a successful result whose whole text was `Claude AI usage limit reached|<epoch>` was classed `usage_limit`, so the agent or the task could cancel a block. Only CLI-authored signals now count: a result with `is_error` true, and `api_retry` events;
   - a recovered retry, and an error this does not recognise, give nothing: the run stays a run-level `provider_error`, which the resolver already makes infrastructure (`block_invalidated:provider_error`).
@@ -1114,7 +1118,7 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 
 1. **A STOP could be lost.**
    - **The defect:** `cancelled` with cause `sandbox_failure` was accepted with no STOP in force. The runner's lines were `cancelled`, then `stop`; with the `stop` line not committed, the gate allowed the next block.
-   - **The fix:** a `sandbox_failure` block entry (`cancelled` or `not_started`) needs the STOP logged before it (`schedule.STOP_REQUIRED_CAUSES`); the runner logs the STOP first. No other cause `after_run` pairs with a stage STOP is a `cancelled` entry: the rest are `stopped`, which already needed a STOP, or `cancelled operator_cancel` for a missing record (finding 9), whose STOP is `launcher_error`. **Still open there:** dropping the STOP *and* replacing the block's closing line with `cancelled operator_cancel` would pass the gate; that is a falsified log, which the analysis-time prefix check of every dispatch's own log (A5.3) catches, not the gate. **Corrected by A5.11 (finding 3):** that check was not yet enforced anywhere; `merge` and `stage1_inputs.py` now make it.
+   - **The fix:** a `sandbox_failure` block entry (`cancelled` or `not_started`) needs the STOP logged before it (`schedule.STOP_REQUIRED_CAUSES`); the runner logs the STOP first. No other cause `after_run` pairs with a stage STOP is a `cancelled` entry: the rest are `stopped`, which already needed a STOP, or `cancelled operator_cancel` for a missing record (finding 9), whose STOP is `launcher_error`. **Still open there:** dropping the STOP *and* replacing the block's closing line with `cancelled operator_cancel` would pass the gate; that is a falsified log, which the analysis-time prefix check of every dispatch's own log (A5.3) catches, not the gate. **Corrected by A5.11 (finding 3):** that check was not yet enforced anywhere; `merge` and `stage1_inputs.py` now make it. **Corrected by A6 (§12):** every `cancelled` entry, whatever its cause, now needs the STOP logged before it (`STOP_REQUIRED_CAUSES` is gone), and a missing record is `cancelled missing_record`.
    - **Test:** both entries without a STOP are refused; the full log, and the log missing its last line or its last two lines, each refuse the next block.
 2. **The agent's own text could cancel a block.**
    - **The defect:** a *successful* result whose text was `Claude AI usage limit reached|<digits>` was classed `usage_limit`, and `after_run` cancelled the block: the agent, or the task content, could choose which blocks count, possibly by arm.
@@ -1126,7 +1130,7 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
    - **Test:** each case is refused by `analyze.py`, by `block_events` and by `check_block_log_against`, with the same reason.
 4. **A dispatch refused before any run blocked the stage for good, unless the log lied.**
    - **The defect:** the gate accepted only closures that need `started`, so a deployment with no run could be closed only by logging a start that never happened.
-   - **The fix:** `not_started` (for example `operator_cancel`) closes a deployed block for the gate (`CLOSED_FOR_DISPATCH`); such a block is replaceable, as any block that never started.
+   - **The fix:** `not_started` (for example `operator_cancel`) closes a deployed block for the gate (`CLOSED_FOR_DISPATCH`); such a block is replaceable, as any block that never started. **Corrected by A6 (§12):** a refused dispatch is an interruption and is never replaced; only a verified external outage is.
    - **Test:** the honest path in full: B01's dispatch refused; `not_started B01 operator_cancel`; B02–B16 allowed in turn; `replaced B01`, a new schedule and approval; B01-R allowed, also with the approval commit's older log that lacks `replaced`.
 5. **The sealed order was not enforced.**
    - **The defect:** any unlogged block could go first, so the operator could pick the order (hard blocks first, say), against A3.1's sealed random order.
@@ -1135,7 +1139,7 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 6. **The log could end in any byte.** A5's removal of the newline check (as "implied") was wrong: replacing the last newline with another byte was accepted. The check is back.
 7. **Loose timestamps.** `\d` matched Unicode digits, and `approved_utc` was checked by its shape only (`2026-99-99T99:99:99Z` passed). Both now take ASCII digits, and `approved_utc` must be a real instant (`strptime`), like the block log's times.
 8. **A block schedule's embedded schedule need not be canonical.** Another key or run order gave the same content with another SHA-256 than the committed schedule's. `validate_block_schedule` and `load_stage1` now require `schedule.stage1_canonical_bytes`, and `check_block_schedule` (`check-dispatch --block-schedule`) checks a dispatch's block schedule against the approval's schedule SHA-256 and block; part B calls it.
-9. **A missing run record gave "continue".** Exit 0 or 1 with no capture, or a missing, unreadable or non-object `run-status.json`, or one without a boolean `valid`, now cancels the block as `operator_cancel` and stops the stage (`launcher_error`). **Corrected by A5.11 (finding 2):** under the STOP it raises, the block now closes as `stopped`. The resolver already classes such a run `no_record` (or unreadable), infrastructure, so the block is infrastructure-invalid either way. Decision 7 still comes first: an unrecorded run with a written placeholder is a `sandbox_failure` (a test).
+9. **A missing run record gave "continue".** Exit 0 or 1 with no capture, or a missing, unreadable or non-object `run-status.json`, or one without a boolean `valid`, now cancels the block as `operator_cancel` and stops the stage (`launcher_error`). **Corrected by A5.11 (finding 2):** under the STOP it raises, the block now closes as `stopped`. The resolver already classes such a run `no_record` (or unreadable), infrastructure, so the block is infrastructure-invalid either way. Decision 7 still comes first: an unrecorded run with a written placeholder is a `sandbox_failure` (a test). **Corrected by A6 (§12):** the block now closes as `cancelled missing_record` (an interruption) under the STOP `missing_record`; it counts in the infrastructure rate and is never replaced.
 
 **Tests now:** `live/test_stage1_dispatch.py` has 58 cases; the live suite has 399. Four existing cases changed, each because its finding changed the rule: the refusal message of finding 3; a dispatched block logged `not_started` is now allowed (finding 4); the replacement case closes every original first (finding 5); the legacy text is no longer a limit on a successful result (finding 2).
 
@@ -1156,13 +1160,13 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
      - **At the gate:** a block logged `not_started` must have exactly one deployment in its environment, the refused dispatch it records (`check_single_use.check_stage1`). So a block that was never dispatched cannot be closed to bring a later one forward.
    - **Blocks a STOP keeps from starting:** an explicit `not_started … stop` entry is no longer accepted (**corrected by A5.12, finding 1:** no `not_started` entry of any kind is accepted while a STOP holds). Such a block is not logged at all: it keeps its place in the sealed order and runs after `stop_cleared`, and if the stage ends under the STOP the resolver reads it as `not_started`, cause `stop` (`final_block_states`), so it never counts. This was preferred to "replace them, in order": a replacement would move the block to the end of the stage, which is itself a change of order, while leaving it unlogged changes nothing.
    - **A later block's deployment no longer holds an earlier block** (A5.10's rule, reversed): with the order rule, a later block's deployment can only be a dispatch its own gate refused. Holding the earlier block until that later block is closed would deadlock, because it can be logged `not_started` only when it is due.
-   - **What stays possible, and is visible:** an operator can still spend a block's environment, by dispatching it out of turn and having it refused, or by cancelling a block that runs. That block is then logged `not_started` (or `cancelled operator_cancel`) at its turn and runs last as its replacement. This moves one block to the end, at the cost of an attempt that counts in the infrastructure rate and is recorded, never silently.
+   - **What stays possible, and is visible:** an operator can still spend a block's environment, by dispatching it out of turn and having it refused, or by cancelling a block that runs. That block is then logged `not_started` (or `cancelled operator_cancel`) at its turn and runs last as its replacement. **Corrected by A6 (§12), the owner's decision on this residual:** such a block is never replaced (an interruption is never replaceable, and eligibility is derived from verified outage evidence), so spending a block's environment can no longer defer it: its slots are not counted, it counts in the infrastructure rate, and it STOPs the stage. This moves one block to the end, at the cost of an attempt that counts in the infrastructure rate and is recorded, never silently.
    - **Tests:** a `not_started` with no deployment, and two in a row, are refused, and two deployments are also refused; the honest path passes (and A5.10's full honest path still passes). Out-of-order `not_started`, out-of-order `started` and a skipped block are refused by the log check and by the gate. `not_started … stop` is refused, and a STOP-held block runs in its place after `stop_cleared`, before the next one. Replacements follow their originals' order in the sequence and in the dispatch plan.
 2. **A STOP was passed by completing the open block.**
    - **The defect:** `opened`, `started B01`, `stop operator`, `completed B01`, `stop_cleared` was accepted, and B01 counted.
    - **The fix:** while a STOP is in force, an open block closes only as `stopped` or as `cancelled sandbox_failure`; `completed` and every other `cancelled` cause are refused.
-   - **`after_run`, made consistent:** every decision that raises a stage STOP now closes the block as `stopped` or as `cancelled sandbox_failure`, and no other decision uses those. The broken-record decision of A5.10 finding 9 changes from `cancelled operator_cancel` to `stopped` (the resolver then sets the block aside as stopped, outside the infrastructure rate).
-   - **Tests:** `completed`, `cancelled usage_limit` and `cancelled operator_cancel` after a STOP are refused, each with the `stop_cleared` that would follow; `stopped` and `cancelled sandbox_failure` are accepted. The test of every runner decision now checks the whole logged sequence against the schedule.
+   - **`after_run`, made consistent:** every decision that raises a stage STOP now closes the block as `stopped` or as `cancelled sandbox_failure`, and no other decision uses those. The broken-record decision of A5.10 finding 9 changes from `cancelled operator_cancel` to `stopped` (the resolver then sets the block aside as stopped, outside the infrastructure rate). **Corrected by A6 (§12):** a decision that raises a STOP now closes the block as `stopped` (an unexpected launcher outcome or a STOP file) or as `cancelled` with the STOP's own cause (every A6 block cause, the broken record's being `missing_record`).
+   - **Tests:** `completed`, `cancelled usage_limit` and `cancelled operator_cancel` after a STOP are refused, each with the `stop_cleared` that would follow; `stopped` and `cancelled sandbox_failure` are accepted. The test of every runner decision now checks the whole logged sequence against the schedule. **Corrected by A6 (§12):** a `cancelled` entry with any block cause is now accepted after its STOP (and refused without one); `completed` stays refused.
 3. **`merge` did not verify the per-dispatch block logs.**
    - **The defect:** A5.3 said each dispatch's own `sealed/block-log.jsonl` must be a byte prefix of the final log, but `merge()` never read it.
    - **The fix:** `schedule.check_dispatch_log`: the store's own log must exist (a regular file, not a link), be a valid block log, be a byte prefix of the final log, and record the store's block as `started` (a store exists only for a dispatch that started its block; a refused dispatch leaves none). It also covers, through the final log, which is itself checked against the final schedule, its validity for the store's schedule version. **Corrected by A5.12 (finding 2):** it did not: in `stage1_inputs.py` nothing tied the store's block schedule to the final schedule or the log to the store's schedule, so a block schedule of another seed passed.
@@ -1207,7 +1211,7 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
    - **Tests:** the different-seed store is refused by `stage1_inputs.py` and by `merge`. A dispatch log that records `replaced` for a block its schedule version has no replacement of is refused, and the same log with the version that holds the replacement passes. The final log without the final schedule is refused, and so are three invalid final schedules.
 3. **An unrecognised CLI error let the block's second run start.**
    - **The defect:** `classify_session` gave nothing for an error result (`is_error` true) that matched no usage, rate or outage text, and `after_run` continued. The resolver later classed the run `provider_error` and invalidated the block, but the second run had been spent.
-   - **The fix:** after the checks of A5.6, `after_run` calls the resolver's own `stage1_record.run_cause` on the same results entry, so the classification is shared, not duplicated. Anything it classes as run-level infrastructure cancels the block at once: `provider_error`, `launcher_stopped`, `run_invalid` and `arm_mismatch`. So does any session whose last result the CLI marked `is_error` (other than the turn limit), whatever `run-status.json` says. The block's cause is `operator_cancel` (the harness cancels the rest); the run keeps its own cause in the record (`outcome_before_block_rule`). A recognised limit keeps its own cause, as before.
+   - **The fix:** after the checks of A5.6, `after_run` calls the resolver's own `stage1_record.run_cause` on the same results entry, so the classification is shared, not duplicated. Anything it classes as run-level infrastructure cancels the block at once: `provider_error`, `launcher_stopped`, `run_invalid` and `arm_mismatch`. So does any session whose last result the CLI marked `is_error` (other than the turn limit), whatever `run-status.json` says. The block's cause is `operator_cancel` (the harness cancels the rest); the run keeps its own cause in the record (`outcome_before_block_rule`). **Corrected by A6 (§12):** the block's cause is now `unknown_error`, and the stage STOPs. A recognised limit keeps its own cause, as before.
    - **Tests:** five cases cancel, each checked end to end: logged as the runner logs it, `schedule.py next` on the block schedule hands out no second run (exit 3). The cases are an unrecognised CLI error recorded as a provider error; the same error with any `run-status.json`; a provider error; another run-level reason; and a launcher stop. A scope violation alone, a valid run, a clean success result and the turn limit (which the CLI marks `is_error`) continue.
 
 **Tests now:** `live/test_stage1_dispatch.py` has 67 cases; the live suite has 408. Existing cases changed only where these findings change an interface: `stage1_inputs.build` takes the final schedule, and an invalid block schedule's message is now the shared check's.
@@ -1219,3 +1223,149 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 - **Then:** all 132 rules that still apply were caught; 31 earlier mutants no longer apply, because their code was removed or rewritten.
 
 **Not changed, as instructed:** the operator's power to move a block to the end by spending its environment (A5.11), which is with the owner as a decision.
+
+## 12. Amendment A6 (2026-12-01): Stage 1 replacement and interruption policy (owner decisions)
+
+**Why:** the operator residual that A5.11 recorded (an operator could spend a chosen block's environment so that it ran last, as its replacement) went to the owner as a decision. The owner's answers amend owner decision 4 (the rerun rule, `G3-GAP-CHECK.md` §6) and change how the stop rule (decision 1) treats missing slots. No Stage 1 run exists, so no outcome is known. §1–§11 are unchanged, except for notes marked "Corrected by A6" where §11's text became wrong.
+
+**The owner's answers, verbatim (2026-12-01):**
+- **Policy:** "Adopt consensus (Recommended)". Replace a block only after a provider or GitHub outage verified by two sources: the run's own error, plus a matching official status-page incident. Never replace usage or rate limits; they are a separate "resource constraint" that pauses the stage. Never replace an operator cancel, a timeout, runner loss, an unknown error or a missing record. Replacement eligibility is computed by code. Any interruption STOPs the stage, and clearing the STOP never authorises a replacement.
+- **Cap:** "2 per stage (Recommended)". At most 2 replacement blocks in Stage 1, and at most one per original block.
+- **Stop rule:** "Bounds (Recommended)". Missing slots are resolved by bounds: the rule is decided when the outcome is certain whatever the missing slots would have been, and undecided (the stage is inconclusive) only when the bounds straddle the threshold. The threshold itself does not change.
+- **Checkpoints:** "Yes (Recommended)". Part B / H6: encrypted transcript checkpoints every 1–2 minutes during a run, with public-key encryption so that the runner never holds the decryption key.
+
+**Contract and schemas:** `CONTRACT = "STAGE1-RECORD.md v5"`. The record's schema stays `aqd-phase-3.3-stage1-record-v2`, with new summary fields only. New: the outage evidence record `aqd-phase-3.3-outage-evidence`, schema 1 (A6.2), verified by `phase-3.2/harness/outage_evidence.py` (stdlib only, next to `schedule.py`, so that `schedule.py`, `analyze.py`, the resolver and the gate share one verifier).
+
+**A6.1 The cause taxonomy** (one list, `schedule.BLOCK_CANCEL_CAUSES` = `stage1_record.BLOCK_INFRA_CAUSES`, classes in `stage1_record.CAUSE_CLASS`; a test pins them equal):
+
+| Class | Causes | Replaceable? | Stage |
+|---|---|---|---|
+| `external_outage` | `external_outage` (was `service_outage`) | only when its outage evidence verifies (A6.2) | STOP |
+| `resource_constraint` | `usage_limit`, `rate_limit` | never | STOP, a resource pause: cleared only with a note `cool-down until <UTC>`, no earlier than the STOP |
+| `interruption` | `operator_cancel`, `timeout` (workflow, job or launcher), `runner_loss`, `unknown_error` (an unknown or unverified provider error), `missing_record` (missing or corrupt) | never | STOP |
+| `sandbox_failure` | `sandbox_failure` | never | STOP (decision 7, unchanged) |
+| cut by STOP | `stopped` (an unexpected launcher outcome: exit 20, 21, 2 or other, or a STOP file) | never | STOP (unchanged) |
+
+- **Every cancellation STOPs the stage:** a `cancelled` entry, whatever its cause, is accepted only after the `stop` entry it raised (`schedule._replay`). While a STOP holds, an open block closes only as `stopped` or `cancelled`, never `completed`. `not_started` never takes `sandbox_failure`.
+- **The runner** (`stage1_dispatch.after_run`) stops the stage on every outcome but "continue" and closes the block with the STOP's own cause:
+  - a usage or rate limit → that resource constraint;
+  - an outage-type error → `external_outage`;
+  - a run the resolver classes as run-level infrastructure (`stage1_record.run_cause`, shared), or an unrecognised CLI error → `unknown_error`;
+  - a missing or corrupt record → `missing_record`;
+  - a written placeholder or exit 22 → `sandbox_failure`;
+  - exits 20, 21 and 2, any other exit, and a STOP file → `stopped`, as before.
+
+  `timeout` and `runner_loss` are causes the operator logs when a job or runner is lost and no runner decision was made.
+
+**A6.2 Replacement eligibility is derived, never supplied.**
+- **The outage evidence record**, kept with the dispatch evidence and committed beside the block log for the gate. Every key is required, nothing else:
+  - `block`;
+  - `run_id` (the run whose error is cited; null only for a GitHub outage before any run);
+  - `run_error` {`source` cli|github, `error_type`, `http_status` or null, `request_id` or null, `utc`}: the run's own error;
+  - `incident` {`provider` anthropic|github, `incident_id`, `component`, `started_utc`, `resolved_utc` or null, `raw_json`}: an official status-page incident, its JSON exactly as fetched;
+  - `window` {`start_utc`, `end_utc`}: the attempt's own interval.
+- **The verifier** (`outage_evidence.verify`, deterministic and offline) makes a block eligible only if all of these hold:
+  - the block closed with `external_outage`;
+  - the error is an outage-type error of its source: for the CLI, `api_error` or `overloaded_error`, with HTTP 500, 502, 503, 504 or 529 if a status is given; for GitHub, an Actions service failure. Never a rate limit (`rate_limit_error`, 429) and never a generic or unknown error;
+  - the provider matches the source (cli → anthropic, github → github);
+  - the raw JSON is from that provider's official status page, and is the cited incident;
+  - the incident lists the cited component, which is one the run depends on (the Claude API or Claude Code; GitHub Actions);
+  - the cited start and end equal the raw `started_at` and `resolved_at`;
+  - the window contains the error and overlaps the incident's interval (an unresolved incident is open-ended).
+
+  Beside the verifier (`schedule.evidence_run_problem`, and the resolver), the cited run must be one of the replaced block's runs.
+- **Where it is enforced:**
+  - the block log: `replaced` only for a block closed by `external_outage`, at most twice;
+  - `schedule.py replace-block`: now requires `--block-log` and `--outage-evidence` (`replace_block_verified`);
+  - `schedule.final_block_states` (so the resolver's block events and `analyze.py`): every `replaced` entry verified (`verify_replacements`);
+  - the resolver: `--outage-evidence`; every replacement must verify;
+  - `analyze.py`: a Stage 1 schedule with a replacement block is refused without the block log and the evidence;
+  - the gate (`check_dispatch`): every replacement in the log must verify.
+
+  `stop_cleared` never makes anything eligible: eligibility depends only on the cause and the evidence.
+- **The library's `add_block_replacement`** keeps the slot mechanics (and the cap) and is what `replace_block_verified` calls. A schedule extended through the library without evidence is still refused by every reader above.
+- **Not verified:** the status pages' component names, page URLs and incident JSON shape (Atlassian Statuspage v2), and the CLI's error type names. They are pinned in `outage_evidence.py` from public knowledge; part B checks them against archived JSON and the pinned CLI before Stage 1. Building the record from a run's capture (the error, its request ID and time) is also part B's.
+
+**A6.3 The cap:** at most 2 replacement blocks per Stage 1 schedule (`MAX_REPLACEMENTS`), one per original, never a replacement of a replacement. It is enforced by `add_block_replacement` (and so `replace-block`), `validate_stage1` (and so every block schedule and the native preflight), the log replay, and the resolver.
+
+**A6.4 The infrastructure rate (the 10% rule):**
+- **The denominator** is fixed: the original scheduled run slots, 28. More than 10% means 3 or more.
+- **The numerator** counts every infrastructure-invalid run attempt, original or replacement, failed replacements included; a successful replacement never erases its original's count.
+- **Resource constraints and interruptions count** (the conservative reading, consistent with D4, which counted usage limits as infrastructure). They are also reported apart, by class and arm (`infrastructure_invalid_by_class`).
+- **Attempts cut by STOP, or kept from starting by it, stay outside**, as §2 and §3 rule 5 fix (see "Conflicts", below).
+- New summary fields: `infrastructure_rate_denominator` and `infrastructure_invalid_by_class`. `attempts_started_or_cancelled` is still reported.
+
+**A6.5 The stop rule by bounds** (`stage1_record.stop_rule_bounds`): `observed_successes`, `missing_slots` (hard control slots not counted, for any reason), `min_possible` = observed and `max_possible` = observed + missing.
+- **The decision** is `stop` when the minimum is at least 7, `continue` when the maximum is below 7, and `undecided` only when they straddle 7. It is never decided without the 8 slots, and nothing is imputed.
+- The earlier fields (`successes`, `not_counted`, `decided`) are kept with the same values.
+- `analysis-plan-phase3.3.json` pins neither the stop rule's semantics nor the 10% rule, so nothing protected changed.
+
+**Conflicts with earlier texts, not resolved here (for the owner and the coordinator):**
+1. `G3-GAP-CHECK.md` §6, decision 4 (protected), `STAGE0-SOLO.md` D4 ("the block is rerun once") and `STAGE0-PLAN.md` D4 ("at most one rerun per slot") still state the old rerun rule, as does §3 rule 2 of this record (a block that is infrastructure-invalid, cut by STOP or kept from starting by it may be replaced once). A6 follows the owner's new decision; those files and §3 were not edited.
+2. §2 and §3 rule 5 keep blocks cut by STOP (the `stopped` launcher outcomes: auth, isolation, refused, unknown exit) outside the infrastructure rate. The conservative reading would count them. This text is pre-registered, so it was kept, and the question is left open.
+3. §4 (v1) defined the rate over every attempt that started or was cancelled, original and replacement. `STAGE0-SOLO.md` D4 also says that "the >10% denominator (including cancelled runs)" is fixed in advance. A6.4 replaces the denominator with the fixed 28, by the coordinator's instruction. With up to 2 replacements it is stricter: 3 of 28 exceeds, where 3 of 31 did not. Whether this needs the owner's explicit word over D4 is left to the owner.
+
+**Tests:** `live/test_stage1_a6.py`, 15 cases. They cover:
+- the shared taxonomy;
+- a STOP for every cancellation;
+- the cool-down;
+- every runner decision;
+- the verifier, its 33 refusals and its command line;
+- refusal of every ineligible closure in the log;
+- eligibility in `replace-block`, the final states, the resolver and `analyze.py`;
+- a cleared STOP granting nothing;
+- the cap in all four places;
+- the rate (2 of 28 within; exactly 3, and 4, exceeding; a failed replacement counted; classes by arm; a STOP cut outside);
+- the bounds for every split of 0 to 8 missing slots, and through the resolver.
+
+They fail at `30b40ef`: the module does not import there (no `outage_evidence.py`); with that module supplied, 13 of 15 fail or error there, the two that pass being the verifier's own tests. The live suite has 423 tests.
+- **Existing tests changed where A6 changes a rule:**
+  - every cancellation in a log fixture gets its STOP and its clearing;
+  - `service_outage` is now `external_outage`;
+  - replacement fixtures use verified evidence (`a6_fixtures.py`, synthetic incidents);
+  - a refused dispatch, a STOP cut and a usage limit are now refused as replacements;
+  - the runner's decisions stop the stage;
+  - the contract is v5.
+- **Broken on purpose:** 53 A6 rules were broken one at a time, running `live/test_stage1_*.py`. 49 were caught on the first pass. Of the 4 survivors:
+  - 2 were implied and are removed: the evidence's integer HTTP-status check (only the listed statuses pass) and the resolver's branch on the block state (a completed or stopped block has no outage cause);
+  - 1 test was too weak: an impossible cool-down date that also sorts earlier. It now uses a later impossible date;
+  - 1 is an equivalent mutant: the decision taken from the maximum instead of the minimum, which cannot differ once both agree.
+
+  Then all 50 applicable non-equivalent rules were caught.
+- **After that:**
+  - the 10% limit loosened to 11% survived, because the rate test stepped from 2 to 4 attempts. An exact 3-of-28 case now catches it.
+  - The earlier mutant list (163 rules, A5.10 to A5.12) was re-run against this code with `live/test_stage1_dispatch.py`. 125 rules apply and all are caught. Of the 38 that no longer apply, 31 did not apply before either. A6 rewrote the code of the other 7:
+    - 4 are covered by A6 rules: replacing a completed block, the STOP before a sandbox failure, the closures under a STOP, and the broken record's cause;
+    - 3 were ported to the new code and are caught: the gate's log check against the schedule, `analyze.py` reading the final states, and no explicit `not_started` STOP.
+- **Totals:** in all, 57 A6 rules: 55 apply, 54 are caught and 1 is equivalent.
+- **Bytecode caching off:** both lists were run again with it off, and gave the same counts. With caching on, a restore within the same second, to a file of the same size, can leave stale bytecode in place.
+
+**A6.6 The part-B plan, updated** (adds to A5.9; text only):
+1. **`completed` is logged last:** only after scoring, the results record's validation, the encrypted evidence's creation and verification, and a durable upload. Anything less ends as a cancellation with its STOP.
+2. **The gate is the enforcement boundary:**
+   - it runs in a job with no environment and `deployments: read` only;
+   - it reconciles the previous Stage 1 run's GitHub metadata (run ID, latest attempt, job conclusions, deployment, the block log's terminal state, durable evidence) and refuses on any mismatch;
+   - the `workflow_run` monitor on `main` only records interruptions, never executes artifacts, and has the least privilege;
+   - the block log records the run ID, attempt, workflow SHA, job ID and deployment ID of each dispatch.
+3. **`run_attempt == 1`** is checked in the gate, in the environment job's job-level `if`, and again in its first step.
+4. **Concurrency:** `cancel-in-progress: false` and `queue: max`. The gate stays authoritative for order (A5.11).
+5. **Blinding:** no agent stdout or stderr, transcript, code, scorer output, scores or token counts in the Actions log; only neutral heartbeat or status lines; no `tee` and no `set -x`.
+6. **Checkpoints** (owner decision): encrypted, public-key checkpoints of the transcript every 1–2 minutes, the runner never holding the decryption key, and a per-run evidence inventory even when nothing survived.
+7. **Deployment provenance:** each deployment tied to its approved workflow run, and an unexpected deployment refused. The final listing is read with `per_page=100`, all pages, verified complete and archived (A5.12), with the analysis-time verifier of every `not_started` entry's deployment.
+8. **Subscription operating conditions:** no other Claude usage during Stage 1; a cool-down after a resource constraint (recorded in the clearing note); UTC timestamps throughout; token use per run, by arm.
+9. **The operator's actions:**
+   - **permitted:** dispatching the next block in order; logging the outcomes the job printed; recording a cool-down or a review in a `stop_cleared` note; archiving the outage evidence;
+   - **prohibited:** dispatching out of order; re-running a workflow or a job; editing or dropping block log lines; replacing a block by hand; clearing a STOP without its review or cool-down; any other Claude usage during Stage 1.
+10. **The adversarial rehearsal table:**
+    - out-of-order dispatch;
+    - cancels before and after the first response;
+    - usage and rate limits;
+    - a verified and an unverified outage;
+    - a re-run of the whole workflow, of the failed jobs only, and of the gate alone;
+    - simultaneous and pending dispatches;
+    - a cancel before evidence packaging;
+    - monitor failure;
+    - missing calibration slots and the bounds;
+    - a removed evidence artifact;
+    - plus the reproductions of A5.11 and A5.12.
+11. **The admin-trust residual:** the owner is the repository administrator, so no in-repo check can prevent a deliberate rewrite of the log, the evidence or the workflow. This is documented and accepted; the hashes (the log's head SHA-256, the evidence bundles, the final listing) are anchored publicly.
