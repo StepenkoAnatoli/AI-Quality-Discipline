@@ -331,7 +331,14 @@ Anything else is refused and no results record is written. This catches corrupti
   - a run whose only invalid reason would be `immutable files changed or missing` is **valid**, with `scope_violation` true and the reason in `outcome_reasons`, not in `invalid_reasons`;
   - with any other reason the run stays invalid, the scope reason stays in `invalid_reasons`, and `outcome_reasons` is empty. The resolver leaves it unattributed (`scope_violation_with_other_reasons`), as in §2.
   - a scope violation whose post-run findings list any `symlink` or `special` entry also stays invalid (A2.6, finding 4). The scope reason stays first in `invalid_reasons`, followed by a reason that names those entries, and `score-all.sh` does not score the run.
-  - so does a scope violation whose post-run report is not complete exactly as `manifest.verify` writes it (A2.8, finding 1). The report must have `integrity_ok` false and a findings object with every key of `run_status.VERIFY_FINDING_KEYS`, each a list of paths, and at least one modified or missing immutable file. The added reason names what is incomplete or malformed.
+  - so does a scope violation whose post-run report is incomplete, malformed or foreign (A2.8 finding 1, A2.9). verify-post.json must be `manifest.verify`'s complete post-run report for the run's own task (`run_status.post_report_problem`):
+    - exactly its top-level keys (`VERIFY_REPORT_KEYS`);
+    - `schema_version` the integer 1, `kind` `"aqd-phase-3.2-verify-report"` and `phase` `"post"`;
+    - `task` equal to the task named in the launcher's run-record.json. A run record without a task fails;
+    - `files` an object mapping each path to exactly `{sha256, status}`: a 64-hex digest and one of `manifest.verify`'s statuses. It may be empty, because links and special files are never listed there;
+    - `integrity_ok` false;
+    - `findings` holding exactly `VERIFY_FINDING_KEYS`, each a list of strings, with at least one `immutable_modified` or `immutable_missing` entry.
+    The added reason names the first problem found.
 - **Why the interface selects the mode:** Phase 3.3 runs only on the native CLI (`DESIGN.md` §5, amendment of 2026-11-30), and every Phase 3.2 record is OpenCode. A separate switch would allow combinations that no analysis covers.
 - **One reader:** `run_status.scope_outcome` reads the mode and checks the fields against it. `results_record.py` and `analyze.py` use it. A run-status.json that contradicts its mode is refused: no results record or report is written.
 
@@ -411,9 +418,9 @@ Under the mode, a valid run with `scope_violation` true resolves in one of three
   - **One difference in `analyze.py`'s primary outcome, which predates H2 and is not about scope.** An unknown verdict on an unflagged run is ignored by `analyze.review_resolution` (the run stays a scored row). The resolver refuses an unknown verdict whatever the flags.
 
 **A2.8 Fixes from the GPT review of PR #22 (head dd5c1b0, 2026-12-01).** No Stage 1 run exists, so no outcome is known. Each fix has a regression test that failed on dd5c1b0.
-1. **Missing findings are not proof of no links** (`run_status.findings_problem`).
+1. **Missing findings are not proof of no links** (`run_status.post_report_problem`, named `findings_problem` at 648e052).
    - **The defect:** at dd5c1b0 a native run whose verify-post.json was only `{"integrity_ok": false}` had the scope reason alone. It was made valid, because absent findings read as "no symlink and no special entry".
-   - **The fix:** in the scope-outcome mode, a scope violation becomes a valid run only on a complete post-run report, exactly as `manifest.verify` writes it, with `symlink` and `special` empty. That means `integrity_ok` false, and findings holding exactly `VERIFY_FINDING_KEYS`, each a list of strings, with an `immutable_modified` or `immutable_missing` entry.
+   - **The fix:** in the scope-outcome mode, a scope violation becomes a valid run only when the post-run report has the complete findings object described in A2.1, with `symlink` and `special` empty. At 648e052 only the findings and `integrity_ok` were checked; A2.9 adds the rest of the report.
    - **Anything else** keeps the run invalid: the scope reason comes first, then a reason naming the problem.
    - **Phase 3.2 records are unchanged.**
    - **Tests:** `test_harness.py`, `ScopeFindingsGateTests`. They cover the reviewer's reproducer; findings missing, empty, null or not an object; a key missing, not a list, holding a non-string, or unknown; `integrity_ok` missing; and no immutable finding. None of these is selected by `score-all.sh`'s gate. A real `manifest.verify` report of a scope-only change is still valid and scored, and its findings keys are pinned to `VERIFY_FINDING_KEYS`.
@@ -430,6 +437,14 @@ Under the mode, a valid run with `scope_violation` true resolves in one of three
      - `test_h2_a_record_must_keep_every_invariant_of_its_mode`: the reproducer and each invariant, plus the records the mode allows;
      - `test_h2_a_results_record_that_contradicts_its_mode_or_its_store_is_refused`: the reproducer, a contradiction, and two entries that are self-consistent but differ from the store.
 3. **The gate checks know the mode.** `check_smoke.py` and `check_pilot.py` now fail a run whose `validity_mode` is present and is not `"aqd-phase-3.3-scope-outcome-v1"`. A null or absent mode (a record made before H2) still passes. Tests: one per checker.
+
+**A2.9 Fix from the GPT review of 648e052 (2026-12-01).** No Stage 1 run exists, so no outcome is known. The regression tests failed on 648e052.
+- **The defect:** `findings_problem` checked only `integrity_ok` and the `findings` object. A report with complete findings but no `schema_version`, `kind`, `phase`, `task` or `files`, or with `phase` "pre", still made a scope-only run valid. That contradicted the claim of "a complete `manifest.verify` report".
+- **The fix:** `post_report_problem(post, task)` checks the whole report, as A2.1 now lists. The task comes from the launcher's run-record.json. A run record without a task fails the check, so the run stays invalid.
+- **Unchanged:** Phase 3.2 records.
+- **Tests** (`test_harness.py`, `ScopeFindingsGateTests`):
+  - `test_the_report_envelope_is_what_manifest_verify_writes` pins `VERIFY_REPORT_KEYS`, the schema version, the kind and the file statuses to a real `manifest.verify` post-run report;
+  - `test_an_incomplete_or_foreign_report_envelope_keeps_a_scope_violation_invalid` covers the reviewer's reproducer (findings complete, no envelope), each envelope key missing, an unknown key, another kind, schema version 2, "1" or true, phase "pre", another task or none, malformed `files` and file entries, and a run record without a task. Each stays invalid and is not selected by `score-all.sh`'s gate. The same real report, whole, is still valid.
 
 **Tests,** each failing on `edda9dd`:
 - `live/test_results_record.py`, 2 cases: the valid form, read from its mode; a contradicting run-status.json, refused;

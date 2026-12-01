@@ -530,12 +530,17 @@ class RunStatusInterfaceTests(Workdir):
         self.assertFalse(self.status(cap, "control")["valid"])
 
     # ---------------------------------------------------------------- H2: scope violations as an outcome
-    def scoped(self, group="treatment", integrity_ok=False, **capture):
-        cap = self.capture(group, session(group), run_status.expected_home_listing(group, "claude-code"), **capture)
-        # A complete findings object, as manifest.verify writes it (GPT review of PR #22, finding 1).
+    def scoped(self, group="treatment", integrity_ok=False, record_changes=None, **capture):
+        # The launcher's run record names the task; the post-run report is manifest.verify's complete report for it
+        # (GPT review of PR #22, finding 1, and of 648e052).
+        cap = self.capture(group, session(group), run_status.expected_home_listing(group, "claude-code"),
+                           dict({"task": "NEW-02"}, **(record_changes or {})), **capture)
         findings = {k: [] for k in run_status.VERIFY_FINDING_KEYS}
         findings["immutable_modified"] = ["tests/baseline/test_x.py"]
-        cc._write(os.path.join(cap, "verify-post.json"), {"integrity_ok": integrity_ok, "findings": findings})
+        cc._write(os.path.join(cap, "verify-post.json"), {
+            "schema_version": 1, "kind": "aqd-phase-3.2-verify-report", "phase": "post", "task": "NEW-02",
+            "integrity_ok": integrity_ok, "findings": findings,
+            "files": {"tests/baseline/test_x.py": {"sha256": "cd" * 32, "status": "immutable_modified"}}})
         return cap
 
     def test_h2_a_native_scope_violation_alone_is_a_valid_run_with_its_reason_kept(self):

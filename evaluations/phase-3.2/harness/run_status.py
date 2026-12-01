@@ -38,9 +38,11 @@ mode is recorded:
                like any valid run (score-all.sh), on the pristine project plus the task's mutable files only
                (score_run.py), and is never strictly_correct (analyze.py). With any other reason the run stays
                INVALID: the scope reason stays in `invalid_reasons` (the Stage 1 resolver leaves such a run
-               unattributed) and `outcome_reasons` is empty. So does a scope violation whose post-run report is not
-               complete exactly as manifest.verify writes it (findings_problem: every findings key present and a list
-               of paths, integrity_ok false, an immutable finding), and one whose post-run findings list
+               unattributed) and `outcome_reasons` is empty. So does a scope violation whose verify-post.json is not
+               manifest.verify's complete post-run report for the run's own task (post_report_problem: exactly its
+               top-level keys, schema_version, kind and phase "post", the run record's task, a well-formed files
+               map, integrity_ok false, every findings key a list of paths, an immutable finding), and one whose
+               post-run findings list
                any symlink or special entry, with a reason naming them: score_run.build_tree checks only the
                mutable file itself for a link, so a symlinked parent directory could feed it code from outside the
                agent's tree. `scope_violation` is recorded for every run in this mode.
@@ -68,7 +70,14 @@ SCOPE_OUTCOME_MODE = "aqd-phase-3.3-scope-outcome-v1"
 # The validity mode each interface's runs are recorded under (None: the Phase 3.2 rules, nothing recorded).
 VALIDITY_MODES = {"opencode": None, "claude-code": SCOPE_OUTCOME_MODE}
 # The findings keys manifest.verify writes (a test pins them to its output). In the H2 mode a scope violation is a
-# valid run only on a complete findings object with no symlink and no special entry (findings_problem).
+# valid run only on a complete post-run report with no symlink and no special entry (post_report_problem).
+# The post-run report manifest.verify writes (pinned to its real output by a test): its top-level keys, schema
+# version, kind and per-file statuses (post_report_problem).
+VERIFY_REPORT_KEYS = ("schema_version", "kind", "phase", "task", "integrity_ok", "findings", "files")
+VERIFY_SCHEMA_VERSION = 1
+VERIFY_KIND = "aqd-phase-3.2-verify-report"
+VERIFY_FILE_STATUSES = ("unchanged", "immutable_modified", "mutable_changed", "additive_changed", "additive_new",
+                        "tolerated", "unexpected")
 VERIFY_FINDING_KEYS = ("immutable_modified", "immutable_missing", "mutable_changed", "mutable_missing",
                        "additive_changed", "additive_missing", "additive_new", "tolerated", "unexpected", "symlink",
                        "special")
@@ -166,8 +175,8 @@ def build_status(capture, group, started, ended, api_exit, driver_exit, step, in
                        f"{sorted(set(listing) ^ set(expected_home_listing(group, interface)))}")
     if step != "done":
         reasons.append(f"launcher stopped at step {step!r}")
-    reasons.extend(check_run_record(_load(os.path.join(capture, "run-record.json")), group,
-                                    (export_checks or {}).get("model_ref"), interface))
+    run_record = _load(os.path.join(capture, "run-record.json"))
+    reasons.extend(check_run_record(run_record, group, (export_checks or {}).get("model_ref"), interface))
 
     tools = (export_checks or {}).get("tool_counts") or {}
     mode = VALIDITY_MODES[interface]
@@ -175,12 +184,13 @@ def build_status(capture, group, started, ended, api_exit, driver_exit, step, in
     outcome_reasons = []
     if mode == SCOPE_OUTCOME_MODE and reasons == [SCOPE_REASON]:
         findings = post.get("findings")
-        problem = findings_problem(post)
+        problem = post_report_problem(post, (run_record or {}).get("task"))
         linked = {} if problem else {kind: findings[kind] for kind in ("symlink", "special") if findings[kind]}
         if problem:
-            # Missing or malformed findings prove nothing about links (GPT review of PR #22, finding 1).
-            reasons.append(f"scope violation with incomplete or malformed post-run findings ({problem}): never a "
-                           "valid, scored run (the absence of symlink and special entries is not shown)")
+            # An incomplete, malformed or foreign report proves nothing about links (GPT review of PR #22, finding 1,
+            # and of 648e052).
+            reasons.append(f"scope violation with an incomplete, malformed or foreign post-run report ({problem}): "
+                           "never a valid, scored run (the absence of symlink and special entries is not shown)")
         elif linked:
             # score_run.build_tree checks islink on the mutable file only, so a symlinked parent directory would let
             # it read the scored code from outside the agent's tree (review of 8d6a2ab, finding 4). Not scorable.
@@ -208,14 +218,47 @@ def build_status(capture, group, started, ended, api_exit, driver_exit, step, in
     return status
 
 
-def findings_problem(post):
-    """Why a post-run report cannot show a scope violation's workspace is free of symlink and special entries, or
-    None. It must be what manifest.verify writes for a post-run check that failed only on immutable files: an object
-    with integrity_ok false and a findings object holding exactly VERIFY_FINDING_KEYS, each a list of strings, with
-    at least one immutable_modified or immutable_missing entry."""
-    if not isinstance(post, dict) or post.get("integrity_ok") is not False:
+def post_report_problem(post, task):
+    """Why verify-post.json cannot show that a scope violation's workspace is free of symlink and special entries,
+    or None. It must be manifest.verify's complete post-run report for the run's own task (`task`, from the run
+    record) that failed only on immutable files:
+      * an object with exactly VERIFY_REPORT_KEYS;
+      * schema_version VERIFY_SCHEMA_VERSION (an integer), kind VERIFY_KIND, phase "post", task equal to `task`
+        (a non-empty string);
+      * files an object mapping each path to exactly {"sha256": 64 hex, "status": one of VERIFY_FILE_STATUSES}
+        (it can be empty: manifest.verify lists no symlink or special entry there);
+      * integrity_ok false;
+      * findings holding exactly VERIFY_FINDING_KEYS, each a list of strings, with at least one immutable_modified
+        or immutable_missing entry.
+    GPT review of PR #22 (finding 1) and of 648e052 (the report's envelope)."""
+    if not isinstance(post, dict):
+        return "the report is not an object"
+    if set(post) != set(VERIFY_REPORT_KEYS):
+        missing = sorted(set(VERIFY_REPORT_KEYS) - set(post))
+        extra = sorted(set(post) - set(VERIFY_REPORT_KEYS))
+        return f"report keys differ from manifest.verify's (missing {missing}, unknown {extra})"
+    version = post["schema_version"]
+    if not isinstance(version, int) or isinstance(version, bool) or version != VERIFY_SCHEMA_VERSION:
+        return f"schema_version {version!r} is not {VERIFY_SCHEMA_VERSION}"
+    if post["kind"] != VERIFY_KIND:
+        return f"kind {post['kind']!r} is not {VERIFY_KIND}"
+    if post["phase"] != "post":
+        return f"phase {post['phase']!r} is not 'post'"
+    if not isinstance(task, str) or not task:
+        return "the run record names no task to check the report against"
+    if post["task"] != task:
+        return f"the report is for task {post['task']!r}, the run record says {task!r}"
+    files = post["files"]
+    if not isinstance(files, dict):  # it may be empty: links and special files are never listed in it
+        return "files is not an object"
+    for rel, entry in files.items():
+        if not isinstance(rel, str) or not isinstance(entry, dict) or set(entry) != {"sha256", "status"} \
+                or not isinstance(entry["sha256"], str) or not SHA256.match(entry["sha256"]) \
+                or entry["status"] not in VERIFY_FILE_STATUSES:
+            return f"files entry {rel!r} is not {{sha256, status}} as manifest.verify writes it"
+    if post["integrity_ok"] is not False:
         return "integrity_ok is not false"
-    findings = post.get("findings")
+    findings = post["findings"]
     if not isinstance(findings, dict):
         return "findings is not an object"
     if set(findings) != set(VERIFY_FINDING_KEYS):

@@ -785,9 +785,12 @@ class ScoreAllGateTests(TempDirTest):
         files = {"driver/driver-result.json": {"status": "idle"},
                  "export-checks.json": {"valid": True, "tool_counts": {}, "tokens": {},
                                         "model_ref": RunStatusTests.MODEL},
-                 # A complete findings object, as manifest.verify writes it (GPT review of PR #22, finding 1).
-                 "verify-post.json": {"integrity_ok": False, "findings": dict(
-                     {k: [] for k in VERIFY_FINDINGS}, immutable_missing=["TASK.md"])},
+                 # A complete post-run report, as manifest.verify writes it for the run's task (GPT review of
+                 # PR #22, finding 1, and of 648e052).
+                 "verify-post.json": {"schema_version": 1, "kind": "aqd-phase-3.2-verify-report", "phase": "post",
+                                      "task": "NEW-02", "integrity_ok": False,
+                                      "findings": dict({k: [] for k in VERIFY_FINDINGS}, immutable_missing=["TASK.md"]),
+                                      "files": {"calc/core.py": {"sha256": "ab" * 32, "status": "mutable_changed"}}},
                  "run-record.json": record}
         for rel, data in files.items():
             with open(os.path.join(cc, rel), "w", encoding="utf-8") as h:
@@ -816,7 +819,7 @@ class ScoreAllGateTests(TempDirTest):
         digest = "00" * 32
         files = [{"path": "jobqueue/__init__.py", "category": "immutable", "sha256": digest},
                  {"path": "jobqueue/core.py", "category": "mutable", "sha256": digest}]
-        post = manifest.verify({"task": "SYN", "files": files}, tree, "post")
+        post = manifest.verify({"task": "NEW-02", "files": files}, tree, "post")
         self.assertEqual((post["integrity_ok"], post["findings"]["symlink"]), (False, ["jobqueue"]))
         cc = os.path.join(self.tmp, "cc")
         os.makedirs(os.path.join(cc, "driver"))
@@ -862,11 +865,13 @@ class ScopeFindingsGateTests(TempDirTest):
     gate_lines = ScoreAllGateTests.gate_lines
     selected = ScoreAllGateTests.selected
 
-    def native(self, post):
+    def native(self, post, drop_task=False):
         cc = os.path.join(self.tmp, "cc")
         os.makedirs(os.path.join(cc, "driver"), exist_ok=True)
         record = RunStatusTests.record(RunStatusTests, interface="claude-code 2.1.330",
                                        execution_environment="native-claude-code")
+        if drop_task:
+            record.pop("task")
         for rel, data in (("driver/driver-result.json", {"status": "idle"}), ("verify-post.json", post),
                           ("export-checks.json", {"valid": True, "tool_counts": {}, "tokens": {},
                                                   "model_ref": RunStatusTests.MODEL}),
@@ -891,12 +896,67 @@ class ScopeFindingsGateTests(TempDirTest):
                           "sha256": manifest.sha256_file(os.path.join(tree, rel))})
             with open(os.path.join(tree, rel), "w", encoding="utf-8") as h:
                 h.write(final)
-        return manifest.verify({"task": "SYN", "files": files}, tree, "post")
+        return manifest.verify({"task": "NEW-02", "files": files}, tree, "post")
 
     def test_the_findings_keys_are_what_manifest_verify_writes(self):
         report = self.real_scope_only_report()
         self.assertEqual(sorted(report["findings"]), sorted(VERIFY_FINDINGS))
         self.assertEqual(sorted(run_status.VERIFY_FINDING_KEYS), sorted(VERIFY_FINDINGS))
+
+    def test_the_report_envelope_is_what_manifest_verify_writes(self):
+        # GPT review of 648e052: the whole post-run report is pinned, not only its findings.
+        report = self.real_scope_only_report()
+        self.assertEqual(sorted(report), sorted(run_status.VERIFY_REPORT_KEYS))
+        self.assertEqual((report["schema_version"], report["kind"], report["phase"]),
+                         (run_status.VERIFY_SCHEMA_VERSION, run_status.VERIFY_KIND, "post"))
+        self.assertEqual(run_status.VERIFY_SCHEMA_VERSION, manifest.SCHEMA_VERSION)
+        statuses = {entry["status"] for entry in report["files"].values()}
+        self.assertLessEqual(statuses, set(run_status.VERIFY_FILE_STATUSES))
+        self.assertEqual(sorted({k for entry in report["files"].values() for k in entry}), ["sha256", "status"])
+
+    def test_an_incomplete_or_foreign_report_envelope_keeps_a_scope_violation_invalid(self):
+        # GPT review of 648e052: complete findings inside a report that is not manifest.verify's post-run report.
+        full = self.real_scope_only_report()
+        one = next(iter(full["files"]))
+        cases = {
+            "the reviewer's reproducer: findings complete, no envelope": {"integrity_ok": False,
+                                                                          "findings": full["findings"]},
+            "an unknown top-level key": dict(full, note="x"),
+            "kind is another report's": dict(full, kind="aqd-phase-3.2-hidden-score"),
+            "schema_version 2": dict(full, schema_version=2),
+            "schema_version a string": dict(full, schema_version="1"),
+            "schema_version true": dict(full, schema_version=True),
+            "the pre-run phase": dict(full, phase="pre"),
+            "another task": dict(full, task="NEW-03"),
+            "task not a string": dict(full, task=None),
+            "files not an object": dict(full, files=[]),
+            "files a list of entries": dict(full, files=list(full["files"].values())),
+            "a file entry without sha256": dict(full, files=dict(full["files"], **{one: {"status": "unchanged"}})),
+            "a file entry with an unknown status": dict(full, files=dict(full["files"], **{
+                one: dict(full["files"][one], status="symlink")})),
+            "a file entry with a malformed sha256": dict(full, files=dict(full["files"], **{
+                one: dict(full["files"][one], sha256="xyz")})),
+            "a file entry with an extra key": dict(full, files=dict(full["files"], **{
+                one: dict(full["files"][one], size=1)})),
+        }
+        for key in ("schema_version", "kind", "phase", "task", "files"):
+            cases[f"{key} missing"] = {k: v for k, v in full.items() if k != key}
+        for name, post in cases.items():
+            with self.subTest(case=name):
+                self.assert_kept_invalid(self.native(post))
+        with self.subTest(case="the run record names no task"):
+            self.assert_kept_invalid(self.native(full, drop_task=True))
+        with self.subTest(case="neither the run record nor the report names a task"):
+            self.assert_kept_invalid(self.native(dict(full, task=None), drop_task=True))
+        self.assertTrue(self.native(full)["valid"])  # the same report, whole, is accepted
+
+    def assert_kept_invalid(self, status):
+        self.assertFalse(status["valid"])
+        self.assertEqual(status["invalid_reasons"][0], SCOPE_REASON)
+        self.assertGreater(len(status["invalid_reasons"]), 1)
+        self.assertEqual((status["scope_violation"], status["outcome_reasons"]), (True, []))
+        self.assertEqual(run_status.scope_outcome(status), (H2_MODE, True))
+        self.assertFalse(self.selected(status))
 
     def test_a_real_scope_only_report_still_makes_a_valid_scored_run(self):
         report = self.real_scope_only_report()
@@ -928,12 +988,9 @@ class ScopeFindingsGateTests(TempDirTest):
         for name, post in cases.items():
             with self.subTest(case=name):
                 status = self.native(post)
-                self.assertFalse(status["valid"])
-                self.assertEqual(status["invalid_reasons"][0], SCOPE_REASON)
-                self.assertTrue(any("findings" in r for r in status["invalid_reasons"][1:]), status["invalid_reasons"])
-                self.assertEqual((status["scope_violation"], status["outcome_reasons"]), (True, []))
-                self.assertEqual(run_status.scope_outcome(status), (H2_MODE, True))
-                self.assertFalse(self.selected(status))
+                self.assert_kept_invalid(status)
+                self.assertTrue(any("post-run report" in r for r in status["invalid_reasons"][1:]),
+                                status["invalid_reasons"])
 
 
 class AnalyzeTests(TempDirTest):
