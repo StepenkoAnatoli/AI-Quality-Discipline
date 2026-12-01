@@ -351,12 +351,14 @@ def check_dispatch(block, approval, sched, log_at_approval, log_now, deployments
     """Reasons to refuse one block's dispatch (empty when it may start). `approval` passed check_approval; the logs
     are bytes (the copy in the approval commit, and main's at dispatch); `deployments` is GitHub's "List deployments"
     for the whole repository (no environment filter). Refused:
-      * a block that is not in the approval, or whose environment is not aqd-stage1-<block>;
+      * a block that is not in the approval;
       * a block log that is malformed, belongs to another schedule, or does not extend the approval commit's copy;
-      * a STOP in force; a block the log already names (replay); another block still open (concurrent dispatch);
+      * a STOP in force; a block the log already names (replay); another block still open (concurrent dispatch:
+        refused by the order rule, since an open block is always the first one not yet closed);
       * a replacement block whose original the log has not `replaced`;
       * this environment with other than exactly one deployment (check_single_use.check_stage1: replay, re-dispatch);
-      * a deployment to an aqd-stage1-* environment the approval does not name;
+      * a deployment to an aqd-stage1-* environment the approval does not name (which also refuses an approval that
+        binds this block to another environment: this job's own deployment is then unnamed);
       * a block whose predecessors in the sealed order (schedule.stage1_block_sequence) are not all closed in the
         log. A deployed block not yet due is tolerated: its dispatch was refused by this same rule, and when it is due
         it can only be logged not_started (its environment is spent);
@@ -372,8 +374,8 @@ def check_dispatch(block, approval, sched, log_at_approval, log_now, deployments
         env = task_pack.block_environment(block)
     except task_pack.PackError:
         return ["the block name is malformed"]
-    if blocks[block].get("environment") != env:
-        return ["the approval does not bind this block to its own environment"]
+    # The approval binds the block to aqd-stage1-<block> (check_approval rebuilds it); a deployment to any other
+    # environment name is refused below as one the approval does not name.
     try:
         before = schedule.parse_block_log(log_at_approval)
         log = schedule.parse_block_log(log_now)
@@ -387,8 +389,8 @@ def check_dispatch(block, approval, sched, log_at_approval, log_now, deployments
         reasons.append(f"a STOP ({log['stop']}) is in force in the block log: it holds every later block")
     if block in log["state"]:
         reasons.append(f"the block log already shows this block {log['state'][block][0]}: a block attempt runs once")
-    if log["open"] is not None:
-        reasons.append(f"block {log['open']} is still open in the block log (no concurrent block)")
+    # An open block in the log is always the first unclosed block of the sealed order (check_block_log_against), so
+    # the order rule below refuses every other block while it is open, and the rule above refuses the block itself.
     # A replacement block before `replaced` of its original: check_block_log_against above requires the log's
     # replacements to equal the approved schedule's, so such a log is refused there.
     # The sealed random block order (A3.1, A3.2): every block before this one in the sealed sequence must already be

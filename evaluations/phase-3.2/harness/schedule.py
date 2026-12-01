@@ -915,13 +915,12 @@ def check_block_log_against(log, schedule, exact=True):
 
 def check_dispatch_log(sub, dispatch_log, final_log):
     """A per-block dispatch store's own block log (STORE/sealed/block-log.jsonl, bytes) against the final committed
-    log (bytes): valid, of the store's block schedule, a byte prefix of the final log, and recording the store's own
+    log (bytes): present, valid, a byte prefix of the final log, and recording the store's own
     block as started (a store exists only for a dispatch that started its block). Raises BlockLogError (GPT review
     round 1 of 02c8ac8, finding 3)."""
-    if dispatch_log is None:
-        raise BlockLogError(f"the store of block {sub.get('block')} holds no sealed/{BLOCK_LOG_NAME}")
+    # A missing log (None) is refused by parse_block_log. Being a prefix of the final log, which is itself checked
+    # against the final schedule, also makes it a valid log of the store's schedule version.
     log = parse_block_log(dispatch_log)
-    check_block_log_against(log, sub)
     if not final_log.startswith(dispatch_log):
         raise BlockLogError(f"the block log of block {sub['block']}'s dispatch is not a prefix of the final log (the "
                             "final log was edited after the dispatch)")

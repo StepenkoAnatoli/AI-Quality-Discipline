@@ -677,6 +677,7 @@ class PerBlockStoreTests(PerBlockStoreBase):
                                  self.path("scores2"))
         twin = ts.Stage1Store(self.tmp, "twin", schedule.make_block_schedule(self.first_version(), self.order[1]),
                               self.path("scores3"))
+        self.give_log(twin, self.order[1])  # a valid dispatch log: refused for being the block's second store
         cases = {
             "a store of another schedule": roots + [foreign.root],
             "two stores of one block": roots + [twin.root],
@@ -1073,8 +1074,9 @@ class DispatchGateTests(Base):
 
     def test_the_log_and_the_listing_must_add_up(self):
         own = [deployment(self.env(self.first))]
-        ahead = write_log(self.path("l0"), self.sched, [("not_started", self.second, "service_outage", None)])
-        self.assertTrue(self.gate(self.first, self.log0, own, log_at_approval=ahead))  # main's log lost a line
+        ahead = write_log(self.path("l0"), self.sched, ran(self.first))
+        reasons = self.gate(self.first, self.log0, own, log_at_approval=ahead)  # main's log lost lines
+        self.assertTrue(any("not a prefix" in r for r in reasons))
         stray = write_log(self.path("l5"), self.sched, [("not_started", "B17", "service_outage", None)])
         self.assertTrue(self.gate(self.first, stray, own))  # main's log names a block the schedule does not have
         crowded = [deployment("aqd-cc-live-pilot", i) for i in range(2, 101)] + own
@@ -1605,6 +1607,31 @@ class GptRound1Of02c8ac8Tests(PerBlockStoreBase):
                 with self.assertRaises(s1.ContractError):
                     self.attempts()
                 self.give_log(store, target)
+        # A link to a valid log is refused too (the store's own file is the evidence).
+        path = os.path.join(store.root, "sealed", schedule.BLOCK_LOG_NAME)
+        os.remove(path)
+        copy_path = self.path("linked-log")
+        with open(copy_path, "wb") as h:
+            h.write(self.snapshots[target])
+        os.symlink(copy_path, path)
+        with self.assertRaises(d.DispatchError):
+            d.merge(final, self.log_bytes, [s.root for s in self.stores.values()], self.path("m-link"))
+        with self.assertRaises(s1.ContractError):
+            self.attempts()
+        os.remove(path)
+        self.give_log(store, target)
+        # stage1_inputs refuses a block schedule that does not validate.
+        sealed_path = os.path.join(store.root, "sealed", "schedule.json")
+        with open(sealed_path, "rb") as h:
+            good_sealed = h.read()
+        bad = json.loads(good_sealed)
+        bad["stage1_schedule_sha256"] = "ab" * 32
+        with open(sealed_path, "wb") as h:
+            h.write(schedule.schedule_bytes(bad))
+        with self.assertRaisesRegex(s1.ContractError, "not valid"):
+            self.attempts()
+        with open(sealed_path, "wb") as h:
+            h.write(good_sealed)
         out = self.path("m-ok")
         d.merge(final, self.log_bytes, [s.root for s in self.stores.values()], out)  # every valid prefix passes
         self.assertEqual(len(self.attempts()), 29)  # every run but the never-dispatched calibration block's
