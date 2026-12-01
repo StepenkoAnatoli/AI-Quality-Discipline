@@ -1165,7 +1165,7 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 2. **A STOP was passed by completing the open block.**
    - **The defect:** `opened`, `started B01`, `stop operator`, `completed B01`, `stop_cleared` was accepted, and B01 counted.
    - **The fix:** while a STOP is in force, an open block closes only as `stopped` or as `cancelled sandbox_failure`; `completed` and every other `cancelled` cause are refused.
-   - **`after_run`, made consistent:** every decision that raises a stage STOP now closes the block as `stopped` or as `cancelled sandbox_failure`, and no other decision uses those. The broken-record decision of A5.10 finding 9 changes from `cancelled operator_cancel` to `stopped` (the resolver then sets the block aside as stopped, outside the infrastructure rate). **Corrected by A6 (§12):** a decision that raises a STOP now closes the block as `stopped` (an unexpected launcher outcome or a STOP file) or as `cancelled` with the STOP's own cause (every A6 block cause, the broken record's being `missing_record`).
+   - **`after_run`, made consistent:** every decision that raises a stage STOP now closes the block as `stopped` or as `cancelled sandbox_failure`, and no other decision uses those. The broken-record decision of A5.10 finding 9 changes from `cancelled operator_cancel` to `stopped` (the resolver then sets the block aside as stopped, outside the infrastructure rate). **Corrected by A6.8 (§12, decision 2):** a block a STOP cut now counts in the invalid-attempt burden, classed by the STOP's cause. **Corrected by A6 (§12):** a decision that raises a STOP now closes the block as `stopped` (an unexpected launcher outcome or a STOP file) or as `cancelled` with the STOP's own cause (every A6 block cause, the broken record's being `missing_record`).
    - **Tests:** `completed`, `cancelled usage_limit` and `cancelled operator_cancel` after a STOP are refused, each with the `stop_cleared` that would follow; `stopped` and `cancelled sandbox_failure` are accepted. The test of every runner decision now checks the whole logged sequence against the schedule. **Corrected by A6 (§12):** a `cancelled` entry with any block cause is now accepted after its STOP (and refused without one); `completed` stays refused.
 3. **`merge` did not verify the per-dispatch block logs.**
    - **The defect:** A5.3 said each dispatch's own `sealed/block-log.jsonl` must be a byte prefix of the final log, but `merge()` never read it.
@@ -1246,6 +1246,8 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 | `sandbox_failure` | `sandbox_failure` | never | STOP (decision 7, unchanged) |
 | cut by STOP | `stopped` (an unexpected launcher outcome: exit 20, 21, 2 or other, or a STOP file) | never | STOP (unchanged) |
 
+**Corrected by A6.8 (decision 2):** a block cut by STOP counts in the invalid-attempt burden, classed by the STOP's cause (`launcher_infrastructure`, `operator` or `unknown`); it is still never replaced.
+
 - **Every cancellation STOPs the stage:** a `cancelled` entry, whatever its cause, is accepted only after the `stop` entry it raised (`schedule._replay`). While a STOP holds, an open block closes only as `stopped` or `cancelled`, never `completed`. `not_started` never takes `sandbox_failure`. **Corrected by A6.7 (findings 3 and 4):** a `cancelled` entry needs the STOP with its own cause; `stopped` is accepted only under a launcher or operator STOP; a `not_started` entry is followed at once by the `stop` with its cause.
 - **The runner** (`stage1_dispatch.after_run`) stops the stage on every outcome but "continue" and closes the block with the STOP's own cause:
   - a usage or rate limit → that resource constraint;
@@ -1275,7 +1277,7 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 
   Beside the verifier (`schedule.evidence_run_problem`, and the resolver), the cited run must be one of the replaced block's runs. **Corrected by A6.7 (finding 2):** its own record (the resolver, `analyze.py`) and, for a CLI source, its transcript (`merge`) must show the error.
 - **Where it is enforced:**
-  - the block log: `replaced` only for a block closed by `external_outage`, at most twice;
+  - the block log: `replaced` only for a block closed by `external_outage`, at most twice; **corrected by A6.8 (decision 4):** every such block gets its verdict (`replaced` or `not_replaced`), computed, never chosen, before the next dispatch;
   - `schedule.py replace-block`: now requires `--block-log` and `--outage-evidence` (`replace_block_verified`);
   - `schedule.final_block_states` (so the resolver's block events and `analyze.py`): every `replaced` entry verified (`verify_replacements`);
   - the resolver: `--outage-evidence`; every replacement must verify; **corrected by A6.7:** with `--block-log`, required for a Stage 1 schedule;
@@ -1289,11 +1291,11 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 **A6.3 The cap:** at most 2 replacement blocks per Stage 1 schedule (`MAX_REPLACEMENTS`), one per original, never a replacement of a replacement. It is enforced by `add_block_replacement` (and so `replace-block`), `validate_stage1` (and so every block schedule and the native preflight), the log replay, and the resolver.
 
 **A6.4 The infrastructure rate (the 10% rule):**
-- **The denominator** is fixed: the original scheduled run slots, 28. More than 10% means 3 or more. **Corrected by A6.7 (finding 7):** this is a proposal pending the owner's decision, not an owner decision. The code applies the pre-registered rate (every attempt that started or was cancelled) and reports the fixed-28 rate apart.
+- **The denominator** is fixed: the original scheduled run slots, 28. More than 10% means 3 or more. **Corrected by A6.7 (finding 7):** this is a proposal pending the owner's decision, not an owner decision. The code applies the pre-registered rate (every attempt that started or was cancelled) and reports the fixed-28 rate apart. **Corrected by A6.8 (decision 1):** the owner decided "Fixed 28 (Recommended)": the fixed 28 governs, as the invalid-attempt burden, and the attempt-based rate is a diagnostic that decides nothing.
 - **The numerator** counts every infrastructure-invalid run attempt, original or replacement, failed replacements included; a successful replacement never erases its original's count.
 - **Resource constraints and interruptions count** (the conservative reading, consistent with D4, which counted usage limits as infrastructure). They are also reported apart, by class and arm (`infrastructure_invalid_by_class`).
-- **Attempts cut by STOP, or kept from starting by it, stay outside**, as §2 and §3 rule 5 fix (see "Conflicts", below).
-- New summary fields: `infrastructure_rate_denominator` and `infrastructure_invalid_by_class`. `attempts_started_or_cancelled` is still reported.
+- **Attempts cut by STOP, or kept from starting by it, stay outside**, as §2 and §3 rule 5 fix (see "Conflicts", below). **Corrected by A6.8 (decision 2):** attempts cut by STOP count, by class; only those a STOP kept from starting stay outside.
+- New summary fields: `infrastructure_rate_denominator` and `infrastructure_invalid_by_class`. `attempts_started_or_cancelled` is still reported. **Corrected by A6.8:** the fields are `invalid_attempt_burden`, `invalid_attempt_burden_denominator` and `attempt_based_rate_diagnostic`; `infrastructure_rate_denominator` is gone.
 
 **A6.5 The stop rule by bounds** (`stage1_record.stop_rule_bounds`): `observed_successes`, `missing_slots` (hard control slots not counted, for any reason), `min_possible` = observed and `max_possible` = observed + missing.
 - **The decision** is `stop` when the minimum is at least 7, `continue` when the maximum is below 7, and `undecided` only when they straddle 7. It is never decided without the 8 slots, and nothing is imputed.
@@ -1301,9 +1303,9 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 - `analysis-plan-phase3.3.json` pins neither the stop rule's semantics nor the 10% rule, so nothing protected changed.
 
 **Conflicts with earlier texts, not resolved here (for the owner and the coordinator):**
-1. `G3-GAP-CHECK.md` §6, decision 4 (protected), `STAGE0-SOLO.md` D4 ("the block is rerun once") and `STAGE0-PLAN.md` D4 ("at most one rerun per slot") still state the old rerun rule, as does §3 rule 2 of this record (a block that is infrastructure-invalid, cut by STOP or kept from starting by it may be replaced once). A6 follows the owner's new decision; those files and §3 were not edited.
-2. §2 and §3 rule 5 keep blocks cut by STOP (the `stopped` launcher outcomes: auth, isolation, refused, unknown exit) outside the infrastructure rate. The conservative reading would count them. This text is pre-registered, so it was kept, and the question is left open.
-3. §4 (v1) defined the rate over every attempt that started or was cancelled, original and replacement. `STAGE0-SOLO.md` D4 also says that "the >10% denominator (including cancelled runs)" is fixed in advance. A6.4 replaces the denominator with the fixed 28, by the coordinator's instruction. With up to 2 replacements it is stricter: 3 of 28 exceeds, where 3 of 31 did not. Whether this needs the owner's explicit word over D4 is left to the owner. **Corrected by A6.7:** until the owner decides, D4's denominator applies.
+1. `G3-GAP-CHECK.md` §6, decision 4 (protected), `STAGE0-SOLO.md` D4 ("the block is rerun once") and `STAGE0-PLAN.md` D4 ("at most one rerun per slot") still state the old rerun rule, as does §3 rule 2 of this record (a block that is infrastructure-invalid, cut by STOP or kept from starting by it may be replaced once). A6 follows the owner's new decision; those files and §3 were not edited. **Corrected by A6.8 (decision 3, "Amendment only"):** they stay unedited, and A6.8 names them, with their sections, as superseded for Stage 1.
+2. §2 and §3 rule 5 keep blocks cut by STOP (the `stopped` launcher outcomes: auth, isolation, refused, unknown exit) outside the infrastructure rate. The conservative reading would count them. This text is pre-registered, so it was kept, and the question is left open. **Resolved by A6.8 (decision 2, "Count all, by class"):** they count.
+3. §4 (v1) defined the rate over every attempt that started or was cancelled, original and replacement. `STAGE0-SOLO.md` D4 also says that "the >10% denominator (including cancelled runs)" is fixed in advance. A6.4 replaces the denominator with the fixed 28, by the coordinator's instruction. With up to 2 replacements it is stricter: 3 of 28 exceeds, where 3 of 31 did not. Whether this needs the owner's explicit word over D4 is left to the owner. **Corrected by A6.7:** until the owner decides, D4's denominator applies. **Corrected by A6.8 (decision 1):** the owner decided the fixed 28.
 
 **Tests:** `live/test_stage1_a6.py`, 15 cases. They cover:
 - the shared taxonomy;
@@ -1315,7 +1317,7 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 - eligibility in `replace-block`, the final states, the resolver and `analyze.py`;
 - a cleared STOP granting nothing;
 - the cap in all four places;
-- the rate (2 of 28 within; exactly 3, and 4, exceeding; a failed replacement counted; classes by arm; a STOP cut outside);
+- the rate (2 of 28 within; exactly 3, and 4, exceeding; a failed replacement counted; classes by arm; a STOP cut outside; corrected by A6.8: a STOP cut now counts);
 - the bounds for every split of 0 to 8 missing slots, and through the resolver.
 
 They fail at `30b40ef`: the module does not import there (no `outage_evidence.py`); with that module supplied, 13 of 15 fail or error there, the two that pass being the verifier's own tests. The live suite has 423 tests.
@@ -1448,7 +1450,7 @@ An independent breaker reviewed `a0b9564..977bf6e`. The orchestrator re-ran its 
 
 **Finding 6, should-fix: an api_retry `timeout` was classed as an external outage.** It is now `unknown_error`, an interruption that is never replaced (`stage1_dispatch.UNKNOWN_ERRORS`). `outage_evidence.OUTAGE_ERROR_TYPES` never listed it. **Test:** `F6TimeoutTests`.
 
-**Finding 7, should-fix: the fixed denominator of 28 is not an owner decision.**
+**Finding 7, should-fix: the fixed denominator of 28 is not an owner decision.** **Corrected by A6.8 (decision 1):** the owner has since decided "Fixed 28 (Recommended)"; the fixed 28 governs, as the invalid-attempt burden, and the attempt-based rate is a diagnostic.
 - **Corrected:** it came from GPT's brainstorm and the coordinator's instruction, not from an owner answer, and A6.4 presented it as settled. **A6.4's fixed denominator of 28 is a proposal, pending the owner's decision.**
 - **What the code applies:** the pre-registered rate (§4 v1; `STAGE0-SOLO.md` D4): infrastructure-invalid attempts over every attempt that started or was cancelled, originals and replacements. `infrastructure_limit_exceeded` and `infrastructure_rate_denominator` use it.
 - **The proposal is reported apart:** `infrastructure_rate_fixed_denominator_pending_owner_decision` gives `status`, `denominator` (28), `infrastructure_invalid_rate` and `infrastructure_limit_exceeded`, and is never applied. The `stage1_record.py` docstring no longer lists it among the owner decisions.
@@ -1507,3 +1509,105 @@ Then all 51 applicable rules were caught, and so were the 5 rules added after: t
 - the earlier mutant lists were only partly re-run: the scratchpad directory that held them was deleted during this round, and only part could be recovered from the session (the A6 list (57 rules) and 126 of the 163 earlier rules were recovered, and A6.8 re-runs them);
 - `CONTRACT` stays "STAGE1-RECORD.md v5", since A6 has not been merged and no record exists;
 - the residual of A6.6 item 11 (the administrator can rewrite the log) is unchanged.
+
+**A6.8 Owner decisions of 2026-12-01 (evening): the 10% rule, STOP-cut blocks, superseded texts, automatic replacement**
+
+**How they were decided:** the owner had GPT and Grok review a brief, then answered four questions through the question tool. The answers are verbatim below. No Stage 1 run exists, so no outcome is known.
+
+**Decision 1, the denominator: "Fixed 28 (Recommended)".**
+- **What it changes:** it reverses A6.7's interim choice (finding 7). Until the owner decided, the pre-registered rate applied; now the fixed denominator of 28 original run slots governs `infrastructure_limit_exceeded`. §12 A6.4 is now cited as this owner decision.
+- **The governing figure is the invalid-attempt burden**, never called a rate or a probability:
+  - **numerator:** every infrastructure-invalid attempt, original or replacement, cancelled included, and every run of a block a STOP cut while it ran (decision 2). A successful replacement never removes its original's count;
+  - **denominator:** fixed, the 28 original scheduled run slots;
+  - **limit:** more than 10%, so 3 or more exceeds;
+  - it can exceed 100% in principle (every slot and two replacements failing gives 32 of 28).
+- **Interim and final:** an interim burden below the limit does not guarantee that the final one passes. The numerator only grows and the denominator is fixed, so only crossing the limit is irreversible.
+- **The attempt-based rate of §4 v1 is kept as a diagnostic that decides nothing:** `attempt_based_rate_diagnostic` = {`decides_nothing`: true, `invalid_attempts`, `attempts_started_or_cancelled`, `rate`}. It counts invalid attempts over every attempt that started or was cancelled, originals and replacements, with STOP-cut runs outside, as v1 had them.
+- **New fields** (`stage1_record.summarize`): `invalid_attempt_burden`, `invalid_attempt_burden_denominator` (28) and `infrastructure_invalid_attempts` (the burden's numerator, also by arm). The fields `infrastructure_invalid_rate`, `infrastructure_rate_denominator` and A6.7's `infrastructure_rate_fixed_denominator_pending_owner_decision` are gone.
+- **Docstrings:** the `stage1_record.py` docstring cites the fixed 28 as this owner decision.
+
+**Decision 2, STOP-cut blocks: "Count all, by class (Recommended)".**
+- **What it amends:** §2 and §3 rule 5. Every block a STOP cut while it ran (`stopped`) counts in the burden's numerator: every run of that block attempt, exactly as a cancelled block counts.
+- **The class**, by the cause of the STOP that cut it:
+  - `launcher_infrastructure`: `isolation_failure`, `auth_blocked`, `launcher_refused`, and `launcher_error` (an unexpected exit, or a STOP file);
+  - `operator`: `operator`;
+  - `unknown`: any cause not recognised, which still counts and is never dropped.
+- **Reason:** an operator cancel already counts under A6, so an operator STOP must count too, or it becomes a way around the rule.
+- **Blocks a STOP kept from starting** (never started, `not_run`) stay outside, since no attempt exists. They remain missing slots for the stop rule by bounds.
+- **STOP-cut blocks are still never replaced:** no verdict is ever due for them (decision 4).
+- **Code:**
+  - the block log records which STOP cut each block (`stop_cut`);
+  - the block events carry it as `stop_cause`, from one shared function, `schedule.block_events_from_log`, which both `block-events` and the resolver's `--block-log` read;
+  - each STOP-cut attempt carries its `stop_cause`;
+  - `infrastructure_invalid_by_class` and the by-arm `infrastructure_invalid_attempts` count the same attempts as the burden.
+
+**Decision 3, superseded texts: "Amendment only (Recommended)".**
+
+These texts stay byte-for-byte unedited. Wherever they conflict with A6 (as amended by A6.7 and A6.8), they are superseded for Stage 1:
+- `STAGE0-SOLO.md` §1, row D4: "the **block** is rerun once" (A6 and decision 4), and "the >10% denominator (including cancelled runs)" (decision 1);
+- `STAGE0-PLAN.md` §2, row D4: "at most one rerun per slot";
+- `G3-GAP-CHECK.md` §6, decision 4 (owner decision 4 of 2026-11-30): "The rerun rule of `STAGE1-RECORD.md` is ratified as written";
+- this record's §3 rule 2 (the replacement of a block that is infrastructure-invalid, cut by STOP or kept from starting);
+- under decision 2: this record's §2 (the `stopped` row, "outside the infrastructure rate") and §3 rule 5 (cut and kept-from-starting blocks "kept out of the infrastructure rate"; a block kept from starting still is);
+- under decision 1: this record's §4 (v1), the infrastructure-invalid rate, which is now only the diagnostic.
+
+`FREEZE-RECORD.md` is not edited; the orchestrator tracks "the freeze record lists every amendment" as a pre-freeze item.
+
+**Decision 4, who replaces: "Automatic (Recommended)". Nobody chooses whether an eligible block is replaced.**
+- **The verdict:** every block closed by `external_outage` (`cancelled` or `not_started`) gets a replacement verdict in the block log before the next dispatch. The verdict is either:
+  - `replaced <block>`: its evidence verifies and the stage has fewer than 2 replacements;
+  - or the new entry `not_replaced <block>`, whose cause is a reason code: `not_eligible` (the evidence record fails the verifier, or there is none) or `cap_reached` (the evidence verifies, and the stage has its 2).
+- **The entry's shape:** the shape of every log line. `event` is `not_replaced`, `block` is the block, `cause` is the reason code, and `note` is optional.
+- **"No matching incident"** is represented by the absence of an outage evidence record for the block. Absence only ever gives `not_eligible`, never `replaced`.
+- **The log replay** (`schedule._replay`) enforces the structure:
+  - no `started` or `not_started` entry while a verdict is due;
+  - a verdict only for the block whose verdict is due, and only once;
+  - `cap_reached` only once the stage has its 2;
+  - `replaced` only under the cap;
+  - a replacement block is never `replaced`.
+
+  At most one block's verdict is due at a time, so the verdicts follow the blocks' closing order: an earlier eligible block cannot be skipped in favour of a later one.
+- **The verdict is recomputed** from the evidence and the log (`schedule.check_replacement_verdicts`, with `eligibility_problem`), in the log's order. A log whose verdict disagrees is refused, either way: an eligible block under the cap logged as not replaced, or an ineligible block logged as replaced, or the wrong reason code.
+- **Where it is enforced:**
+  - the gate (`check_dispatch`): a due verdict refuses the next dispatch; the verdicts are recomputed with the committed evidence;
+  - `final_block_states` (and so `block-events`, the resolver's `--block-log`, `analyze.py`): a due verdict means the stage is not finished; the verdicts are recomputed;
+  - `merge`: the verdicts are recomputed.
+
+  The resolver now reads the log and its verdicts before it resolves any block.
+- **After a `replaced` verdict:** `replace-block` extends the schedule and the owner approves it before the next dispatch, since the gate requires the log's replacements to equal the approved schedule's. Every later dispatch is cut from the extended schedule.
+- **Unchanged:** the placement and order of replacement blocks (after every original block, in their originals' order).
+- **A limit, stated:** withholding an eligible block's evidence can only give `not_replaced`, never a replacement. Part B closes this by making the evidence automatic and archived.
+- **Part B plan (text only; adds to A6.6):**
+  - the evidence record is built automatically from every outage-closed block's capture, together with an automatic status-page fetch whose raw JSON is archived, matched or not;
+  - the verdict is computed and logged by the same automation;
+  - the operator never assembles evidence, or logs a verdict, by hand;
+  - an analysis-time check confirms that the archive holds a fetch for every outage-closed block.
+
+**Tests:** `live/test_stage1_a68.py`, 13 tests:
+- the burden (3 of 28 exceeds where the attempt-based rate does not; the diagnostic never decides; the burden can exceed 1; the docstring cites the decisions);
+- STOP-cut blocks (each launcher cause and `operator` by class and arm; an unrecognised cause as `unknown`; blocks a STOP kept from starting stay outside and stay missing; a STOP-cut block never gets a verdict);
+- the verdicts (due before the next dispatch, for a cancelled and a not-started block; only the due block, once; `cap_reached`; every reader recomputes the verdict, both ways; a replacement block is never replaced).
+
+Every test fails at `d0c8dc0` (the A6.7 head). `d0c8dc0` also refused the structural cases of `not_replaced`, as an unknown event; for those, the test that fails there is their positive control, a verdict followed by the next dispatch. The live suite has 458 tests.
+
+**Existing tests changed where a rule changed:**
+- every log fixture logs each outage-closed block's verdict right after its STOP;
+- the per-block store fixture cuts every dispatch after the replaced block from the extended schedule;
+- the rate tests use the burden;
+- the STOP-cut tests count the cut block (as `unknown` where no STOP cause is given);
+- A6.7's rate tests (`F7RateTests`) now check the owner's decision.
+
+**Broken on purpose (`PYTHONDONTWRITEBYTECODE=1`, the whole live suite):** 26 A6.8 rules: the verdict's structure, its recomputation, the STOP-cut record and class, and the burden. 25 were caught. The survivor, the reason codes a `not_replaced` entry accepts, got a test and is now caught: 26 of 26.
+
+**Earlier mutant lists, re-run:** the scratchpad directory that held the mutant lists was deleted during this round. The A6 list (57 rules) and 126 of the 163 earlier rules were recovered from the session and re-run against this head.
+- **The A6 list:**
+  - 26 caught; 1 equivalent (the bounds decision read from the maximum);
+  - 30 no longer apply, because A6.7 and A6.8 rewrote their code. 15 of those were ported to the new code: 13 were caught at once, and 2 after a new test (an evidence record of another kind; an impossible cool-down end, cleared at a later date). The other 15 are covered by rules of the A6.7 and A6.8 lists, or were removed earlier as implied.
+- **The earlier list,** run with `test_stage1_dispatch.py` as before: 94 caught, and 30 no longer apply (their code was removed or rewritten in earlier rounds). 2 survived that file alone:
+  - the `replaced` note rule. Its test's line came right after a `not_started` entry, so A6.7's STOP rule refused it first. The test now reaches the note rule;
+  - a replacement replaced, which `test_stage1_a68.py` catches.
+
+  With the whole live suite, both are caught.
+- **Not re-run:** the 37 earlier rules that could not be recovered (the A5.11 and A5.12 additions).
+
+**"Corrected by A6.8" notes** are added in §12 where A6 or A6.7 said otherwise.
