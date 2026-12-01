@@ -161,6 +161,7 @@ class EvidenceTests(Base):
             "a replacement block": (fx.evidence(b + "-R"), att),
             "another block": (fx.evidence(self.order[1]), att),
             "an extra key": (dict(good, note="x"), att),
+            "another kind": (dict(good, kind="aqd-phase-3.3-stage1-record"), att),
             "another schema": (dict(good, schema_version=2), att),
             "a boolean schema": (dict(good, schema_version=True), att),
             "not a record": ([], att),

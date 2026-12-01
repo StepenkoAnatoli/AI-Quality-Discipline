@@ -332,6 +332,9 @@ class F5TimeTests(Base):
                     self.timed(head + tail)
         with self.assertRaisesRegex(d.DispatchError, "never go back"):
             self.timed([("started", self.b1, None, None, u % 9), ("completed", self.b1, None, None, u % 8)])
+        with self.assertRaisesRegex(d.DispatchError, "cool-down"):  # an impossible end, cleared even after it
+            self.timed(head + [("stop_cleared", None, None, "cool-down until 2026-12-32T10:00:00Z",
+                                "2027-01-01T00:00:00Z")])
         ok = self.timed(head + [("stop_cleared", None, None, "cool-down until 2026-12-01T10:30:00Z", u % 30),
                                 ("started", self.b2, None, None, u % 30)])
         self.assertEqual(schedule.parse_block_log(ok)["open"], self.b2)

@@ -407,12 +407,14 @@ class BlockLogTests(Base):
         for event, cause in (("replaced", None), ("stop_cleared", None)):
             with self.subTest(note_required=event):
                 with self.assertRaises(schedule.BlockLogError):
-                    steps = [("not_started", p, "external_outage", None)] if event == "replaced" else \
-                        [("stop", None, "operator", None)]
+                    # A6.8: the verdict is due right after the not_started entry's STOP; only its note is missing.
+                    steps = [("not_started", p, "external_outage", None), ("stop", None, "external_outage", None)] \
+                        if event == "replaced" else [("stop", None, "operator", None)]
                     data = write_log(self.path(f"n-{event}"), self.sched, steps)
-                    schedule.parse_block_log(data + schedule.block_log_line(
-                        {"seq": 3, "prev_sha256": hashlib.sha256(data).hexdigest(), "utc": UTC, "event": event,
-                         "block": p if event == "replaced" else None, "cause": cause, "note": None}))
+                    line = {"seq": len(steps) + 2, "prev_sha256": hashlib.sha256(data).hexdigest(), "utc": LATE,
+                            "event": event, "block": p if event == "replaced" else None, "cause": cause, "note": "x"}
+                    schedule.parse_block_log(data + schedule.block_log_line(line))  # with its note, accepted
+                    schedule.parse_block_log(data + schedule.block_log_line(dict(line, note=None)))
 
     def test_appending_is_append_only_and_never_rewrites(self):
         path = self.path("log")
