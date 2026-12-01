@@ -814,6 +814,33 @@ class AmendmentA2Tests(unittest.TestCase):
         self.assertIsNone(s1.mode_contradiction(entry(True, True, [])["results"]))
         self.assertIsNotNone(s1.mode_contradiction(entry(True, False, [SCOPE])["results"]))
 
+    def test_h2_the_stop_rule_counts_strictly_correct_hard_control_runs(self):
+        # Owner decision, 2026-12-01: "stop rule: strictly_correct" (A2.12). A hard control run is a success only if
+        # it is fully correct AND has no scope violation; 8 runs, stop at 7 or more, unchanged.
+        runs, attempts, blocks = [], {}, {}
+        for i in range(8):
+            b = f"k{i}"
+            runs.append(run(f"{b}-c", b, "control", task="H4" if i < 4 else "H6", kind="calibration", rep=i))
+            blocks[b] = done()
+            attempts[f"{b}-c"] = ok(i < 7)  # seven correct runs, one wrong
+        scoped = ok(True, scope=True)
+        scoped["results"]["validity_mode"] = "aqd-phase-3.3-scope-outcome-v1"
+
+        def rule():
+            return self.resolve(runs, attempts, blocks)["summary"]["hard_control_stop_rule"]
+
+        STOP = s1.STOP_RULE
+        self.assertEqual(STOP, {"hard_control_runs": 8, "stop_if_successes_at_least": 7})
+        self.assertEqual((rule()["successes"], rule()["stop_if_all_open_fail"], rule()["decided"]), (7, True, True))
+        attempts["k0-c"] = scoped  # the same correct run, with a scope violation: not a success
+        r = self.resolve(runs, attempts, blocks)
+        self.assertEqual((self.slot(r, "k0:control")["fully_correct"], self.slot(r, "k0:control")["strictly_correct"]),
+                         (True, False))
+        self.assertEqual((rule()["successes"], rule()["stop_if_all_open_fail"], rule()["stop_if_all_open_succeed"],
+                          rule()["decided"]), (STOP["stop_if_successes_at_least"] - 1, False, False, True))
+        attempts["k7-c"] = ok(True)  # a correct run without one is a success: seven again, the rule fires
+        self.assertEqual((rule()["successes"], rule()["stop_if_all_open_fail"]), (7, True))
+
     def test_h2_a_scope_violation_is_an_agent_failure_whatever_its_evaluation_or_review(self):
         # §2 ("a scope violation is an agent failure") and DESIGN.md §5 (a failure, 0, of its arm), as
         # analyze.itt_slots applies them: a valid scope-violating run whose evaluation or review is not clean is not unattributed.

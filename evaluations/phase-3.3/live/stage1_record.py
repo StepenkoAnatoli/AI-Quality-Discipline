@@ -604,7 +604,9 @@ def summarize(slots, attempts):
             # many files, and by name; runs whose count is not recorded are counted apart, never as zero.
             "unexpected_files": _unexpected(final)}
     hard = [x for x in slots if x["tier"] == "hard" and x["group"] == "control"]
-    succ = sum(x["fully_correct"] is True for x in hard)
+    # Owner decision, 2026-12-01: "stop rule: strictly_correct" (STAGE1-RECORD.md §8, A2.12). A hard control success
+    # is fully correct AND has no scope violation, as the control-only calibration feedback (ITT) counts it.
+    succ = sum(x["strictly_correct"] is True for x in hard)
     open_ = sum(not x["counted"] for x in hard)
     need = STOP_RULE["stop_if_successes_at_least"]
     return {

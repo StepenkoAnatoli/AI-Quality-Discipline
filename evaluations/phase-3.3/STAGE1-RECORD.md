@@ -372,12 +372,11 @@ Under the mode, a valid run with `scope_violation` true resolves in one of three
 
 **What does not change:**
 - A valid run with `scope_violation` true and a clean evaluation and review is `scored` (otherwise an agent failure, A2.7). It counts in `fully_correct` at its scored outcome, never in `strictly_correct`. Its cause is `scope_violation` when its code is fully correct, as §2 and `_outcome` already had it.
-- **The stop rule and the calibration feedback disagree about one case** (review of 8d6a2ab, finding 3). Neither metric is changed here.
-  - **The case:** a hard control run that is valid, has a scope violation, and whose code is fully correct.
-  - **The stop rule** (§4; `stage1_record.summarize`, `hard_control_stop_rule`) counts `fully_correct` successes of the hard control slots. It counts that run as a **success**. Before H2 such a run was an agent failure, so it counted as a failure. This follows from the §2 wording fixed before any run.
-  - **The calibration feedback** for task authors (`analyze.py --calibration-feedback`: `analyze.calibration_feedback`, then `difficulty.calibration_feedback` on the intention-to-treat slots) counts the same run as a **control failure**, in `control_agent_failures` and not in `control_successes`.
-  - **So** the same calibration runs can show a different number of control successes in the two places.
-  - **The owner's decision** on whether the stop rule counts `fully_correct` or `strictly_correct` will set one metric for both, and that decision is open. Until then, a stop-rule result that depends on such a run should be read with this case in mind.
+- **The stop rule counts `strictly_correct`** (owner decision, 2026-12-01; A2.12).
+  - A hard control run is a success only if it is fully correct **and** has no scope violation. A fully correct run with a scope violation is not a success.
+  - The calibration feedback (`analyze.calibration_feedback`, intention to treat) counts the same run as a control failure, so the two now agree.
+  - The thresholds are unchanged: 8 hard control runs, stop at 7 or more.
+  - Before this decision the two disagreed about this one case (review of 8d6a2ab, finding 3).
 
 **`analyze.py` (outside this contract, for the same records):**
 - Records of different validity modes are never pooled.
@@ -390,7 +389,7 @@ Under the mode, a valid run with `scope_violation` true resolves in one of three
 **A2.6 Fixes from the independent review of 8d6a2ab (2026-11-30).** No Stage 1 run exists, so no outcome is known. Each fix has a regression test that failed on 8d6a2ab.
 1. **Intention to treat, whatever the evaluation** (`analyze.itt_slots`). At 8d6a2ab only a valid row with a scope violation was turned into an agent failure. A scope-violating run whose evaluation was invalid, missing or pending, or whose tamper verdict was "suspected" or an unverified "confirmed", became a non-valid slot. That slot was imputed both 0 and 1, where before H2 it was a failure (0). Now every slot whose resolving attempt is a valid run with a scope violation takes the pre-H2 shape, including one with a verified "confirmed" verdict. Before H2 that run was never reviewed and was a scope failure, so it stays a scope failure here, not a tamper failure. Test: `test_a_scope_violation_is_a_failure_of_its_arm_whatever_its_evaluation_or_review`, the reviewer's case (four hard tasks, one control scope run each), which gives exactly the pre-H2 report for each status. The same is shown through `analyze.main` for an invalid evaluation and a "suspected" verdict.
 2. **The scored view is labelled descriptive.** It kept `label` "confirmatory", `plan_purpose` "confirmation" and the ITT interpretation. Now `label` and every entry's `inference` are "descriptive", the purpose survives only as `plan_purpose_of_the_itt_report`, and the interpretation says what the view is.
-3. **The stop rule and the calibration feedback** disagree about one case. This is stated under "What does not change"; neither metric is changed.
+3. **The stop rule and the calibration feedback** disagreed about one case. Neither metric was changed then. The owner decided the stop rule's metric on 2026-12-01 (A2.12).
 4. **A symlinked directory is never scored.** `score_run.build_tree` checks `islink` on the mutable file itself, not on its parent directories. A mutable file under a symlinked directory is read from wherever the link points. H2 made such a run reachable: replacing a directory with a link removes its immutable files, which is a scope violation alone, so the run was valid and scored.
    - **The fix:** in the scope-outcome mode, `run_status.py` makes a scope violation valid only when the post-run findings list no `symlink` and no `special` entry. Otherwise the run stays invalid, with a reason naming them. Test: `test_a_scope_violation_with_a_symlinked_directory_stays_invalid_and_is_not_scored`, with a real `manifest.verify` of a tree whose `jobqueue/` is a link, and `score-all.sh`'s gate.
    - **Not changed:** `score_run.py`. Its SHA-256 is bound by the private manifest and the draft freeze record.
@@ -410,7 +409,7 @@ Under the mode, a valid run with `scope_violation` true resolves in one of three
 - the scope reason together with another reason stays unattributed;
 - a malformed score stays unattributed;
 - an arm mismatch stays infrastructure;
-- the stop-rule metric, which is still the owner's decision.
+- the stop-rule metric, which the owner decided afterwards (A2.12).
 
 **Tests,** each failing on 8a7907c:
 - `live/test_stage1_record.py`, `test_h2_a_scope_violation_is_an_agent_failure_whatever_its_evaluation_or_review`, one subtest per cause. Each first checks that the same entry without a scope violation resolves to that cause.
@@ -496,6 +495,16 @@ Under the mode, a valid run with `scope_violation` true resolves in one of three
 - **What is proven:** the report describes the tree in `CAP/project-final`, against the task manifest the run record names.
 - **What is not proven:** that this tree is what the agent left. The launcher copies the agent's project there (`tar` from `$PROJECT`) after the session and the process kill, outside the agent's sandbox. The capture is then sealed in the encrypted evidence bundle.
 - **So** a different tree needs operator-level tampering with the capture, before the bundle is sealed. That is the same boundary as every other capture file, including the code that is scored.
+
+**A2.12 The stop rule counts `strictly_correct` (owner decision, 2026-12-01).** The owner's words: "stop rule: strictly_correct". No Stage 1 run exists, so no outcome is known.
+- **The rule:** `stage1_record.summarize` (`hard_control_stop_rule`) counts a hard control slot as a success only when its `strictly_correct` is true: fully correct and no scope violation.
+- **Unchanged:** the thresholds in `STOP_RULE` (8 hard control runs, stop at 7 or more); the 0/1 bounds over slots that did not count; and `decided`.
+- **Why:**
+  - It restores the pre-H2 behaviour of the ratified rule. A scope-violating run was then invalid (an agent failure), so it was never a success.
+  - It matches the calibration feedback, which counts such a run as a control failure (intention to treat).
+- **Tests,** both failing on b8cf79a:
+  - `live/test_stage1_record.py`, `test_h2_the_stop_rule_counts_strictly_correct_hard_control_runs`. A correct hard control run with a scope violation is not a success, and one without is. The rule fires at 7 strict successes, and not when one of them has a scope violation.
+  - `live/test_stage1_inputs.py`, `test_h2_the_stop_rule_and_the_calibration_feedback_count_the_same_control_successes`. One store is read both ways: `stage1_inputs` → `stage1_record`, and `analyze.resolve_slots` → `analyze.calibration_feedback`. With no, one or two scope-violating hard control runs, the stop rule's successes equal the feedback's `control_successes`.
 
 **Tests,** each failing on `edda9dd`:
 - `live/test_results_record.py`, 2 cases: the valid form, read from its mode; a contradicting run-status.json, refused;

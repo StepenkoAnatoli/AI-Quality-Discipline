@@ -167,7 +167,7 @@ Required harness changes. These are not implemented here, because they change th
   - **Consistency:** the report's `files` and `findings` must agree as `manifest.verify` derives them (`STAGE1-RECORD.md` §8, A2.10).
   - **Provenance:** `run_status.py` re-runs `manifest.verify` on the run's captured tree, `CAP/project-final`, against the task manifest the run record names (its task and `workspace_sha256`). verify-post.json must equal the re-run byte for byte, so the report is proven to describe this run's captured tree (A2.11).
   - **Trust boundary:** the captured tree itself is harness-written evidence. The launcher copies it out of the agent's project after the session, outside the agent's sandbox, and it is sealed in the encrypted bundle. Replacing it takes operator-level tampering, the same boundary as for the rest of the capture, including the scored code.
-- **The stop rule (open).** The Stage 1 stop rule counts a fully correct control run with a scope violation as a success; the calibration feedback counts it as a control failure. The owner's pending decision on the stop rule's metric will set one metric for both (finding 3).
+- **The stop rule (decided 2026-12-01).** The owner decided "stop rule: strictly_correct". A hard control run counts as a success only if it is fully correct and has no scope violation, as the calibration feedback counts it (`STAGE1-RECORD.md` §8, A2.12).
 
 Already handled in analysis (this change):
 
@@ -210,6 +210,8 @@ Stop rules after Stage 1, written before it runs:
   **These rows assume 8 independent runs.** Stage 1 has 2 hard tasks × 4 control runs, which are clustered by task. Under task heterogeneity the rule stops a hard-on-average portfolio (p = 0.6) about twice as often (0.22 at κ = 2), and the reviewer's limiting case gives 0.36 (`power_sim.py stop-rule`; `REVIEW-2026-11-26.md` §4, finding 15). The clustered table is the one to cite.
 
   The `1912c0b` text said "≥ 0.9 (8 control runs on hard tasks)", but Stage 1 had 2 × 2 = 4 hard control runs. With 4 runs, "≥ 0.9" only fires at 4/4, so a task that is really 90% solvable went on to Stage 2 34% of the time. A false stop costs a rebuild of tasks. A false continue spends Stage 2 (cap $140) on tasks that will hit the ceiling. "≥ 7 of 8" goes on with a 90%-solvable task 19% of the time and stops a 60%-solvable one 11% of the time.
+
+  **Note (owner decision, 2026-12-01: "stop rule: strictly_correct"):** a "control success" in this rule means `strictly_correct`: fully correct **and** no scope violation. A fully correct run that changed a file the prompt forbids is not a success (`STAGE1-RECORD.md` §8, A2.12).
 - Any oracle rejects an agent solution that an independent reviewer judges correct: fix the oracle in a new version, re-score separately (both scores kept, as for NEW-04), and re-validate that task family. The reviewer sees the code under its `blind_id`, never its arm.
 - Any invalid-run rate above 10% from infrastructure: fix the harness before Stage 2.
 

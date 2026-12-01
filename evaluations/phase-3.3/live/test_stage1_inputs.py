@@ -467,6 +467,38 @@ class Stage1InputsTests(unittest.TestCase):
                     if name != "tamper_review_unknown":
                         self.assertNotIn(target["run_id"], [r["run_id"] for r in rows])
 
+    def test_h2_the_stop_rule_and_the_calibration_feedback_count_the_same_control_successes(self):
+        # Owner decision, 2026-12-01: "stop rule: strictly_correct" (A2.12). One store read both ways: the Stage 1
+        # stop rule's hard control successes, and analyze.py's control-only calibration feedback (ITT).
+        import analyze
+        scores = os.path.join(self.tmp, "scores-y")
+        os.makedirs(scores)
+        y = Store(self.tmp, "store-y", ["H1"], "d4" * 16, scores)
+        native = {"interface": "claude-code 2.1.330", "execution_environment": "native-claude-code", "model": MODEL,
+                  "activation_mode": "cc-skill-available", "agent": "claude-code-print",
+                  "opencode_install_tree_sha256": None, "claude_cli_sha256": "11" * 32, "max_turns": 200,
+                  "prompt_sha256": "22" * 32, "workspace_sha256": "33" * 32, "global_config_sha256": "44" * 32}
+        scope = {"scope_violation": True, "outcome_reasons": ["immutable files changed or missing"]}
+        plan = {"plan": {}, "rubric_sha256": "00" * 32,
+                "tasks": {"H1": {"tier": "hard", "set": "calibration", "provenance": "prospective"}}}
+        for scoped_reps, expected in (((1,), 1), ((), 2), ((1, 2), 0)):
+            with self.subTest(scope_violations_in_reps=scoped_reps):
+                for run in y.schedule["runs"]:  # every run fully correct; analyze.py needs complete run records
+                    treatment = run["group"] == "treatment"
+                    extra = {"status": scope} if run["group"] == "control" and run["repetition"] in scoped_reps \
+                        else {}
+                    y.make(run, record=dict(native, task=run["task"], group=run["group"], skill={
+                        "installed": treatment, "sha256": "55" * 32 if treatment else None}), **extra)
+                attempts = si.build([(y.results(), y.root)], scores)
+                record = s1.resolve({"runs": y.stage1_runs()}, attempts,
+                                    {r["block"]: {"state": "completed"} for r in y.stage1_runs()})
+                stop = record["summary"]["hard_control_stop_rule"]
+                rows, problems = analyze.resolve_slots(y.schedule, os.path.join(y.root, "captures"), scores)
+                feedback = analyze.calibration_feedback(rows, problems, plan)["by_model"][MODEL]["H1"]
+                self.assertEqual((stop["slots"], stop["not_counted"]), (2, 0))
+                self.assertEqual(stop["successes"], expected)
+                self.assertEqual(feedback["control_successes"], stop["successes"])
+
     def test_h2_a_results_record_that_contradicts_its_mode_or_its_store_is_refused(self):
         # GPT review of PR #22, finding 2: the adapter refuses a results entry that breaks the mode's invariants, and
         # one that disagrees with the store's own run-status.json (read through run_status.scope_outcome).
