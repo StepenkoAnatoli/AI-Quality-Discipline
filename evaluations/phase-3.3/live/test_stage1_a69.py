@@ -234,5 +234,25 @@ class G6StopCutSandboxTests(Base):
         self.assertEqual(flagged, {self.control(b)["run_id"]: True, self.treatment(b)["run_id"]: False})
 
 
+class B7StopCutClassTests(Base):
+    """B7 (a test gap): a block cut by one STOP, which was then cleared, keeps that STOP's class when the stage ends
+    under a different STOP; the class is never read from the STOP in force at the end."""
+
+    def test_the_class_is_the_cutting_stops_even_when_the_stage_ends_under_another(self):
+        first, last = self.order[0], self.order[-1]
+        steps = [("started", first, None, None), ("stop", None, "isolation_failure", None),
+                 ("stopped", first, "stop", None), ("stop_cleared", None, None, "reviewed")]
+        steps += [s for x in self.order[1:-1] for s in td.ran(x)]
+        steps += [("started", last, None, None), ("stop", None, "operator", None), ("stopped", last, "stop", None)]
+        log = self.log(steps)
+        events = d.block_events(log, self.sched)
+        self.assertEqual(events[first], {"state": "cancelled", "cause": "stop", "stop_cause": "isolation_failure"})
+        self.assertEqual(events[last], {"state": "cancelled", "cause": "stop", "stop_cause": "operator"})
+        s = s1.resolve(self.sched, self.attempts(), events, block_log=log)["summary"]
+        by_class = {c: sum(v.values()) for c, v in s["infrastructure_invalid_by_class"].items()}
+        self.assertEqual(by_class, {"launcher_infrastructure": len(self.blocks[first]),
+                                    "operator": len(self.blocks[last])})
+
+
 if __name__ == "__main__":
     unittest.main()
