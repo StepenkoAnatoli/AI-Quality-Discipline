@@ -639,3 +639,171 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
   - `test_the_design_and_the_draw_are_checked_when_the_schedule_is_made` (from `7dfde08`) now expects a refusal for every draw that is not the committed one, where it used the removed helper.
 - **Failing on `7dfde08`:** each new case fails or errors there: 15 failing subtests or cases and 4 errors. The two scope subtests pass there as well: they guard the scope exclusion, and are the ones that catch its mutant.
 - **Broken on purpose:** 14 of the rules added here were broken one at a time, and each made a test fail. Two needed new subtests first: a missing record (`no_record`) and the scope exclusion. The 40 applicable mutants of `7dfde08` are still all caught; its two draw-check mutants target code this fix replaced.
+
+## 10. Amendment A4 (2026-12-01): harness item H5
+
+**Why:** harness item H5, private task delivery (`G3-GAP-CHECK.md` §1; owner decisions 3, 5 and 6 of §6). The prompts and projects stay private until the runs are complete, so each block's environment must deliver its task's project and drawn prompt before the runs and its hidden tests after them, both pinned in the approval and checked against the freeze manifest v2. Before H5 the harness read tasks only from the public checkout, and nothing could build, verify or deliver a private task. No Stage 1 run exists, so no outcome is known. §1–§9 are unchanged.
+
+**Contract and schemas:**
+- the resolver is unchanged: `CONTRACT = "STAGE1-RECORD.md v4"`, the record stays `aqd-phase-3.3-stage1-record-v2` and the results record v3. A4 changes no input or output of the record;
+- new, all schema version 1: the packs `aqd-phase-3.3-task-pack` and `aqd-phase-3.3-hidden-pack`, the public digest table `aqd-phase-3.3-manifest-digests`, and the approval section `aqd-phase-3.3-task-delivery`;
+- the tool is `live/task_pack.py`; the synthetic fixtures are `live/h5_fixtures.py`; the rehearsal is `live/rehearse_h5.py`.
+
+**A4.1 `AQD_TASK_ROOT`** (the design of `INTEGRATION-DRYRUN.md` §7, item 1).
+- **Where it is read:** `lib.sh` sets `AQD_TASK_ROOT="${AQD_TASK_ROOT:-$AQD_PHASE_ROOT}"`. Only `setup-host.sh` (`manifest.py build` and `materialize`) and `score-all.sh` (`score_run.py score --phase-root`) read it. The sandbox self-test (`$AQD_PHASE_ROOT/tests`) and `config/` stay on `AQD_PHASE_ROOT`.
+- **Unset, or empty:** the Phase 3.2 behaviour byte for byte. A test removes the default line from `lib.sh` and reads `$AQD_TASK_ROOT` as `$AQD_PHASE_ROOT` in the other two scripts, and gets exactly the bytes of the three scripts at `1fb0481` (pinned SHA-256). A second test runs `setup-host.sh`'s own task loop, unset, on SMOKE: the manifest equals `manifest.py build` on the phase root.
+- **The task list:** `AQD_TASKS` (unchanged) names the block's task. The 28 IDs are already in `schedule.py` `PHASE33_TASKS` (PR #21).
+
+**A4.2 The task root of a block.**
+- **Layout:** each Phase 3.3 package carries its own single-task `allowlist.json` with `source_dir` `tasks/<ID>/project`, so the delivered task root is a phase root for one task:
+  - `allowlist.json`: the package's allowlist, with `"TASK.md": "immutable"` added to the task's files (JSON, sorted keys);
+  - `tasks/<ID>/project/...`: the package's project, byte for byte;
+  - `tasks/<ID>/project/TASK.md`: the drawn prompt, byte for byte.
+- **Why `TASK.md`:** the packages hold no `TASK.md` ("the chosen prompt is added at delivery", private `BUILDING.md`). The native launcher sends `$AQD_PRISTINE/<ID>/project/TASK.md` as the prompt, names its SHA-256 in the run approval, and checks that the agent cannot write it (`launch-run-cc.sh`). So the prompt is located exactly as for every earlier task, and the launcher is unchanged.
+- **Where:** a new directory under an operator-only parent, for example `$AQD_OPERATOR/task-root`; directories 0700, files 0600. Then `AQD_TASK_ROOT=$AQD_OPERATOR/task-root AQD_TASKS=<ID> setup-host.sh`.
+- **The S and D variants of a task never meet in one block:** the draw fixes one variant per task (`draw/draw-2026-11-30.json`), and the task pack carries only that one.
+
+**A4.3 The packs** (`task_pack.py build`, on the orchestrator's machine, from one private package and the draw).
+- **Task pack:** `allowlist.json`, `tasks/<ID>/project/...` and `prompts/<V>.md` for the drawn variant `V`, plus `PACK.json` (task, variant, and the SHA-256 of the other prompt file: its hash, never its text).
+- **Hidden pack:** `hidden_tests/<ID>/hidden_tests/...` and `inventory/<ID>.json`, the layout `score-all.sh` expects, plus `PACK.json` (task, the task pack's SHA-256, and the SHA-256 of every package file neither pack carries: the rest of the oracle, `task.json`, `BUILD-NOTES.md`).
+- **Bytes:** xz of a USTAR tar of regular files only, sorted, mtime 0, mode 0644, uid and gid 0, no names, no directory entries. Reading requires the decoded tar to re-encode to the same bytes. The same package gives the same bytes: rebuilt twice here, and once with Python 3.12, all 56 packs were identical.
+- **Out of band:** `<ID>.pins.json` records every member's SHA-256 and size. It names hidden files, so it stays private. The packs carry no per-file hashes of their own members: the approval pins the whole pack.
+- **Size:** the build refuses a pack above GitHub's 48 KB secret limit and reports whether it is within decision 6's 16 KB.
+
+**A4.4 The inventory.** `score_run.py inventory` runs test discovery with the local runner, not Docker: it imports only the pristine project and the hidden tests, which are trusted package code, as `validate_task.py` does.
+- `build` makes it from the delivered task root (`TASK.md` included) with `score_run.build_inventory`, and fixes `created_utc` so that the pack is reproducible. `--inventory FILE` takes a prebuilt one instead.
+- **Checked at delivery:** `score_run.validate_inventory`, and its `hidden_files` must equal the hashes of the pack's hidden tests.
+- **Checked at score time, unchanged:** `score_run.py score` lists the pristine project's tests in the sandbox and makes the evaluation INVALID if the IDs differ from the inventory.
+- **Not in the freeze manifest:** the manifest binds the hidden tests, not an inventory.
+
+**A4.5 The verifier and what the freeze manifest proves.** The manifest binds per task the digest and file count of `packages/<ID>/tasks` (`project`), `prompts` and `oracle`, and a digest of the whole package directory. It has no per-file hashes. The packs' complements make each digest recomputable (`part_digest`: the private `manifest.py` rule, SHA-256 over sorted `path\0sha256\n` lines).
+
+| Proven | From | When |
+|---|---|---|
+| The project, every file and nothing else | the task pack alone: `project` digest and count | before the runs |
+| The drawn prompt is the committed `prompts/<V>.md` of that task | the drawn prompt's hash and the other variant's hash: `prompts` digest and count. The path is in the digest, so the other variant's text under the drawn name fails | before the runs |
+| The variant is the drawn one | the committed sealed draw, pinned by SHA-256 (`schedule.SEALED_DRAW`) | before the runs |
+| The hidden tests | the hidden pack's tests and the oracle complement: `oracle` digest and count | in memory before the runs; on disk only after the lock |
+| The allowlist, and both packs together being the frozen package | the whole-package digest, from both packs and the complements | with the hidden pack |
+
+- **Not provable from the manifest alone:**
+  - the allowlist before the hidden pack is verified. The manifest has no allowlist digest of its own. Before the runs, the allowlist is bound by the approval's pin of the task pack, and that pin is written only after an offline verification of both packs. A test shows that a category change keeps the `project` digest, and is refused by the whole-package digest and by the pin;
+  - the inventory (A4.4);
+  - that the other prompt and the rest of the oracle are what their hashes say: only their hashes are needed, and a wrong hash fails the digest.
+- **The public digest table:** `live/manifest-v2-digests.json` is the projection of manifest v2: per task, the three digests with their counts and the whole-package digest. It holds hashes and counts only, and was built from the private manifest by `task_pack.py digests`. `check-digests --manifest` proves the projection offline. The live job checks the packs against this table, since it has no private file; the approval pins the table's SHA-256 (A4.7). A test checks that it covers exactly the 28 tasks and names manifest `6d3b5ce5…`.
+
+**A4.6 Transport: the order of decoding.**
+- **Secrets** (decision 5: one GitHub environment per block): `AQD_TASK_PACK_B64` and `AQD_HIDDEN_PACK_B64`, environment-scoped, so every block's environment uses the same names. The environment of block `Bnn` (or `Bnn-R`) is `aqd-stage1-Bnn` (`block_environment`). H4 makes the environments and may rename them; only this function changes.
+- **Before the runs:** `verify` reads both secrets from the environment and verifies them in memory. Then `deliver-task` verifies the task pack against the approval and writes the task root.
+- **After the runs:** `deliver-hidden` verifies both packs against the approval, then refuses unless:
+  - `schedule.py next` reports no run left (exit 3, as `score-all.sh` requires). Each block's dispatch has its own sealed schedule (H4), so this means both runs of a paired block;
+  - every named agent user exists and is locked (`sudo -n passwd -S`: status `L`, for that user), and `pgrep -u` finds no process (exit 1; an error refuses);
+  - the evaluator directory is empty, 0700 and the operator's, under an operator-only parent.
+
+  Only then does it write the hidden tests and the inventory, with no link followed and nothing beyond the verified files. This mirrors the Phase 3.2 decode step (`phase3-ab-run.yml` on `main`), with the lock checked by the tool itself rather than by the workflow alone. The probe of the lock can be replaced only through the library call, which the tests and the rehearsal use. The command line always runs the real commands.
+- **The owner's script:** `task_pack.py secret-commands --repo OWNER/NAME --schedule SCHEDULE --packs DIR --approval FILE` verifies every block's packs against the approval, then prints a shell script with one pair of `gh secret set NAME --repo … --env aqd-stage1-Bnn < DIR/<ID>.<kind>.b64` lines per block. Nothing is executed, no value is printed, and the repository name is an argument, never a file in the repository. The owner reviews and runs it on their own machine, after H4's environments exist.
+
+**A4.7 Approval pins.** The Stage 1 approval (H4) gets one top-level section, `task_delivery`:
+- `kind` `aqd-phase-3.3-task-delivery`, `schema_version` 1;
+- `manifest_sha256`, the SHA-256 of the digest table (`digests_sha256`) and of the draw (`draw_sha256`);
+- `tasks`, per task: `variant`, `task_pack_sha256`, `task_pack_bytes`, `hidden_pack_sha256`, `hidden_pack_bytes`, `prompt_sha256` and `workspace_sha256`.
+
+`task_pack.py approval-entry --pins …` prints it. `deliver-task` and `deliver-hidden` refuse without it, and refuse any field that differs. `check_run_against_delivery` checks that a run approval (`cc_adapter` `APPROVAL_KEYS`) names the prompt and workspace that its task's packs deliver. H4 lists every run ID and calls it.
+
+**A4.8 Refused** (exit 1; the message names the rule and the task, never a file name or content):
+- **The secret:** empty; not base64; above 48 KB.
+- **The archive:** not xz; truncated; trailing data; expanding beyond 2 MB; more than 400 members; a symbolic or hard link; a directory, device or FIFO; an absolute path; `..` or a backslash; a dot-file, `__pycache__` or `.pyc` name; a duplicate member; non-canonical order or metadata.
+- **The task pack:**
+  - another task, kind or schema, or an unknown field;
+  - a variant other than the drawn one;
+  - a member outside the layout; a missing prompt or allowlist; `TASK.md` already in the project;
+  - an allowlist that is not this task's single-task allowlist, does not list exactly the project's files, has an unknown category, no mutable file or common files, or already lists `TASK.md`;
+  - a complement entry outside its part;
+  - a `project` or `prompts` digest or count that differs from the manifest.
+- **The hidden pack:**
+  - another task or task pack;
+  - a member outside the layout; no inventory or hidden tests;
+  - a malformed inventory, or inventory hashes that differ from the hidden tests;
+  - a complement entry outside its part;
+  - an `oracle` or whole-package digest or count that differs.
+- **The inputs:**
+  - a draw other than the committed one;
+  - a manifest whose SHA-256 is not v2's; a digest table that does not claim v2;
+  - an approval section that is malformed, or pins another manifest, table or draw, or other pack values;
+  - approval pins checked against the full manifest rather than the committed table.
+- **Delivery:**
+  - a task root that exists, or a parent that is not operator-only;
+  - a write through a link, or an unsafe path;
+  - a written tree that differs from the pack;
+  - the hidden pack before every run has finished, with an agent account missing, unlocked or running a process, with no agent users named, or into an evaluator directory that is not empty, not operator-only or not a directory.
+- **The owner's script:** a repository name that is not `OWNER/NAME`; a block holding two tasks; a malformed block ID; any pack failing verification.
+- **The build:** a link in the package; `TASK.md` in the project; files under `tasks/` outside the project; prompts other than `S.md` and `D.md`; files in `oracle/hidden/` outside `hidden_tests/`; a pack above 48 KB.
+
+**Tests:** `live/test_task_pack.py`, 37 cases with subtests, synthetic packages only (`h5_fixtures.py`). They reuse two real task IDs, E5 and H6, because the committed draw pins each task's variant (E5 S, H6 D); the content is invented.
+- **What they cover:**
+  - determinism and fixed metadata;
+  - the round trip through `manifest.py` and `score_run.hidden_file_hashes`;
+  - every refusal above, including a manifest mismatch in each part and count, the wrong variant, and the other variant's text under the drawn name;
+  - the hidden pack refused before both runs and before the lock;
+  - the command line, with packs read from files and from environment variables;
+  - messages that never quote a member name or content;
+  - the owner's commands for a real `schedule.py stage1` schedule;
+  - the committed digest table;
+  - `AQD_TASK_ROOT` (A4.1);
+  - the rehearsal below.
+- **Where they run:** the `mock` job of `phase3-cc-smoke.yml` already runs `discover -s evaluations/phase-3.3/live -p "test_*.py"`, so no workflow changed. They pass on Python 3.11, 3.12 and 3.13.
+- **Broken on purpose:** 79 rules were broken one at a time in a scratch copy (73 in `task_pack.py`, and 6 in `lib.sh`, `setup-host.sh` and `score-all.sh`). The first pass caught 75. The 4 survivors were:
+  - `__pycache__` names;
+  - the unknown category, which a case removing the only mutable file had masked;
+  - the evaluator as a regular file;
+  - the re-read of the written tree.
+
+  Each got a test, and then every one of the 79 made a test fail.
+
+**The H5 rehearsal** (`live/rehearse_h5.py`, run by the tests and runnable alone): one synthetic block from pack to score.
+- **The steps:**
+  - pack, and the approval entry;
+  - `verify` with both packs read from environment variables, as the job reads secrets;
+  - `deliver-task`;
+  - `setup-host.sh`'s own task loop with `AQD_TASK_ROOT`: `TASK.md` is immutable, and the run approval's prompt and workspace hashes equal the pins;
+  - `deliver-hidden` refused while a run remains;
+  - two simulated runs: control returns the reference, treatment a mutant;
+  - `deliver-hidden` refused before the lock, by the real commands on this host and by the gate with a probe answering "not locked" or "process left";
+  - a simulated lock, then the hidden pack;
+  - `score-all.sh`'s own per-run evaluator checks and `score_run.py` command, as written, against the task root and the evaluator. Control scores 3 of 3 and treatment fails a check, both as VALID evaluations.
+- **What is simulated or not exercised:**
+  - the runs (no agent, no model) and the lock (`usermod -L`);
+  - Docker: a `docker` stand-in runs each test as a local process in the scoring tree, so the isolation is not exercised here. `tests/test_sandbox.py` and `score-all.sh`'s self-test do that on a Docker host;
+  - GitHub environments, secrets and the workflow (H4).
+
+**The 28 real packages** (offline, in a scratch directory outside both repositories; only IDs, hashes and sizes recorded):
+- **Built and verified:** all 28 task packs (each task's drawn variant) and all 28 hidden packs, against the private manifest v2 itself: 28 of 28. `check-digests` confirms the committed table is its projection.
+- **Cross-version:** Python 3.11 and 3.12 verify the packs built with 3.13, and a 3.12 rebuild is byte-identical.
+- **Base64 sizes:**
+
+  | Pack | Largest | Smallest |
+  |---|---|---|
+  | Task pack | 15,264 B (H1) | 6,160 B (E9) |
+  | Hidden pack | 13,416 B (H5) | 4,152 B (E12) |
+
+  So every pack is within decision 6's 16 KB (16,384 B). The largest pair for one environment is 26,988 B (H1).
+- **The pack set:** SHA-256 over the sorted lines `ID task_pack_sha256 hidden_pack_sha256` is `51d7f50747666d9db29d5859203457b9a968484cc317f006f924268c57d38957`.
+- **Delivered and scored:** each of the 28 was delivered and run through `setup-host.sh`'s loop, decoded after a simulated lock, and scored through `score-all.sh`'s command with the local stand-in for Docker, on the private reference solution and on the pristine project.
+  - **The reference:** every hidden and baseline check passed, as VALID evaluations.
+  - **The pristine project:** failed at least one hidden check in every task.
+  - **What this shows:** adding `TASK.md` and the task-root layout do not change what the checks see. It is not a run of the pinned scoring container, and it ran on the local Python 3.13.
+
+**Still open:**
+- **For H4:**
+  - the per-block job: it calls `verify` (both packs, in memory) before the runs, `deliver-task` before setup, and `deliver-hidden` after the lock, with `AQD_TASK_ROOT` and `AQD_TASKS` set and `--agent-users` naming every agent account;
+  - the approval listing every run ID, with the `task_delivery` section and `check_run_against_delivery`;
+  - creating the per-block environments, and checking with `check_environment.py` that they hold the two secrets;
+  - each dispatch's sealed schedule holding only its block's runs, which the lock gate relies on;
+  - its security audit should re-check that neither secret reaches an agent process: the job's environment, `sudo` and the launcher's environment scrubbing.
+- **Before the freeze:**
+  - build the packs once from the frozen private commit, on the orchestrator's machine;
+  - record the pack hashes in the approval, not in this file;
+  - re-run `check-digests` if the manifest is ever re-versioned. A new manifest needs a reviewed change of `MANIFEST_V2_SHA256` and of the table.
+- **Not verified here:**
+  - whether `gh secret set --env` needs the environment to exist first (the command is only printed);
+  - the inventories built in the pinned container (score time re-checks their IDs there).
