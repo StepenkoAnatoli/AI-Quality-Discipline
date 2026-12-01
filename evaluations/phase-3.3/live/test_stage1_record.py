@@ -395,7 +395,7 @@ class Stage1RecordTests(unittest.TestCase):
         self.assertEqual(r["blocks"]["b1"], "stopped")
         s = r["summary"]
         self.assertEqual((s["cut_by_stop"], s["attempts_started_or_cancelled"], s["infrastructure_invalid_rate"]),
-                         (2, 0, 0.0))
+                         (2, 0, None))
 
     def test_a_block_marked_not_started_cannot_hide_recorded_runs(self):
         with self.assertRaisesRegex(s1.ContractError, "not started"):

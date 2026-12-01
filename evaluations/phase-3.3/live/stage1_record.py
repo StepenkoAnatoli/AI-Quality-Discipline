@@ -70,10 +70,16 @@ Amendment A6 (2026-12-01, contract v5; STAGE1-RECORD.md §12), owner decisions: 
 block cancelled or kept from starting by an `external_outage` whose outage evidence verifies (outage_evidence.verify,
 --outage-evidence); at most 2 replacement blocks. The block causes are classed external_outage, resource_constraint
 (usage_limit, rate_limit), interruption (operator_cancel, timeout, runner_loss, unknown_error, missing_record) and
-sandbox_failure, and reported by class and arm. The infrastructure rate has a fixed denominator, the original
-scheduled run slots (28), and counts every infrastructure-invalid attempt, replacements included. The stop rule
-reports observed_successes, missing_slots, min_possible, max_possible and a decision (stop, continue or undecided),
-never imputing a missing slot.
+sandbox_failure, and reported by class and arm. The stop rule reports observed_successes, missing_slots,
+min_possible, max_possible and a decision (stop, continue or undecided), never imputing a missing slot (owner
+decision "Bounds").
+
+Amendment A6.7 (STAGE1-RECORD.md §12, the independent review of 977bf6e): the infrastructure rate is the
+pre-registered one (§4 v1; STAGE0-SOLO.md D4): every attempt that started or was cancelled, original and replacement,
+in numerator and denominator; `infrastructure_limit_exceeded` uses it. A6.4's fixed denominator (the original
+scheduled run slots, 28) is NOT an owner decision: it is a proposal pending the owner's decision, reported apart
+under `infrastructure_rate_fixed_denominator_pending_owner_decision` and never applied. A replacement needs the block
+log (the block events must be the log's), and the cited run's record must show the outage error.
 
 The output holds treatment results, so under STAGE0-SOLO.md §2.5 it is produced only at analysis time; task
 authors see only the control-only calibration feedback. Exit 0 when written, 2 when refused (an input breaks the
@@ -91,7 +97,7 @@ import outage_evidence  # noqa: E402  (A6: replacement eligibility, stdlib only)
 import schedule as schedule_py  # noqa: E402  (A6.7: the block log, which binds the block events and the evidence)
 
 SCHEMA = "aqd-phase-3.3-stage1-record-v2"
-CONTRACT = "STAGE1-RECORD.md v5"  # amendment A6: replacement policy, fixed-denominator rate, stop rule by bounds
+CONTRACT = "STAGE1-RECORD.md v5"  # amendment A6 (with A6.7): replacement policy, stop rule by bounds
 GROUPS = ("control", "treatment")
 KINDS = ("paired", "calibration")
 TIERS = ("easy", "medium", "hard")
@@ -641,7 +647,7 @@ def resolve(schedule, attempts, block_events, sandbox_reviews=None, outage_evide
             "retention_complete": all(attempt_out[r]["bundle_sha256"] is not None for r in recorded),
             "slots": slots, "attempts": list(attempt_out.values()),
             "blocks": block_out,
-            "summary": summarize(slots, attempt_out, block_events,
+            "summary": summarize(slots, attempt_out,
                                  sum("replaces_block" not in m for ms in blocks.values() for m in ms))}
 
 
@@ -657,27 +663,32 @@ def _unexpected(final):
             "runs_not_recorded": len(final) - len(known), "by_name": dict(sorted(names.items()))}
 
 
-def _infra_class(attempt, block_events):
-    """The A6 class of an infrastructure-invalid attempt: its block's cause class when the block was cancelled or kept
-    from starting, otherwise run_level (a run-level cause that invalidated a block that completed)."""
-    event = block_events.get(attempt["block"]) if isinstance(block_events, dict) else None
-    if isinstance(event, dict) and event.get("state") in ("cancelled", "not_started"):
-        return CAUSE_CLASS.get(event.get("cause"), "run_level")
-    return "sandbox_failure" if attempt["sandbox_failure"] else "run_level"
+def _infra_class(attempt):
+    """The A6 class of an infrastructure-invalid attempt. A6.7 (finding 8): a sandbox failure first (the attempt's own
+    flag, or the block rule's trigger for its sibling, even in a block cut by STOP); then the class of the cause the
+    block rule gave it (the block's cause when the block was cancelled or kept from starting); otherwise run_level (a
+    run-level cause that invalidated a block that completed)."""
+    cause = attempt["cause"]
+    if attempt["sandbox_failure"] or cause == "block_invalidated:sandbox_failure":
+        return "sandbox_failure"
+    return CAUSE_CLASS.get(cause, "run_level")
 
 
-def summarize(slots, attempts, block_events=None, original_slots=None):
+def summarize(slots, attempts, original_slots=None):
     started = [a for a in attempts.values() if a["class"] not in ("not_run", "stopped")]
     infra = [a for a in started if a["class"] == "infrastructure"]
-    # Amendment A6 (the 10% rule): a FIXED denominator, the original scheduled run slots (28 in Stage 1), and every
-    # infrastructure-invalid run attempt in the numerator, original or replacement, including resource constraints
-    # and interruptions; a successful replacement never erases its original's count. More than 10% of 28 is 3 or
-    # more. Attempts cut by STOP or kept from starting by it stay outside, as §2 and §3 rule 5 fix.
-    denominator = original_slots if original_slots else len(slots)
-    rate = len(infra) / denominator if denominator else None
+    # The 10% rule as pre-registered (§4 v1; STAGE0-SOLO.md D4, "the >10% denominator (including cancelled runs)"):
+    # every attempt that started or was cancelled, original and replacement, in numerator and denominator; every
+    # infrastructure-invalid attempt counts, resource constraints and interruptions included, and a successful
+    # replacement never erases its original's count. Attempts cut by STOP or kept from starting by it stay outside
+    # (§2, §3 rule 5). A6.7 (finding 7): A6.4's fixed denominator (the original scheduled run slots, 28) is a proposal
+    # pending the owner's decision, not an owner decision: reported apart, never applied.
+    rate = len(infra) / len(started) if started else None
+    fixed = original_slots if original_slots else len(slots)
+    fixed_rate = len(infra) / fixed if fixed else None
     by_class = {}
     for a in infra:
-        c = _infra_class(a, block_events)
+        c = _infra_class(a)
         by_class.setdefault(c, {"control": 0, "treatment": 0})[a["group"]] += 1
     per_arm = {}
     for g in GROUPS:
@@ -710,8 +721,13 @@ def summarize(slots, attempts, block_events=None, original_slots=None):
     need = STOP_RULE["stop_if_successes_at_least"]
     return {
         "attempts_started_or_cancelled": len(started), "infrastructure_invalid_attempts": len(infra),
-        "infrastructure_rate_denominator": denominator,
+        "infrastructure_rate_denominator": len(started),
         "infrastructure_invalid_rate": rate, "infrastructure_limit_exceeded": rate is not None and rate > INFRA_LIMIT,
+        # A6.7: NOT applied; the owner has not decided it.
+        "infrastructure_rate_fixed_denominator_pending_owner_decision": {
+            "status": "proposal (STAGE1-RECORD.md A6.4), pending the owner's decision; not applied",
+            "denominator": fixed, "infrastructure_invalid_rate": fixed_rate,
+            "infrastructure_limit_exceeded": fixed_rate is not None and fixed_rate > INFRA_LIMIT},
         # A6: the infrastructure-invalid attempts by class and arm (resource constraints reported apart, by arm).
         "infrastructure_invalid_by_class": {c: by_class[c] for c in sorted(by_class)},
         "not_run_after_stop": sum(a["class"] == "not_run" for a in attempts.values()),

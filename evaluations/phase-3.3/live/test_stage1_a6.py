@@ -313,7 +313,8 @@ class CapTests(Base):
 
 
 class RateTests(unittest.TestCase):
-    """The 10% rule with a fixed denominator: the original scheduled run slots (28)."""
+    """The 10% rule. A6.7: the pre-registered rate governs (every attempt that started or was cancelled, in numerator
+    and denominator); A6.4's fixed denominator of 28 is reported apart, pending the owner's decision."""
 
     def schedule(self, replaced=()):
         runs = []
@@ -353,7 +354,8 @@ class RateTests(unittest.TestCase):
     def test_a_successful_replacement_never_erases_the_original_count(self):
         resolve, _, _ = tr.Stage1RecordTests.replaced_stage(self)  # a real schedule and log (A6.7)
         s = resolve()["summary"]
-        self.assertEqual((s["infrastructure_invalid_attempts"], s["infrastructure_rate_denominator"]), (2, 28))
+        self.assertEqual((s["infrastructure_invalid_attempts"], s["infrastructure_rate_denominator"]), (2, 30))
+        self.assertEqual(s["infrastructure_rate_fixed_denominator_pending_owner_decision"]["denominator"], 28)
         resolve, _, _ = tr.Stage1RecordTests.replaced_stage(self, fail="rate_limit")  # the failed one counts too
         s = resolve()["summary"]
         self.assertEqual(s["infrastructure_invalid_attempts"], 4)
