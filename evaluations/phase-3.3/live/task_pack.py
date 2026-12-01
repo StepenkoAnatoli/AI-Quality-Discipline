@@ -8,7 +8,7 @@ Each block's GitHub environment holds two secrets, base64 of two packs built her
                        Verified and written to an operator-only task root before the runs.
   AQD_HIDDEN_PACK_B64  the HIDDEN PACK: the hidden tests and the test inventory, laid out as score-all.sh expects.
                        Verified before the runs in memory; written only after every run of the block has finished
-                       and every agent account is locked with no process left.
+                       and this tool has locked and expired every agent account and killed its processes.
 
 Both are pinned by SHA-256 in the Stage 1 approval (`task_delivery`, below) and checked against the freeze manifest
 v2 (private build-log/manifest-2026-11-30.json, SHA-256 MANIFEST_V2_SHA256), through its public digest projection
@@ -34,9 +34,11 @@ v2 (private build-log/manifest-2026-11-30.json, SHA-256 MANIFEST_V2_SHA256), thr
         NEW_DIR must not exist; its parent must be an operator-only directory. Files 0600, directories 0700.
     task_pack.py deliver-hidden --task ID --dest EVALUATOR_DIR --approval FILE --schedule F --captures DIR
                                 --agent-users U1,U2,... (both packs as for verify) [--draw FILE] [--digests FILE]
-        Verify both packs; refuse unless `schedule.py next` reports no run left (exit 3), every agent user exists,
-        is locked (`passwd -S` status L) and has no process; then write hidden_tests/ID/hidden_tests/... and
-        inventory/ID.json into the EMPTY operator-only (0700) evaluator directory.
+        Verify both packs; refuse unless the sealed schedule passes schedule.validate, holds a run of ID, every run
+        of ID's block(s) has its run-status.json and `schedule.py next` reports no run left (exit 3). Then LOCK DOWN
+        every agent user (`sudo usermod -L -e 1`: locked and expired; `sudo pkill -KILL -u`) and verify it (shadow
+        password "!" and expiry set, which setup-host.sh never does; `pgrep -u` finds nothing). Only then write
+        hidden_tests/ID/hidden_tests/... and inventory/ID.json into the EMPTY operator-only (0700) evaluator directory.
     task_pack.py approval-entry --pins F [F ...] [--digests FILE]
         Print the `task_delivery` section of the Stage 1 approval for these packs.
     task_pack.py secret-commands --repo OWNER/NAME --schedule F --packs DIR --approval FILE [--draw F] [--digests F]
@@ -81,6 +83,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HARNESS = os.path.join(HERE, "..", "..", "phase-3.2", "harness")
@@ -99,6 +102,9 @@ MANIFEST_KIND = "aqd-phase-3.3-package-manifest"
 # The freeze manifest v2 (G3-GAP-CHECK.md section 9; FREEZE-RECORD.md section 2).
 MANIFEST_V2_SHA256 = "6d3b5ce53196b23e2265b2c186ddd5eead8d9f3c47273a4cb0113a9084ebe3c6"
 DEFAULT_DIGESTS = os.path.join(HERE, "manifest-v2-digests.json")
+# The committed public digest table itself (the independent review of d0d9738, finding 3): its own SHA-256 is pinned
+# here, so a table edited to match other packs is refused without the private manifest.
+DIGESTS_V2_SHA256 = "382f4cde74d504eae16541f5117ba55b03da6248dc924e5fe7317406a6d89a51"
 DEFAULT_DRAW = os.path.join(HERE, "..", "draw", "draw-2026-11-30.json")
 PACK_MEMBER = "PACK.json"
 PROMPT_NAME = "TASK.md"
@@ -114,6 +120,9 @@ MAX_MEMBERS = 400
 MAX_NAME = 240
 # score_run.build_inventory stamps the time; the pack carries a fixed one so that the same inputs give the same bytes.
 INVENTORY_CREATED_UTC = "2026-11-30T00:00:00Z"
+# After pkill, how long the lockdown waits for the killed processes to disappear before verify_locked checks.
+LOCK_SETTLE_TRIES = 25
+LOCK_SETTLE_SECONDS = 0.2
 XZ_PRESET = 9 | lzma.PRESET_EXTREME
 # Secrets and environments (owner decision 5: one GitHub environment per block). H4 finalises dispatch; these names
 # are the contract between the owner's secret commands and the job that reads them.
@@ -181,7 +190,11 @@ def tar_bytes(files):
 
 
 def pack_bytes(files):
-    return lzma.compress(tar_bytes(files), format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64, preset=XZ_PRESET)
+    try:
+        raw = tar_bytes(files)
+    except ValueError:
+        raise PackError("a file name is too long for the pack format") from None
+    return lzma.compress(raw, format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64, preset=XZ_PRESET)
 
 
 def b64(data):
@@ -236,7 +249,11 @@ def read_members(data):
                 files[member.name] = tar.extractfile(member).read()
     except tarfile.TarError:
         raise PackError("the pack is not a readable tar") from None
-    if tar_bytes(files) != raw:
+    try:
+        canonical = tar_bytes(files)
+    except ValueError:  # a name the canonical USTAR form cannot hold (the independent review of d0d9738, finding 4)
+        raise PackError("the pack is not in canonical form (a member name is too long)") from None
+    if canonical != raw:
         raise PackError("the pack is not in canonical form (order, metadata or extra records)")
     return files
 
@@ -296,8 +313,11 @@ def digests_from_manifest(manifest, manifest_sha256):
             "tasks": tasks}
 
 
-def load_digests(path, expected_manifest_sha256=MANIFEST_V2_SHA256):
-    """(table, file_sha256) from the public digest table or from the private manifest itself."""
+def load_digests(path, expected_manifest_sha256=None, expected_digests_sha256=None):
+    """(table, file_sha256) from the committed public digest table (pinned by DIGESTS_V2_SHA256) or from the private
+    manifest itself (pinned by MANIFEST_V2_SHA256). The expected values default to the module's pins at call time."""
+    expected_manifest_sha256 = expected_manifest_sha256 or MANIFEST_V2_SHA256
+    expected_digests_sha256 = expected_digests_sha256 or DIGESTS_V2_SHA256
     with open(path, "rb") as handle:
         raw = handle.read()
     try:
@@ -314,6 +334,8 @@ def load_digests(path, expected_manifest_sha256=MANIFEST_V2_SHA256):
         raise PackError("not a manifest digest table")
     if data["manifest_sha256"] != expected_manifest_sha256:
         raise PackError("the digest table is not the projection of the freeze manifest v2")
+    if sha256(raw) != expected_digests_sha256:
+        raise PackError("the digest table is not the committed one (SHA-256 differs)")
     for entry in data["tasks"].values():
         _check_entry(entry)
     return data, sha256(raw)
@@ -698,31 +720,81 @@ def run_cmd(argv):
     return subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
 
 
-def lock_gate(schedule_path, captures, users, run=run_cmd):
-    """Refuse unless every scheduled run has finished (schedule.py next: exit 3, as score-all.sh requires) and every
-    agent user exists, is locked and runs no process. `run` is injectable for tests and the offline rehearsal only;
-    the command line always uses the real commands."""
+def runs_finished(schedule_path, captures, task):
+    """Refuse unless the sealed schedule is valid (schedule.validate), holds at least one run of this task, every run
+    of every block holding this task (replaced blocks aside) has its run-status.json, and `schedule.py next` reports
+    no run left (exit 3, as score-all.sh requires). The independent review of d0d9738, finding 1: `next` alone accepts
+    an empty schedule, or one with no run of the task."""
+    try:
+        with open(schedule_path, encoding="utf-8") as handle:
+            sched = json.load(handle)
+    except (OSError, ValueError):
+        raise PackError("the sealed schedule is unreadable: the hidden pack stays sealed") from None
+    if not isinstance(sched, dict) or not isinstance(sched.get("runs"), list) or schedule.validate(sched):
+        raise PackError("not a valid sealed schedule: the hidden pack stays sealed")
+    replaced = schedule.replaced_blocks(sched)
+    blocks = {r["block"] for r in sched["runs"] if r["task"] == task and r["block"] not in replaced}
+    if not blocks:
+        raise PackError(f"{task}: the sealed schedule has no run of this task: the hidden pack stays sealed")
+    for run in sched["runs"]:
+        if run["block"] in blocks and not os.path.isfile(os.path.join(captures, run["run_id"], "run-status.json")):
+            raise PackError("scheduled runs remain in this task's block: the hidden pack stays sealed")
     proc = subprocess.run([sys.executable, os.path.join(HARNESS, "schedule.py"), "next", "--schedule", schedule_path,
                            "--captures", captures], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if proc.returncode != 3:
-        raise PackError("scheduled runs remain (or the schedule is unreadable): the hidden pack stays sealed")
+        raise PackError("scheduled runs remain: the hidden pack stays sealed")
+
+
+def _check_users(users):
     if not users:
         raise PackError("no agent users named: the hidden pack stays sealed")
     for user in users:
-        if not re.fullmatch(r"[a-z_][a-z0-9_-]*", user):
+        if not isinstance(user, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]*", user):
             raise PackError("an agent user name is malformed")
-        status = run(["sudo", "-n", "passwd", "-S", user])
-        fields = (status.stdout or "").split()
-        if status.returncode != 0 or len(fields) < 2 or fields[0] != user or fields[1] != "L":
-            raise PackError("an agent account is missing or not locked: the hidden pack stays sealed")
-        procs = run(["pgrep", "-u", user])
-        if procs.returncode != 1:
+
+
+def lockdown(users, run=run_cmd):
+    """The post-run lockdown, performed here as the first act after the schedule check (the independent review of
+    d0d9738, finding 2): for each agent account, `usermod -L -e 1` (locked AND expired) and `pkill -KILL -u`.
+    setup-host.sh already leaves the accounts locked (`passwd -l`; `useradd --system` sets "!"), so a locked
+    password alone proves nothing; setup never sets an account expiry."""
+    _check_users(users)
+    for user in users:
+        if run(["getent", "passwd", user]).returncode != 0:
+            raise PackError("an agent account is missing: the hidden pack stays sealed")
+        if run(["sudo", "-n", "usermod", "-L", "-e", "1", user]).returncode != 0:
+            raise PackError("an agent account could not be locked and expired: the hidden pack stays sealed")
+        if run(["sudo", "-n", "pkill", "-KILL", "-u", user]).returncode not in (0, 1):
+            raise PackError("the processes of an agent account could not be killed: the hidden pack stays sealed")
+    for user in users:
+        for attempt in range(LOCK_SETTLE_TRIES):
+            if run(["pgrep", "-u", user]).returncode == 1:
+                break
+            time.sleep(LOCK_SETTLE_SECONDS)
+    verify_locked(users, run)
+
+
+def verify_locked(users, run=run_cmd):
+    """Refuse unless every agent account is locked ("!" password) AND expired (shadow expiry field set, at or before
+    today; only the lockdown sets it) and runs no process (pgrep exit 1; an error refuses)."""
+    _check_users(users)
+    today = int(time.time() // 86400)
+    for user in users:
+        entry = run(["sudo", "-n", "getent", "shadow", user])
+        fields = (entry.stdout or "").strip().split(":")
+        if entry.returncode != 0 or len(fields) < 8 or fields[0] != user or not fields[1].startswith("!") \
+                or not fields[7].isdigit() or int(fields[7]) > today:
+            raise PackError("an agent account is not locked and expired: the hidden pack stays sealed")
+        if run(["pgrep", "-u", user]).returncode != 1:
             raise PackError("an agent account still runs a process: the hidden pack stays sealed")
 
 
 def deliver_hidden(hidden_pack, task, dest, schedule_path, captures, users, run=run_cmd):
-    """Write the hidden tests and inventory into the empty operator-only evaluator directory, after the lock gate."""
-    lock_gate(schedule_path, captures, users, run)
+    """Write the hidden tests and inventory into the empty operator-only evaluator directory: only after every run of
+    the task's block has finished, and after this call has locked down the agent accounts and verified it.
+    `run` is injectable for tests and the offline rehearsal only; the command line always runs the real commands."""
+    runs_finished(schedule_path, captures, task)
+    lockdown(users, run)
     _operator_dir(dest, "evaluator directory")
     _operator_dir(os.path.dirname(os.path.abspath(dest)), "evaluator's parent")
     if os.listdir(dest):

@@ -123,3 +123,85 @@ def write_manifest(repo_root, tasks, path):
     with open(path, "wb") as handle:
         handle.write(raw)
     return hashlib.sha256(raw).hexdigest()
+
+
+# The command line pins the committed digest table by SHA-256 (DIGESTS_V2_SHA256). A synthetic table cannot match
+# it, so the tests and the rehearsal run the real task_pack.main in a subprocess with that one pin replaced by the
+# synthetic table's hash. Everything else (argument parsing, environment variables, exit codes) is the real code.
+_PINNED_MAIN = ("import sys; sys.path.insert(0, sys.argv[1]); import task_pack as tp; "
+                "tp.DIGESTS_V2_SHA256 = sys.argv[2]; sys.exit(tp.main(sys.argv[3:]))")
+
+
+def cli(args, digests_sha256=None, env=None):
+    import subprocess
+    import sys
+    argv = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "task_pack.py")] + list(args)
+    if digests_sha256:
+        argv = [sys.executable, "-c", _PINNED_MAIN, os.path.dirname(os.path.abspath(__file__)), digests_sha256] \
+            + list(args)
+    return subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+
+
+def file_sha256(path):
+    with open(path, "rb") as handle:
+        return hashlib.sha256(handle.read()).hexdigest()
+
+
+def stage1_schedule(seed="00ff"):
+    """A real `schedule.py stage1` schedule from the committed sealed draw (throwaway seed, dummy model)."""
+    import schedule
+    with open(DRAW, "rb") as handle:
+        raw = handle.read()
+    return schedule.make_stage1_schedule(seed, ["anthropic/test-model#medium"], json.loads(raw),
+                                         hashlib.sha256(raw).hexdigest())
+
+
+class FakeHost:
+    """The agent accounts of a host as `getent`, `usermod`, `pkill` and `pgrep` (through `sudo -n`) report them.
+
+    The starting shadow entry is what setup-host.sh leaves (checked with real `useradd -R --system` and `passwd -l`
+    in a scratch chroot, 2026-12-01): "aqd-a:!:20788::::::" -- password locked, no expiry. `passwd -S` already reports
+    "L" in that state, which is why the gate does not use it. `usermod -L -e 1` sets the expiry field to 1, as the
+    real tool does ("aqd-a:!:20788:::::1:"). Knobs model a sudo refusal, a usermod that changes nothing, and a
+    process that survives the kill."""
+
+    def __init__(self, users, sudo_ok=True, usermod_effective=True, kill_works=True, running=True):
+        self.shadow = {u: f"{u}:!:20788::::::" for u in users}
+        self.procs = {u: running for u in users}
+        self.sudo_ok, self.usermod_effective, self.kill_works = sudo_ok, usermod_effective, kill_works
+        self.calls = []
+
+    def __call__(self, argv):
+        import subprocess
+        self.calls.append(list(argv))
+        user = argv[-1]
+
+        def done(code, out=""):
+            return subprocess.CompletedProcess(argv, code, out)
+        if argv[:2] == ["getent", "passwd"]:
+            return done(0 if user in self.shadow else 2, f"{user}:x:999:999::/nonexistent:/usr/sbin/nologin\n")
+        if argv[:2] == ["sudo", "-n"] and not self.sudo_ok:
+            return done(1)
+        if argv[:3] == ["sudo", "-n", "usermod"]:
+            if user not in self.shadow:
+                return done(6)
+            if self.usermod_effective:
+                fields = self.shadow[user].split(":")
+                if "-L" in argv and not fields[1].startswith("!"):
+                    fields[1] = "!" + fields[1]
+                if "-e" in argv:
+                    fields[7] = argv[argv.index("-e") + 1]
+                self.shadow[user] = ":".join(fields)
+            return done(0)
+        if argv[:3] == ["sudo", "-n", "pkill"]:
+            was = self.procs.get(user, False)
+            if self.kill_works:
+                self.procs[user] = False
+            return done(0 if was else 1)
+        if argv[:4] == ["sudo", "-n", "getent", "shadow"]:
+            return done(0, self.shadow[user] + "\n") if user in self.shadow else done(2)
+        if argv[:4] == ["sudo", "-n", "passwd", "-S"]:
+            return done(0, f"{user} L 2026-12-01 -1 -1 -1 -1\n")
+        if argv[0] == "pgrep":
+            return done(0 if self.procs.get(user) else 1)
+        return done(127)

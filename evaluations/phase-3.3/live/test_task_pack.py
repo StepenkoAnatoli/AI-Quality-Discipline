@@ -3,7 +3,6 @@ against the freeze manifest's digests, the draw and the approval pins, safe deli
 pack, the owner's secret commands, and AQD_TASK_ROOT. Synthetic fixture packages only (h5_fixtures.py); no secret,
 no network, no model."""
 import copy
-import hashlib
 import io
 import json
 import lzma
@@ -16,6 +15,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 LIVE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, LIVE)
@@ -25,7 +25,6 @@ import task_pack as tp  # noqa: E402
 
 HARNESS = os.path.abspath(tp.HARNESS)
 PHASE32 = os.path.dirname(HARNESS)
-TOOL = os.path.join(LIVE, "task_pack.py")
 # SHA-256 of the three harness scripts at 1fb0481, before H5. With AQD_TASK_ROOT taken back out (the lib.sh default
 # line removed, $AQD_TASK_ROOT read as $AQD_PHASE_ROOT), the current scripts must be these bytes.
 BEFORE_H5 = {"lib.sh": "a04db7321e112467a8436592e82f40bba9e98c71fae6b5b8a04a6d1e2150b3f6",
@@ -62,7 +61,9 @@ class Fixture(unittest.TestCase):
         self.digests_path = os.path.join(self.tmp, "digests.json")
         fx.write_digests(self.repo, [fx.TASK_S, fx.TASK_D], self.digests_path)
         self.variants, self.draw_sha = tp.load_draw(fx.DRAW)
-        self.digests, self.digests_sha = tp.load_digests(self.digests_path)
+        # The synthetic table stands in for the committed one: its hash replaces the pin for this test only.
+        with mock.patch.object(tp, "DIGESTS_V2_SHA256", fx.file_sha256(self.digests_path), create=True):
+            self.digests, self.digests_sha = tp.load_digests(self.digests_path)
 
     def pkg(self, task=fx.TASK_S):
         return os.path.join(self.repo, "packages", task)
@@ -231,6 +232,30 @@ class VerifyRefusalTests(Fixture):
         for name, (entries, needle) in cases.items():
             with self.subTest(name):
                 self.refused(lambda: tp.read_members(raw_pack(entries)), needle)
+
+    def test_long_member_names_are_refused_not_crashed(self):
+        """The independent review of d0d9738, finding 4: a GNU or PAX long name is a refusal (exit 1), not a crash."""
+        good = self.members(self.build()[0])
+        long_name = "tasks/E5/project/" + "d" * 180 + ".py"  # one component longer than USTAR can hold
+        self.assertEqual(len(long_name), 200)
+        self.assertLessEqual(len(long_name), tp.MAX_NAME)
+        for fmt in (tarfile.GNU_FORMAT, tarfile.PAX_FORMAT):
+            with self.subTest(fmt=fmt):
+                buf = io.BytesIO()
+                with tarfile.open(fileobj=buf, mode="w", format=fmt) as tar:
+                    for name, data in sorted({**good, long_name: b"x"}.items()):
+                        info = tarfile.TarInfo(name)
+                        info.size, info.mtime, info.mode, info.uname, info.gname = len(data), 0, 0o644, "", ""
+                        tar.addfile(info, io.BytesIO(data))
+                data = lzma.compress(buf.getvalue(), format=lzma.FORMAT_XZ)
+                self.refused(lambda: tp.read_members(data), "canonical form")
+                path = os.path.join(self.tmp, f"long-{fmt}.b64")
+                with open(path, "wb") as fh:
+                    fh.write(tp.b64(data))
+                p = fx.cli(["verify", "--task", fx.TASK_S, "--task-pack-file", path, "--digests", self.digests_path,
+                            "--draw", fx.DRAW], digests_sha256=self.digests_sha)
+                self.assertEqual(p.returncode, 1, p.stderr)
+        self.refused(lambda: tp.pack_bytes({long_name: b""}), "too long")
 
     def test_stream_refusals(self):
         good = self.build()[0]
@@ -420,7 +445,7 @@ class VerifyRefusalTests(Fixture):
             change(x)
             with open(bad, "w", encoding="utf-8") as fh:
                 json.dump(x, fh)
-            self.refused(lambda: tp.load_digests(bad), needle)
+            self.refused(lambda: tp.load_digests(bad, expected_digests_sha256=fx.file_sha256(bad)), needle)
         draw = os.path.join(self.tmp, "draw.json")
         with open(fx.DRAW, encoding="utf-8") as fh:
             d = json.load(fh)
@@ -529,64 +554,162 @@ class DeliveryTests(Fixture):
         os.chmod(ev, mode)
         return ev
 
-    def schedule(self, finished):
+    def schedule(self, finished=None):
+        """A real Stage 1 schedule (E5 is in two paired blocks); run-status.json for every run except `finished`'s
+        complement: None = all runs finished, else only that many runs of E5's first block."""
         sched = os.path.join(self.op, "schedule.json")
         caps = os.path.join(self.op, "captures")
-        os.makedirs(caps, exist_ok=True)
-        runs = [{"order": 1, "block": "B01", "task": fx.TASK_S, "group": "control", "run_id": "r-000000000c"},
-                {"order": 2, "block": "B01", "task": fx.TASK_S, "group": "treatment", "run_id": "r-000000000t"}]
+        shutil.rmtree(caps, ignore_errors=True)
+        os.makedirs(caps)
+        stage1 = fx.stage1_schedule()
         with open(sched, "w", encoding="utf-8") as fh:
-            json.dump({"runs": runs}, fh)
-        for r in runs[:finished]:
-            os.makedirs(os.path.join(caps, r["run_id"]), exist_ok=True)
-            with open(os.path.join(caps, r["run_id"], "run-status.json"), "w", encoding="utf-8") as fh:
-                fh.write("{}")
+            json.dump(stage1, fh)
+        block = sorted(r["block"] for r in stage1["runs"] if r["task"] == fx.TASK_S)[0]
+        mine = [r for r in stage1["runs"] if r["block"] == block]
+        skip = set() if finished is None else {r["run_id"] for r in mine[finished:]}
+        for r in stage1["runs"]:
+            if r["run_id"] not in skip:
+                os.makedirs(os.path.join(caps, r["run_id"]))
+                with open(os.path.join(caps, r["run_id"], "run-status.json"), "w", encoding="utf-8") as fh:
+                    fh.write("{}")
         return sched, caps
 
-    def test_the_hidden_pack_stays_sealed_until_both_runs_and_the_lock(self):
+    USERS = ["aqd-a", "aqd-b", "aqd-eval"]
+
+    def deliver(self, ev, sched, caps, host=None, users=None):
+        return tp.deliver_hidden(self.hpk, fx.TASK_S, ev, sched, caps, self.USERS if users is None else users,
+                                 run=host or fx.FakeHost(self.USERS))
+
+    def test_the_hidden_pack_stays_sealed_until_the_block_has_finished(self):
         ev = self.evaluator()
-        users = ["aqd-a", "aqd-b", "aqd-eval"]
         for finished in (0, 1):
             sched, caps = self.schedule(finished)
-            self.refused(lambda: tp.deliver_hidden(self.hpk, fx.TASK_S, ev, sched, caps, users,
-                                                   run=rehearse_h5.Locked()), "runs remain")
-        sched, caps = self.schedule(2)
-        self.refused(lambda: tp.deliver_hidden(self.hpk, fx.TASK_S, ev, os.path.join(self.op, "none.json"), caps,
-                                               users, run=rehearse_h5.Locked()), "runs remain")
-        for probe, needle in ((rehearse_h5.Locked(locked=False), "not locked"),
-                              (rehearse_h5.Locked(processes=True), "still runs a process"),
-                              (lambda argv: subprocess.CompletedProcess(argv, 1, ""), "not locked"),
-                              (lambda argv: subprocess.CompletedProcess(argv, 0, "someone-else L x\n"), "not locked"),
-                              (lambda argv: subprocess.CompletedProcess(
-                                  argv, 0 if "passwd" in argv else 2, f"{argv[-1]} L x\n"), "still runs a process")):
-            self.refused(lambda: tp.deliver_hidden(self.hpk, fx.TASK_S, ev, sched, caps, users, run=probe), needle)
-        self.refused(lambda: tp.deliver_hidden(self.hpk, fx.TASK_S, ev, sched, caps, [], run=rehearse_h5.Locked()),
-                     "no agent users")
-        self.refused(lambda: tp.deliver_hidden(self.hpk, fx.TASK_S, ev, sched, caps, ["Bad User"],
-                                               run=rehearse_h5.Locked()), "malformed")
-        self.assertEqual(os.listdir(ev), [])
-        tp.deliver_hidden(self.hpk, fx.TASK_S, ev, sched, caps, users, run=rehearse_h5.Locked())
+            host = fx.FakeHost(self.USERS)
+            self.refused(lambda: self.deliver(ev, sched, caps, host), "runs remain in this task's block")
+            self.assertEqual(host.calls, [])  # nothing is locked down before the runs have finished
+        sched, caps = self.schedule()
+        self.refused(lambda: self.deliver(ev, os.path.join(self.op, "none.json"), caps), "unreadable")
+        # E5's block finished, another block of the sealed schedule not: `schedule.py next` still has a run
+        with open(sched, encoding="utf-8") as fh:
+            other = next(r for r in json.load(fh)["runs"] if r["task"] != fx.TASK_S)
+        os.remove(os.path.join(caps, other["run_id"], "run-status.json"))
+        host = fx.FakeHost(self.USERS)
+        self.refused(lambda: self.deliver(ev, sched, caps, host), "scheduled runs remain")
+        self.assertEqual((host.calls, os.listdir(ev)), ([], []))
+
+    def test_a_replaced_block_of_the_task_is_set_aside(self):
+        """A replaced block's runs that never started do not keep the hidden pack sealed; its replacement's do."""
+        import schedule
+        ev = self.evaluator()
+        sched, caps = self.schedule()
+        with open(sched, encoding="utf-8") as fh:
+            stage1 = json.load(fh)
+        block = sorted(r["block"] for r in stage1["runs"] if r["task"] == fx.TASK_S)[0]
+        replacement = schedule.add_block_replacement(stage1, block, "service outage")
+        self.assertEqual(schedule.validate(stage1), [])
+        with open(sched, "w", encoding="utf-8") as fh:
+            json.dump(stage1, fh)
+        for r in stage1["runs"]:
+            if r["block"] == block:
+                shutil.rmtree(os.path.join(caps, r["run_id"]))  # the original never started
+        self.refused(lambda: self.deliver(ev, sched, caps), "runs remain in this task's block")
+        for r in replacement:
+            os.makedirs(os.path.join(caps, r["run_id"]))
+            with open(os.path.join(caps, r["run_id"], "run-status.json"), "w", encoding="utf-8") as fh:
+                fh.write("{}")
+        self.deliver(ev, sched, caps)
         self.assertEqual(sorted(os.listdir(ev)), ["hidden_tests", "inventory"])
-        self.refused(lambda: tp.deliver_hidden(self.hpk, fx.TASK_S, ev, sched, caps, users, run=rehearse_h5.Locked()),
-                     "not empty")
+
+    def test_an_empty_or_foreign_schedule_is_refused(self):
+        """The independent review of d0d9738, finding 1: `schedule.py next` alone exits 3 for these."""
+        ev = self.evaluator()
+        _, caps = self.schedule()
+        for name, data, needle in (("empty", {"runs": []}, "not a valid sealed schedule"),
+                                   ("not a list", {"runs": {}}, "not a valid sealed schedule"),
+                                   ("hand-made", {"runs": [{"order": 1, "block": "B01", "task": fx.TASK_S,
+                                                            "group": "control", "run_id": "r-000000000c"}]},
+                                    "not a valid sealed schedule")):
+            path = os.path.join(self.op, f"{name}.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            host = fx.FakeHost(self.USERS)
+            self.refused(lambda: self.deliver(ev, path, caps, host), needle)
+            self.assertEqual(host.calls, [])
+        sched, caps = self.schedule()
+        other = fx.stage1_schedule()
+        self.assertNotIn("E1", {r["task"] for r in other["runs"]})
+        self.refused(lambda: tp.deliver_hidden(self.hpk, "E1", ev, sched, caps, self.USERS,
+                                               run=fx.FakeHost(self.USERS)), "no run of this task")
+        self.assertEqual(os.listdir(ev), [])
+
+    def test_accounts_as_setup_leaves_them_are_not_locked_down(self):
+        """The independent review of d0d9738, finding 2: setup-host.sh already leaves `passwd -S` at L."""
+        ev = self.evaluator()
+        sched, caps = self.schedule()
+        # No process left and `passwd -S` at L, as right after setup: the hidden pack must still stay sealed.
+        idle = fx.FakeHost(self.USERS, usermod_effective=False, running=False)
+        self.refused(lambda: self.deliver(ev, sched, caps, idle), "not locked and expired")
+        self.assertEqual(os.listdir(ev), [])
+        fresh = fx.FakeHost(self.USERS, running=False)
+        self.assertTrue(all(fresh(["sudo", "-n", "passwd", "-S", u]).stdout.split()[1] == "L" for u in self.USERS))
+        self.refused(lambda: tp.verify_locked(self.USERS, run=fresh), "not locked and expired")
+        for host, needle in ((fx.FakeHost(self.USERS, sudo_ok=False), "could not be locked"),
+                             (fx.FakeHost(self.USERS, usermod_effective=False), "not locked and expired"),
+                             (fx.FakeHost(["aqd-a"]), "missing")):
+            self.refused(lambda: self.deliver(ev, sched, caps, host), needle)
+        saved = tp.LOCK_SETTLE_TRIES
+        tp.LOCK_SETTLE_TRIES = 1
+        self.addCleanup(setattr, tp, "LOCK_SETTLE_TRIES", saved)
+        self.refused(lambda: self.deliver(ev, sched, caps, fx.FakeHost(self.USERS, kill_works=False)),
+                     "still runs a process")
+        self.refused(lambda: self.deliver(ev, sched, caps, users=[]), "no agent users")
+        self.refused(lambda: self.deliver(ev, sched, caps, users=["Bad User"]), "malformed")
+        self.assertEqual(os.listdir(ev), [])
+
+    def test_verify_locked_reads_the_shadow_entry(self):
+        def host(line, pgrep=1, rc=0):
+            return lambda argv: subprocess.CompletedProcess(
+                argv, pgrep if argv[0] == "pgrep" else rc, line + "\n")
+        today = int(__import__("time").time() // 86400)
+        good = "aqd-a:!:20788:::::1:"
+        tp.verify_locked(["aqd-a"], run=host(good))
+        for line, needle in (("aqd-a:!:20788::::::", "not locked and expired"),        # as setup leaves it
+                             ("aqd-a:$6$x:20788:::::1:", "not locked and expired"),   # expired, not locked
+                             (f"aqd-a:!:20788:::::{today + 30}:", "not locked and expired"),  # expires later
+                             ("aqd-b:!:20788:::::1:", "not locked and expired"),      # another account
+                             ("aqd-a:!:20788", "not locked and expired")):            # truncated
+            self.refused(lambda: tp.verify_locked(["aqd-a"], run=host(line)), needle)
+        self.refused(lambda: tp.verify_locked(["aqd-a"], run=host(good, rc=1)), "not locked and expired")
+        self.refused(lambda: tp.verify_locked(["aqd-a"], run=host(good, pgrep=0)), "still runs a process")
+        self.refused(lambda: tp.verify_locked(["aqd-a"], run=host(good, pgrep=2)), "still runs a process")
+
+    def test_the_lockdown_then_the_hidden_pack(self):
+        ev = self.evaluator()
+        sched, caps = self.schedule()
+        host = fx.FakeHost(self.USERS)
+        self.deliver(ev, sched, caps, host)
+        self.assertEqual(sorted(os.listdir(ev)), ["hidden_tests", "inventory"])
+        for u in self.USERS:
+            self.assertIn(["sudo", "-n", "usermod", "-L", "-e", "1", u], host.calls)
+            self.assertIn(["sudo", "-n", "pkill", "-KILL", "-u", u], host.calls)
+            self.assertEqual(host.shadow[u].split(":")[7], "1")
+            self.assertFalse(host.procs[u])
+        self.refused(lambda: self.deliver(ev, sched, caps), "not empty")
 
     def test_the_evaluator_must_be_operator_only(self):
-        sched, caps = self.schedule(2)
+        sched, caps = self.schedule()
         ev = self.evaluator(0o755)
-        self.refused(lambda: tp.deliver_hidden(self.hpk, fx.TASK_S, ev, sched, caps, ["aqd-a"],
-                                               run=rehearse_h5.Locked()), "operator-only")
+        self.refused(lambda: self.deliver(ev, sched, caps), "operator-only")
         os.rmdir(ev)
         with open(ev, "wb") as fh:
             fh.write(b"")
         os.chmod(ev, 0o600)
-        self.refused(lambda: tp.deliver_hidden(self.hpk, fx.TASK_S, ev, sched, caps, ["aqd-a"],
-                                               run=rehearse_h5.Locked()), "operator-only")
+        self.refused(lambda: self.deliver(ev, sched, caps), "operator-only")
         os.remove(ev)
         target = os.path.join(self.tmp, "elsewhere")
         os.mkdir(target, 0o700)
         os.symlink(target, os.path.join(self.op, "evaluator"))
-        self.refused(lambda: tp.deliver_hidden(self.hpk, fx.TASK_S, os.path.join(self.op, "evaluator"), sched, caps,
-                                               ["aqd-a"], run=rehearse_h5.Locked()), "operator-only")
+        self.refused(lambda: self.deliver(os.path.join(self.op, "evaluator"), sched, caps), "operator-only")
 
 
 class CommandLineTests(Fixture):
@@ -607,8 +730,7 @@ class CommandLineTests(Fixture):
             fh.write(p.stdout)
 
     def cli(self, *args, env=None):
-        return subprocess.run([sys.executable, TOOL, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              text=True, env=env)
+        return fx.cli(args, digests_sha256=fx.file_sha256(self.digests_path), env=env)
 
     def pack_file(self, task, kind):
         return os.path.join(self.out, f"{task}.{kind}.b64")
@@ -670,15 +792,28 @@ class CommandLineTests(Fixture):
         self.assertTrue(os.path.isfile(os.path.join(root, "tasks", fx.TASK_S, "project", "TASK.md")))
         ev = os.path.join(op, "evaluator")
         os.mkdir(ev, 0o700)
-        sched = os.path.join(op, "schedule.json")
-        with open(sched, "w", encoding="utf-8") as fh:
+        hidden = ["--hidden-pack-file", self.pack_file(fx.TASK_S, "hidden"), "--dest", ev, "--approval",
+                  self.approval, "--agent-users", "aqd-h5-test-no-such-user", *self.common]
+        # An empty schedule is refused before any account is touched (the review of d0d9738, finding 1).
+        empty = os.path.join(op, "empty.json")
+        with open(empty, "w", encoding="utf-8") as fh:
             json.dump({"runs": []}, fh)
-        # The real gate on this host: an unknown agent user is never "locked", so nothing is written.
-        p = self.cli("deliver-hidden", *args, "--hidden-pack-file", self.pack_file(fx.TASK_S, "hidden"),
-                     "--dest", ev, "--approval", self.approval, "--schedule", sched, "--captures", op,
-                     "--agent-users", "aqd-h5-test-no-such-user", *self.common)
+        p = self.cli("deliver-hidden", *args, *hidden, "--schedule", empty, "--captures", op)
         self.assertEqual(p.returncode, 1, p.stderr)
-        self.assertIn("not locked", p.stderr)
+        self.assertIn("not a valid sealed schedule", p.stderr)
+        # A finished real schedule; the real lockdown on this host: an account that does not exist is refused.
+        sched = os.path.join(op, "schedule.json")
+        stage1 = fx.stage1_schedule()
+        with open(sched, "w", encoding="utf-8") as fh:
+            json.dump(stage1, fh)
+        caps = os.path.join(op, "captures")
+        for r in stage1["runs"]:
+            os.makedirs(os.path.join(caps, r["run_id"]))
+            with open(os.path.join(caps, r["run_id"], "run-status.json"), "w", encoding="utf-8") as fh:
+                fh.write("{}")
+        p = self.cli("deliver-hidden", *args, *hidden, "--schedule", sched, "--captures", caps)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("missing", p.stderr)
         self.assertEqual(os.listdir(ev), [])
         p = self.cli("deliver-hidden", *args, "--dest", ev, "--approval", self.approval, "--schedule", sched,
                      "--captures", op, "--agent-users", "aqd-a", *self.common)
@@ -692,12 +827,7 @@ class CommandLineTests(Fixture):
         self.assertIn("committed digest table", p.stderr)
 
     def stage1_schedule(self):
-        import schedule
-        with open(fx.DRAW, "rb") as fh:
-            draw = json.load(fh)
-        with open(fx.DRAW, "rb") as fh:
-            draw_sha = hashlib.sha256(fh.read()).hexdigest()
-        return schedule.make_stage1_schedule("00ff", ["anthropic/test-model#medium"], draw, draw_sha)
+        return fx.stage1_schedule()
 
     def test_secret_commands_for_the_owner(self):
         import schedule
@@ -752,6 +882,24 @@ class CommandLineTests(Fixture):
 
 
 class CommittedDigestTableTests(unittest.TestCase):
+    def test_the_committed_table_is_pinned_by_its_sha256(self):
+        """The independent review of d0d9738, finding 3."""
+        self.assertEqual(fx.file_sha256(tp.DEFAULT_DIGESTS), tp.DIGESTS_V2_SHA256)
+        with open(tp.DEFAULT_DIGESTS, encoding="utf-8") as fh:
+            table = json.load(fh)
+        table["tasks"]["E5"]["project"]["digest"] = "f" * 64  # still claims manifest v2, still well formed
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        bad = os.path.join(tmp, "manifest-v2-digests.json")
+        with open(bad, "w", encoding="utf-8") as fh:
+            json.dump(table, fh, indent=2, sort_keys=True)
+        with self.assertRaises(tp.PackError) as ctx:
+            tp.load_digests(bad)
+        self.assertIn("not the committed one", str(ctx.exception))
+        p = fx.cli(["verify", "--task", "E5", "--task-pack-file", bad, "--digests", bad])
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("not the committed one", p.stderr)
+
     def test_the_committed_table_is_the_v2_projection_for_the_28_tasks(self):
         import schedule
         table, _ = tp.load_digests(tp.DEFAULT_DIGESTS)
@@ -852,7 +1000,7 @@ class RehearsalTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         steps = rehearse_h5.rehearse(tmp)
         self.assertEqual([s["step"] for s in steps if not s["ok"]], [])
-        self.assertEqual(len(steps), 15)
+        self.assertEqual(len(steps), 20)
         self.assertIn("score treatment", [s["step"] for s in steps])
 
 
