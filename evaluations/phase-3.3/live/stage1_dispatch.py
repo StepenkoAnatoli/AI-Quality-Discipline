@@ -677,8 +677,8 @@ def main(argv=None):
         s.add_argument(name, required=True)
     s.add_argument("--block-schedule", help="the dispatch's sealed block schedule, checked against the approval")
     s.add_argument("--outage-evidence", help="outage evidence records keyed by replaced block (A6)")
-    s = sub.add_parser("classify", help="the usage limit, rate limit, outage-type or unknown error that ended a "
-                                        "session (A6, A6.7)")
+    what = "the usage limit, rate limit, outage-type or unknown error that ended a session (A6, A6.7)"
+    s = sub.add_parser("classify", help=what, description=what)
     s.add_argument("--transcript", required=True)
     s = sub.add_parser("after-run")
     s.add_argument("--exit", type=int, required=True)
