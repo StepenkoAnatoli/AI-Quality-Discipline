@@ -264,6 +264,28 @@ def _review(score, review):
     return "counted", None
 
 
+def mode_contradiction(results):
+    """Why a recorded results entry under SCOPE_OUTCOME_MODE breaks the mode's invariants, or None (also None for a
+    record without the mode). The invariants are run_status.scope_outcome's, on the fields results_record.py v3
+    carries (valid, invalid_reasons, scope_violation; it writes no outcome_reasons): a valid run has no invalid
+    reason; an invalid run has one, is never invalid for the scope reason alone, and has the scope reason exactly
+    when scope_violation is true; scope_violation is a boolean. GPT review of PR #22, finding 2."""
+    if not isinstance(results, dict) or results.get("validity_mode") != SCOPE_OUTCOME_MODE:
+        return None
+    valid, reasons, scope = results.get("valid"), results.get("invalid_reasons"), results.get("scope_violation")
+    if not isinstance(valid, bool) or not isinstance(scope, bool) or not isinstance(reasons, list):
+        return "valid or scope_violation is not a boolean, or invalid_reasons is not a list"
+    if valid:
+        return "a valid run lists invalid reasons" if reasons else None
+    if not reasons:
+        return "an invalid run lists no reason"
+    if set(reasons) == {SCOPE_REASON}:
+        return "an invalid run's only reason is the scope violation, which this mode makes a valid run"
+    if (SCOPE_REASON in reasons) is not scope:
+        return "scope_violation disagrees with the invalid reasons"
+    return None
+
+
 def run_cause(run, results, score, review):
     """(class, cause) of one attempt that ran in a block that was not cancelled.
 
@@ -282,7 +304,8 @@ def run_cause(run, results, score, review):
     # Amendment A2 (H2): the record's validity mode, never inferred. Under SCOPE_OUTCOME_MODE a scope violation alone
     # is a valid run, so the invalid form below contradicts the mode; a valid run must say whether it violated scope.
     mode = results.get("validity_mode")
-    if mode not in (None, SCOPE_OUTCOME_MODE) or (valid and not isinstance(results.get("scope_violation"), bool)):
+    if mode not in (None, SCOPE_OUTCOME_MODE) or (valid and not isinstance(results.get("scope_violation"), bool)) \
+            or mode_contradiction(results):
         return "unattributed", "record_malformed"
     if valid is False:
         if reasons and set(reasons) == {SCOPE_REASON}:

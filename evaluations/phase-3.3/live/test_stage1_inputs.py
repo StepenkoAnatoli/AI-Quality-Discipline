@@ -467,6 +467,42 @@ class Stage1InputsTests(unittest.TestCase):
                     if name != "tamper_review_unknown":
                         self.assertNotIn(target["run_id"], [r["run_id"] for r in rows])
 
+    def test_h2_a_results_record_that_contradicts_its_mode_or_its_store_is_refused(self):
+        # GPT review of PR #22, finding 2: the adapter refuses a results entry that breaks the mode's invariants, and
+        # one that disagrees with the store's own run-status.json (read through run_status.scope_outcome).
+        a = self.a
+        target = a.run("H1", 1, "control")
+        a.make(target, status={"scope_violation": True, "outcome_reasons": ["immutable files changed or missing"]})
+        cases = {
+            "the reviewer's reproducer": {"scope_violation": False,
+                                          "invalid_reasons": ["immutable files changed or missing"]},
+            "invalid, a scope flag without the scope reason": {"valid": False, "invalid_reasons": ["x"]},
+            "a scope violation recorded as none (consistent, but not what the store says)": {"scope_violation": False},
+            "valid recorded for an invalid run": {"valid": True, "scope_violation": True, "invalid_reasons": []},
+        }
+        out = os.path.join(self.tmp, "attempts.json")
+        for name, change in cases.items():
+            with self.subTest(case=name):
+                path = a.results()
+                with open(path, encoding="utf-8") as h:
+                    data = json.load(h)
+                entry = next(e for e in data["runs"] if e["run_id"] == target["run_id"])
+                self.assertEqual((entry["valid"], entry["scope_violation"]), (True, True))
+                entry.update(change)
+                write(path, data)
+                if name == "valid recorded for an invalid run":
+                    a.make(target, status={"valid": False, "scope_violation": True, "outcome_reasons": [],
+                                           "invalid_reasons": ["immutable files changed or missing",
+                                                               "launcher stopped at step 'capture'"]})
+                with self.assertRaisesRegex(s1.ContractError, target["run_id"]):
+                    si.build([(path, a.root), (self.b.results(), self.b.root)], self.scores)
+                self.assertEqual(si.main(["--dispatch", path, a.root, "--dispatch", self.b.results(), self.b.root,
+                                          "--scores", self.scores, "--out", out]), 2)
+                self.assertFalse(os.path.exists(out))
+                a.make(target, status={"scope_violation": True,
+                                       "outcome_reasons": ["immutable files changed or missing"]})
+        self.inputs()  # the untouched record is accepted
+
     def test_h2_a_run_recorded_without_the_scope_outcome_mode_is_refused(self):
         a = self.a
         path = os.path.join(a.cap(a.run("H1", 2, "control")), "run-status.json")

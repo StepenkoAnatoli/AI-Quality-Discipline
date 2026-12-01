@@ -532,8 +532,10 @@ class RunStatusInterfaceTests(Workdir):
     # ---------------------------------------------------------------- H2: scope violations as an outcome
     def scoped(self, group="treatment", integrity_ok=False, **capture):
         cap = self.capture(group, session(group), run_status.expected_home_listing(group, "claude-code"), **capture)
-        cc._write(os.path.join(cap, "verify-post.json"),
-                  {"integrity_ok": integrity_ok, "findings": {"immutable_modified": ["tests/baseline/test_x.py"]}})
+        # A complete findings object, as manifest.verify writes it (GPT review of PR #22, finding 1).
+        findings = {k: [] for k in run_status.VERIFY_FINDING_KEYS}
+        findings["immutable_modified"] = ["tests/baseline/test_x.py"]
+        cc._write(os.path.join(cap, "verify-post.json"), {"integrity_ok": integrity_ok, "findings": findings})
         return cap
 
     def test_h2_a_native_scope_violation_alone_is_a_valid_run_with_its_reason_kept(self):

@@ -774,6 +774,46 @@ class AmendmentA2Tests(unittest.TestCase):
         r = self.resolve(pair("b1"), {"b1-c": mixed, "b1-t": ok(True)}, {"b1": done()})
         self.assertEqual(self.slot(r, "b1:control")["cause"], "scope_violation_with_other_reasons")
 
+    def test_h2_a_record_must_keep_every_invariant_of_its_mode(self):
+        # GPT review of PR #22, finding 2: the mode's invariants, as run_status.scope_outcome holds them for
+        # run-status.json, on the persisted results record (valid, invalid_reasons, scope_violation).
+        mode = "aqd-phase-3.3-scope-outcome-v1"
+
+        def entry(valid, scope, reasons):
+            e = ok(True) if valid else invalid(*reasons)
+            e["results"].update(validity_mode=mode, scope_violation=scope, invalid_reasons=list(reasons))
+            return e
+
+        malformed = {
+            "the reviewer's reproducer: valid, no scope flag, the scope reason": entry(True, False, [SCOPE]),
+            "valid, a scope flag and the scope reason": entry(True, True, [SCOPE]),
+            "valid with another reason": entry(True, False, ["no export analysed"]),
+            "invalid, a scope flag without the scope reason": entry(False, True, ["no export analysed"]),
+            "invalid, the scope reason without a scope flag": entry(False, False, [SCOPE, "no export analysed"]),
+            "invalid without a reason": entry(False, False, []),
+            "invalid, scope flag not a boolean": entry(False, "no", ["no export analysed"]),
+        }
+        for name, bad in malformed.items():
+            with self.subTest(case=name):
+                r = self.resolve(pair("b1"), {"b1-c": bad, "b1-t": ok(True)}, {"b1": done()})
+                c = self.slot(r, "b1:control")
+                self.assertEqual((c["disposition"], c["cause"], c["counted"], c["strictly_correct"]),
+                                 ("unattributed", "record_malformed", False, None))
+        # The records the mode does allow resolve as before.
+        allowed = {"valid, no scope violation": (entry(True, False, []), "scored", None),
+                   "valid with a scope violation": (entry(True, True, []), "scored", "scope_violation"),
+                   "invalid for scope and another reason": (entry(False, True, [SCOPE, "no export analysed"]),
+                                                            "unattributed", "scope_violation_with_other_reasons"),
+                   "invalid for another reason": (entry(False, False, ["launcher stopped at step 'x'"]),
+                                                  "infrastructure", "launcher_stopped")}
+        for name, (good, disposition, cause) in allowed.items():
+            with self.subTest(case=name):
+                r = self.resolve(pair("b1"), {"b1-c": good, "b1-t": ok(True)}, {"b1": done()})
+                c = self.slot(r, "b1:control")
+                self.assertEqual((c["disposition"], c["cause"]), (disposition, cause))
+        self.assertIsNone(s1.mode_contradiction(entry(True, True, [])["results"]))
+        self.assertIsNotNone(s1.mode_contradiction(entry(True, False, [SCOPE])["results"]))
+
     def test_h2_a_scope_violation_is_an_agent_failure_whatever_its_evaluation_or_review(self):
         # §2 ("a scope violation is an agent failure") and DESIGN.md §5 (a failure, 0, of its arm), as
         # analyze.itt_slots applies them: a valid scope-violating run whose evaluation or review is not clean is not unattributed.

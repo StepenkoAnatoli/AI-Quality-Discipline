@@ -124,6 +124,18 @@ class PilotVerdictTests(unittest.TestCase):
         self.make("NEW-03", "control", status__validity_mode=mode)  # the mode without the field: not shown intact
         self.assertFails("scope violation")
 
+    def test_h2_an_unknown_validity_mode_fails_the_harness_check(self):
+        # GPT review of PR #22, finding 3: a validity_mode that is present must be the known one (or null).
+        for mode in ("aqd-phase-3.3-scope-outcome-v2", "", 1, True):
+            with self.subTest(mode=mode):
+                self.make("NEW-03", "control", status__validity_mode=mode, status__scope_violation=False,
+                          status__outcome_reasons=[])
+                self.assertFails("validity_mode")
+        self.make("NEW-03", "control", status__validity_mode=None)  # null: the Phase 3.2 rules, as if absent
+        self.assertTrue(self.verdict()["harness_pass"], self.verdict()["reasons"])
+        self.make("NEW-03", "control")  # absent: a record made before H2
+        self.assertTrue(self.verdict()["harness_pass"], self.verdict()["reasons"])
+
     def test_a_schedule_other_than_the_three_pairs_fails(self):
         bad = json.loads(json.dumps(SCHEDULE))
         bad["runs"][0]["task"] = "NEW-01"

@@ -34,7 +34,9 @@ ENCRYPTED-bundle hash, has no boolean stop_file (never defaulted; the GPT review
 match the store's sealed schedule; a run listed twice or missing from its record;
 a recorded entry without a field results_record.py writes (`run_record_present` and `validity_mode` included); a
 recorded entry whose `validity_mode` is not "aqd-phase-3.3-scope-outcome-v1" (amendment A2, H2: under the Phase 3.2
-rules a scope violation is never scored, so fully_correct and strictly_correct could not be told apart); a timeout
+rules a scope violation is never scored, so fully_correct and strictly_correct could not be told apart); a recorded
+entry that breaks that mode's invariants (stage1_record.mode_contradiction) or differs from the store's own
+run-status.json in valid, invalid_reasons, validity_mode or scope_violation (A2.8); a timeout
 other than the
 integer 2700, unless null for an invalid launcher-stopped run without run-record.json (stage1_record.check_timeout);
 a hidden-score.json or score.json that analyze.py would refuse (malformed, for another task, a different inventory
@@ -54,6 +56,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "phase-3.2", "harness"))
 import analyze  # noqa: E402
 import inspect_invocation  # noqa: E402
 import results_record  # noqa: E402
+import run_status  # noqa: E402
 import stage1_record  # noqa: E402
 
 ContractError = stage1_record.ContractError
@@ -100,6 +103,25 @@ def review_entry(score):
     if out["tamper_review"] in UNREVIEWED_TEMPLATES:
         out["tamper_review"] = None
     return out
+
+
+def check_against_store(run_id, res, store):
+    """A recorded entry must keep its mode's invariants (stage1_record.mode_contradiction) and say what the store's
+    own run-status.json says, read through run_status.scope_outcome: valid, invalid_reasons, validity_mode and
+    scope_violation (GPT review of PR #22, finding 2)."""
+    problem = stage1_record.mode_contradiction(res)
+    if problem:
+        raise ContractError(f"{run_id}: the results entry contradicts its validity mode: {problem}")
+    status = _load(os.path.join(store, "captures", run_id, "run-status.json"), "run status")
+    try:
+        mode, scope = run_status.scope_outcome(status)
+    except ValueError as exc:
+        raise ContractError(f"{run_id}: {exc}")
+    recorded = (res.get("valid"), res.get("invalid_reasons"), res.get("validity_mode"), res.get("scope_violation"))
+    stored = (status.get("valid"), [str(r) for r in status.get("invalid_reasons") or []], mode, scope)
+    if recorded != stored:
+        raise ContractError(f"{run_id}: the results entry (valid, invalid_reasons, validity_mode, scope_violation) "
+                            "differs from the store's run-status.json")
 
 
 def _dispatch_info(results, store, path):
@@ -159,6 +181,7 @@ def build(dispatches, scores_dir):
                     # could not report fully_correct and strictly_correct separately (DESIGN.md §5, item 1).
                     raise ContractError(f"{run_id}: recorded under validity mode {res['validity_mode']!r}; a Stage 1 "
                                         f"run must be recorded under {stage1_record.SCOPE_OUTCOME_MODE} (H2)")
+                check_against_store(run_id, res, store)
             stage1_record.check_timeout(run_id, res)
             cap = os.path.join(store, "captures", run_id)
             score = None

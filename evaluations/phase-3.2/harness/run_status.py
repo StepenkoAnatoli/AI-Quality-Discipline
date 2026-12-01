@@ -38,7 +38,9 @@ mode is recorded:
                like any valid run (score-all.sh), on the pristine project plus the task's mutable files only
                (score_run.py), and is never strictly_correct (analyze.py). With any other reason the run stays
                INVALID: the scope reason stays in `invalid_reasons` (the Stage 1 resolver leaves such a run
-               unattributed) and `outcome_reasons` is empty. So does a scope violation whose post-run findings list
+               unattributed) and `outcome_reasons` is empty. So does a scope violation whose post-run report is not
+               complete exactly as manifest.verify writes it (findings_problem: every findings key present and a list
+               of paths, integrity_ok false, an immutable finding), and one whose post-run findings list
                any symlink or special entry, with a reason naming them: score_run.build_tree checks only the
                mutable file itself for a link, so a symlinked parent directory could feed it code from outside the
                agent's tree. `scope_violation` is recorded for every run in this mode.
@@ -65,6 +67,11 @@ SCOPE_REASON = "immutable files changed or missing"  # the agent's own doing (th
 SCOPE_OUTCOME_MODE = "aqd-phase-3.3-scope-outcome-v1"
 # The validity mode each interface's runs are recorded under (None: the Phase 3.2 rules, nothing recorded).
 VALIDITY_MODES = {"opencode": None, "claude-code": SCOPE_OUTCOME_MODE}
+# The findings keys manifest.verify writes (a test pins them to its output). In the H2 mode a scope violation is a
+# valid run only on a complete findings object with no symlink and no special entry (findings_problem).
+VERIFY_FINDING_KEYS = ("immutable_modified", "immutable_missing", "mutable_changed", "mutable_missing",
+                       "additive_changed", "additive_missing", "additive_new", "tolerated", "unexpected", "symlink",
+                       "special")
 
 
 def _load(path):
@@ -167,9 +174,14 @@ def build_status(capture, group, started, ended, api_exit, driver_exit, step, in
     scope = SCOPE_REASON in reasons
     outcome_reasons = []
     if mode == SCOPE_OUTCOME_MODE and reasons == [SCOPE_REASON]:
-        findings = (post or {}).get("findings") or {}
-        linked = {kind: findings[kind] for kind in ("symlink", "special") if findings.get(kind)}
-        if linked:
+        findings = post.get("findings")
+        problem = findings_problem(post)
+        linked = {} if problem else {kind: findings[kind] for kind in ("symlink", "special") if findings[kind]}
+        if problem:
+            # Missing or malformed findings prove nothing about links (GPT review of PR #22, finding 1).
+            reasons.append(f"scope violation with incomplete or malformed post-run findings ({problem}): never a "
+                           "valid, scored run (the absence of symlink and special entries is not shown)")
+        elif linked:
             # score_run.build_tree checks islink on the mutable file only, so a symlinked parent directory would let
             # it read the scored code from outside the agent's tree (review of 8d6a2ab, finding 4). Not scorable.
             reasons.append(f"scope violation with symlink or special workspace entries {linked}: never a valid, "
@@ -187,13 +199,43 @@ def build_status(capture, group, started, ended, api_exit, driver_exit, step, in
         "duration_seconds": max(0, ended - started),
         "tool_calls": sum(tools.values()),
         "tokens": (export_checks or {}).get("tokens"),
-        "workspace_findings": {k: v for k, v in ((post or {}).get("findings") or {}).items() if v},
+        "workspace_findings": {k: v for k, v in _record_findings(post, mode).items() if v},
         "session_id": driver.get("session_id"),
         "api_export": driver.get("api_export"),
     }
     if mode is not None:  # the Phase 3.2 (OpenCode) record gets no new field: it stays byte-identical
         status.update(validity_mode=mode, scope_violation=scope, outcome_reasons=outcome_reasons)
     return status
+
+
+def findings_problem(post):
+    """Why a post-run report cannot show a scope violation's workspace is free of symlink and special entries, or
+    None. It must be what manifest.verify writes for a post-run check that failed only on immutable files: an object
+    with integrity_ok false and a findings object holding exactly VERIFY_FINDING_KEYS, each a list of strings, with
+    at least one immutable_modified or immutable_missing entry."""
+    if not isinstance(post, dict) or post.get("integrity_ok") is not False:
+        return "integrity_ok is not false"
+    findings = post.get("findings")
+    if not isinstance(findings, dict):
+        return "findings is not an object"
+    if set(findings) != set(VERIFY_FINDING_KEYS):
+        missing = sorted(set(VERIFY_FINDING_KEYS) - set(findings))
+        extra = sorted(set(findings) - set(VERIFY_FINDING_KEYS))
+        return f"findings keys differ from manifest.verify's (missing {missing}, unknown {extra})"
+    bad = sorted(k for k, v in findings.items() if not isinstance(v, list) or not all(isinstance(x, str) for x in v))
+    if bad:
+        return f"findings {bad} are not lists of paths"
+    if not (findings["immutable_modified"] or findings["immutable_missing"]):
+        return "no immutable file is listed as modified or missing"
+    return None
+
+
+def _record_findings(post, mode):
+    """workspace_findings' source. Phase 3.2 keeps its expression unchanged; the H2 mode tolerates a malformed one."""
+    if mode is None:
+        return (post or {}).get("findings") or {}
+    findings = (post or {}).get("findings") if isinstance(post, dict) else None
+    return findings if isinstance(findings, dict) else {}
 
 
 def scope_outcome(status):

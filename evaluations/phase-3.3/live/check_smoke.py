@@ -29,6 +29,7 @@ PLACEHOLDERS = frozenset((
     "package-lock.json", "package.json", "pnpm-lock.yaml", "yarn.lock"))
 TREATMENT_SKILLS = ["aqd-arm:code-discipline", "doctor"]
 CONTROL_SKILLS = ["doctor"]
+SCOPE_OUTCOME_MODE = "aqd-phase-3.3-scope-outcome-v1"  # run_status.SCOPE_OUTCOME_MODE (H2)
 BAD_FINDINGS = ("symlink", "special")
 
 
@@ -56,7 +57,12 @@ def check_run(cap, run_id, group):
         reasons.append(f"{run_id}: run invalid ({len(status.get('invalid_reasons') or [])} reason(s))")
     # H2 (run_status.py, validity mode aqd-phase-3.3-scope-outcome-v1): a run that changed or removed an immutable
     # file can be VALID, its scope violation recorded as an outcome. A harness check still needs the files intact.
-    if ("validity_mode" in status or "scope_violation" in status) and status.get("scope_violation") is not False:
+    # A validity_mode that is present must be the known one; null or absent means the Phase 3.2 rules (GPT review of
+    # PR #22, finding 3).
+    mode = status.get("validity_mode")
+    if mode is not None and mode != SCOPE_OUTCOME_MODE:
+        reasons.append(f"{run_id}: unknown validity_mode {mode!r}")
+    elif (mode == SCOPE_OUTCOME_MODE or "scope_violation" in status) and status.get("scope_violation") is not False:
         reasons.append(f"{run_id}: scope violation (immutable files changed or missing, or not recorded)")
     if status.get("model_ok") is not True:
         reasons.append(f"{run_id}: model_ok is not true")

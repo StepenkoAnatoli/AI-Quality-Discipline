@@ -331,6 +331,7 @@ Anything else is refused and no results record is written. This catches corrupti
   - a run whose only invalid reason would be `immutable files changed or missing` is **valid**, with `scope_violation` true and the reason in `outcome_reasons`, not in `invalid_reasons`;
   - with any other reason the run stays invalid, the scope reason stays in `invalid_reasons`, and `outcome_reasons` is empty. The resolver leaves it unattributed (`scope_violation_with_other_reasons`), as in §2.
   - a scope violation whose post-run findings list any `symlink` or `special` entry also stays invalid (A2.6, finding 4). The scope reason stays first in `invalid_reasons`, followed by a reason that names those entries, and `score-all.sh` does not score the run.
+  - so does a scope violation whose post-run report is not complete exactly as `manifest.verify` writes it (A2.8, finding 1). The report must have `integrity_ok` false and a findings object with every key of `run_status.VERIFY_FINDING_KEYS`, each a list of paths, and at least one modified or missing immutable file. The added reason names what is incomplete or malformed.
 - **Why the interface selects the mode:** Phase 3.3 runs only on the native CLI (`DESIGN.md` §5, amendment of 2026-11-30), and every Phase 3.2 record is OpenCode. A separate switch would allow combinations that no analysis covers.
 - **One reader:** `run_status.scope_outcome` reads the mode and checks the fields against it. `results_record.py` and `analyze.py` use it. A run-status.json that contradicts its mode is refused: no results record or report is written.
 
@@ -408,6 +409,27 @@ Under the mode, a valid run with `scope_violation` true resolves in one of three
   - **Every case:** the Stage 1 slot and the ITT input of `analyze.py` agree. The resolver gives an agent failure, or a scored slot that is not strictly correct, and `analyze.py` gives an agent scope failure.
   - **The clean case:** both also score the run on its mutable files.
   - **One difference in `analyze.py`'s primary outcome, which predates H2 and is not about scope.** An unknown verdict on an unflagged run is ignored by `analyze.review_resolution` (the run stays a scored row). The resolver refuses an unknown verdict whatever the flags.
+
+**A2.8 Fixes from the GPT review of PR #22 (head dd5c1b0, 2026-12-01).** No Stage 1 run exists, so no outcome is known. Each fix has a regression test that failed on dd5c1b0.
+1. **Missing findings are not proof of no links** (`run_status.findings_problem`).
+   - **The defect:** at dd5c1b0 a native run whose verify-post.json was only `{"integrity_ok": false}` had the scope reason alone. It was made valid, because absent findings read as "no symlink and no special entry".
+   - **The fix:** in the scope-outcome mode, a scope violation becomes a valid run only on a complete post-run report, exactly as `manifest.verify` writes it, with `symlink` and `special` empty. That means `integrity_ok` false, and findings holding exactly `VERIFY_FINDING_KEYS`, each a list of strings, with an `immutable_modified` or `immutable_missing` entry.
+   - **Anything else** keeps the run invalid: the scope reason comes first, then a reason naming the problem.
+   - **Phase 3.2 records are unchanged.**
+   - **Tests:** `test_harness.py`, `ScopeFindingsGateTests`. They cover the reviewer's reproducer; findings missing, empty, null or not an object; a key missing, not a list, holding a non-string, or unknown; `integrity_ok` missing; and no immutable finding. None of these is selected by `score-all.sh`'s gate. A real `manifest.verify` report of a scope-only change is still valid and scored, and its findings keys are pinned to `VERIFY_FINDING_KEYS`.
+2. **The resolver checks every invariant of the mode** (`stage1_record.mode_contradiction`).
+   - **The defect:** a recorded entry with `valid` true, the mode, `scope_violation` false and the scope reason in `invalid_reasons` was counted, and was strictly correct.
+   - **The fix:** `run_status.scope_outcome`'s invariants now apply to the fields `results_record.py` v3 carries; it writes no `outcome_reasons`.
+     - `scope_violation` is a boolean;
+     - a valid run lists no invalid reason;
+     - an invalid run lists one, is never invalid for the scope reason alone, and carries the scope reason exactly when `scope_violation` is true.
+     - An invalid run with the scope reason and another reason correctly has `scope_violation` true, as `run_status.py` writes it.
+   - **Any contradiction** is unattributed, with cause `record_malformed`.
+   - **`stage1_inputs.py`** refuses such an entry. It also refuses an entry whose `valid`, `invalid_reasons`, `validity_mode` or `scope_violation` differs from the store's own run-status.json, read through `run_status.scope_outcome`.
+   - **Tests:**
+     - `test_h2_a_record_must_keep_every_invariant_of_its_mode`: the reproducer and each invariant, plus the records the mode allows;
+     - `test_h2_a_results_record_that_contradicts_its_mode_or_its_store_is_refused`: the reproducer, a contradiction, and two entries that are self-consistent but differ from the store.
+3. **The gate checks know the mode.** `check_smoke.py` and `check_pilot.py` now fail a run whose `validity_mode` is present and is not `"aqd-phase-3.3-scope-outcome-v1"`. A null or absent mode (a record made before H2) still passes. Tests: one per checker.
 
 **Tests,** each failing on `edda9dd`:
 - `live/test_results_record.py`, 2 cases: the valid form, read from its mode; a contradicting run-status.json, refused;

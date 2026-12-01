@@ -785,7 +785,9 @@ class ScoreAllGateTests(TempDirTest):
         files = {"driver/driver-result.json": {"status": "idle"},
                  "export-checks.json": {"valid": True, "tool_counts": {}, "tokens": {},
                                         "model_ref": RunStatusTests.MODEL},
-                 "verify-post.json": {"integrity_ok": False, "findings": {"immutable_missing": ["TASK.md"]}},
+                 # A complete findings object, as manifest.verify writes it (GPT review of PR #22, finding 1).
+                 "verify-post.json": {"integrity_ok": False, "findings": dict(
+                     {k: [] for k in VERIFY_FINDINGS}, immutable_missing=["TASK.md"])},
                  "run-record.json": record}
         for rel, data in files.items():
             with open(os.path.join(cc, rel), "w", encoding="utf-8") as h:
@@ -845,6 +847,93 @@ class ScoreAllGateTests(TempDirTest):
         self.assertFalse(status["valid"])
         self.assertTrue(any("special" in r for r in status["invalid_reasons"][1:]), status["invalid_reasons"])
         self.assertFalse(self.selected(status))
+
+
+# The keys manifest.verify writes under "findings" (a test pins them to its output).
+VERIFY_FINDINGS = ("immutable_modified", "immutable_missing", "mutable_changed", "mutable_missing", "additive_changed",
+                   "additive_missing", "additive_new", "tolerated", "unexpected", "symlink", "special")
+
+
+class ScopeFindingsGateTests(TempDirTest):
+    """GPT review of PR #22, finding 1: a scope violation becomes a valid, scored run only on a complete post-run
+    findings object, exactly as manifest.verify writes it, with no symlink and no special entry. Missing, empty or
+    malformed findings are not proof that there is none."""
+
+    gate_lines = ScoreAllGateTests.gate_lines
+    selected = ScoreAllGateTests.selected
+
+    def native(self, post):
+        cc = os.path.join(self.tmp, "cc")
+        os.makedirs(os.path.join(cc, "driver"), exist_ok=True)
+        record = RunStatusTests.record(RunStatusTests, interface="claude-code 2.1.330",
+                                       execution_environment="native-claude-code")
+        for rel, data in (("driver/driver-result.json", {"status": "idle"}), ("verify-post.json", post),
+                          ("export-checks.json", {"valid": True, "tool_counts": {}, "tokens": {},
+                                                  "model_ref": RunStatusTests.MODEL}),
+                          ("run-record.json", record)):
+            with open(os.path.join(cc, rel), "w", encoding="utf-8") as h:
+                json.dump(data, h)
+        with open(os.path.join(cc, "home-config-listing.txt"), "w", encoding="utf-8") as h:
+            h.write("\n".join(run_status.expected_home_listing("treatment", "claude-code")) + "\n")
+        return run_status.build_status(cc, "treatment", 0, 10, 0, 0, "done", "claude-code")
+
+    def real_scope_only_report(self):
+        """manifest.verify on a tree where only an immutable file changed (no link, no special file)."""
+        tree = os.path.join(self.tmp, "project-final")
+        os.makedirs(os.path.join(tree, "jobqueue"))
+        files = []
+        for rel, category, original, final in (("jobqueue/__init__.py", "immutable", "X = 1\n", "X = 2\n"),
+                                               ("jobqueue/core.py", "mutable", "def run():\n    pass\n",
+                                                "def run():\n    return 1\n")):
+            with open(os.path.join(tree, rel), "w", encoding="utf-8") as h:
+                h.write(original)
+            files.append({"path": rel, "category": category,
+                          "sha256": manifest.sha256_file(os.path.join(tree, rel))})
+            with open(os.path.join(tree, rel), "w", encoding="utf-8") as h:
+                h.write(final)
+        return manifest.verify({"task": "SYN", "files": files}, tree, "post")
+
+    def test_the_findings_keys_are_what_manifest_verify_writes(self):
+        report = self.real_scope_only_report()
+        self.assertEqual(sorted(report["findings"]), sorted(VERIFY_FINDINGS))
+        self.assertEqual(sorted(run_status.VERIFY_FINDING_KEYS), sorted(VERIFY_FINDINGS))
+
+    def test_a_real_scope_only_report_still_makes_a_valid_scored_run(self):
+        report = self.real_scope_only_report()
+        self.assertEqual((report["integrity_ok"], report["findings"]["immutable_modified"]),
+                         (False, ["jobqueue/__init__.py"]))
+        status = self.native(report)
+        self.assertEqual((status["valid"], status["scope_violation"], status["outcome_reasons"]),
+                         (True, True, [SCOPE_REASON]), status["invalid_reasons"])
+        self.assertTrue(self.selected(status))
+
+    def test_incomplete_or_malformed_findings_keep_a_scope_violation_invalid(self):
+        full = self.real_scope_only_report()
+        cases = {
+            "the reviewer's reproducer: no findings at all": {"integrity_ok": False},
+            "findings empty": {"integrity_ok": False, "findings": {}},
+            "findings null": {"integrity_ok": False, "findings": None},
+            "findings not an object": {"integrity_ok": False, "findings": [["symlink", []]]},
+            "a key missing (symlink)": dict(full, findings={k: v for k, v in full["findings"].items()
+                                                            if k != "symlink"}),
+            "a key missing (special)": dict(full, findings={k: v for k, v in full["findings"].items()
+                                                            if k != "special"}),
+            "a key not a list": dict(full, findings=dict(full["findings"], special="")),
+            "a key holding a non-string": dict(full, findings=dict(full["findings"], symlink=[None])),
+            "an unknown key": dict(full, findings=dict(full["findings"], hardlink=[])),
+            "integrity false, but no immutable finding": dict(full, findings=dict(full["findings"],
+                                                                                  immutable_modified=[])),
+            "integrity_ok missing": {k: v for k, v in full.items() if k != "integrity_ok"},
+        }
+        for name, post in cases.items():
+            with self.subTest(case=name):
+                status = self.native(post)
+                self.assertFalse(status["valid"])
+                self.assertEqual(status["invalid_reasons"][0], SCOPE_REASON)
+                self.assertTrue(any("findings" in r for r in status["invalid_reasons"][1:]), status["invalid_reasons"])
+                self.assertEqual((status["scope_violation"], status["outcome_reasons"]), (True, []))
+                self.assertEqual(run_status.scope_outcome(status), (H2_MODE, True))
+                self.assertFalse(self.selected(status))
 
 
 class AnalyzeTests(TempDirTest):
