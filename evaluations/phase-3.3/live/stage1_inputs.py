@@ -4,11 +4,13 @@ Offline, no model, no network. Run on DECRYPTED stores, at analysis time only (t
 STAGE0-SOLO.md §2.5).
 
     python3 -I stage1_inputs.py --dispatch RESULTS.json STORE [--dispatch RESULTS.json STORE ...] \
-        --scores SCORES_DIR --out ATTEMPTS.json [--block-log FINAL_BLOCK_LOG]
+        --scores SCORES_DIR --out ATTEMPTS.json [--stage1-schedule FINAL_SCHEDULE --block-log FINAL_BLOCK_LOG]
 
-A per-block Stage 1 store (its sealed schedule a block schedule, H4) is read only with --block-log: its own
-sealed/block-log.jsonl must be a byte prefix of the final block log and record its block as started
-(schedule.check_dispatch_log; STAGE1-RECORD.md A5.11). Every other store is read exactly as before.
+A per-block Stage 1 store (its sealed schedule a block schedule, H4) is read only with --stage1-schedule and
+--block-log (schedule.check_dispatch_log, the check stage1_dispatch.py merge uses too; STAGE1-RECORD.md A5.11,
+A5.12): its block schedule must be a cut of the final schedule or an earlier version of it, and its own
+sealed/block-log.jsonl a valid log of its own schedule, a byte prefix of the final block log, recording its block as
+started. Every other store is read exactly as before.
 
 One --dispatch per dispatch: the results record that results_record.py (schema v3) wrote for it, with --bundle set to
 the ENCRYPTED bundle, and the decrypted operator store it describes. The output is the --attempts input of
@@ -129,7 +131,7 @@ def check_against_store(run_id, res, store):
                             "differs from the store's run-status.json")
 
 
-def _dispatch_info(results, store, path, final_log=None):
+def _dispatch_info(results, store, path, final_log=None, final_schedule=None):
     if results.get("schema") != results_record.SCHEMA:
         raise ContractError(f"{path}: results record schema {results.get('schema')!r}, need {results_record.SCHEMA}")
     if not _sha(results.get("schedule_sha256")) or not _sha(results.get("bundle_sha256")):
@@ -157,12 +159,11 @@ def _dispatch_info(results, store, path, final_log=None):
     dispatch = {"schedule_sha256": results["schedule_sha256"], "bundle_sha256": results["bundle_sha256"],
                 "runner_image": image, "stop_file": results["stop_file"]}
     if sealed.get("kind") == schedule.STAGE1_BLOCK_KIND:
-        # H4 (STAGE1-RECORD.md A5.11): a per-block Stage 1 dispatch store is read only with the final block log, and
-        # its own block log must be a byte prefix of it that records its block as started (schedule.check_dispatch_log).
-        if final_log is None:
-            raise ContractError(f"{store}: a per-block Stage 1 store needs --block-log (the final block log)")
-        if schedule.validate(sealed):
-            raise ContractError(f"{store}: the sealed block schedule is not valid")
+        # H4 (STAGE1-RECORD.md A5.11, A5.12): a per-block Stage 1 dispatch store is read only with the final Stage 1
+        # schedule and the final block log, through the one check merge also uses (schedule.check_dispatch_log).
+        if final_log is None or final_schedule is None:
+            raise ContractError(f"{store}: a per-block Stage 1 store needs --stage1-schedule and --block-log (the "
+                                "final Stage 1 schedule and block log)")
         path = os.path.join(store, "sealed", schedule.BLOCK_LOG_NAME)
         try:
             with open(path, "rb") as h:
@@ -170,21 +171,26 @@ def _dispatch_info(results, store, path, final_log=None):
         except OSError:
             own = None
         try:
-            schedule.check_dispatch_log(sealed, own, final_log)
+            schedule.check_dispatch_log(sealed, own, final_log, final_schedule)
         except schedule.BlockLogError as exc:
             raise ContractError(f"{store}: {exc}")
     return dispatch, {r.get("run_id"): r for r in runs}
 
 
-def build(dispatches, scores_dir, final_log=None):
+def build(dispatches, scores_dir, final_log=None, final_schedule=None):
     """dispatches: [(results record path, store path)]. Returns the attempts object for stage1_record.resolve.
-    final_log: the final Stage 1 block log (bytes), required when a store holds a per-block Stage 1 schedule."""
+    final_log and final_schedule: the final Stage 1 block log (bytes) and the final Stage 1 schedule (parsed), both
+    required when a store holds a per-block Stage 1 schedule."""
+    if final_schedule is not None and (not isinstance(final_schedule, dict)
+                                       or final_schedule.get("kind") != schedule.STAGE1_KIND
+                                       or schedule.validate(final_schedule)):
+        raise ContractError("--stage1-schedule is not a valid Stage 1 schedule")
     if not os.path.isdir(scores_dir):
         raise ContractError(f"--scores {scores_dir} is not a directory")
     attempts, blind_ids, inventories = {}, set(), {}
     for path, store in dispatches:
         results = _load(path, "results record")
-        dispatch, sealed = _dispatch_info(results, store, path, final_log)
+        dispatch, sealed = _dispatch_info(results, store, path, final_log, final_schedule)
         entries = results.get("runs")
         if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
             raise ContractError(f"{path}: runs is not a list of objects")
@@ -251,13 +257,17 @@ def main(argv=None):
     p.add_argument("--scores", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--block-log", help="the final Stage 1 block log; required for per-block Stage 1 stores (H4)")
+    p.add_argument("--stage1-schedule", help="the final Stage 1 schedule; required for per-block Stage 1 stores (H4)")
     args = p.parse_args(argv)
     try:
-        final_log = None
+        final_log = final_schedule = None
         if args.block_log:
             with open(args.block_log, "rb") as h:
                 final_log = h.read()
-        attempts = build([tuple(d) for d in args.dispatch], args.scores, final_log)
+        if args.stage1_schedule:
+            with open(args.stage1_schedule, encoding="utf-8") as h:
+                final_schedule = json.load(h)
+        attempts = build([tuple(d) for d in args.dispatch], args.scores, final_log, final_schedule)
     except (OSError, ValueError) as exc:
         print(f"[stage1-inputs] refused: {exc}", file=sys.stderr)
         return 2

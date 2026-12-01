@@ -616,7 +616,8 @@ class PerBlockStoreBase(Base):
         return v
 
     def attempts(self):
-        return si.build([(s.results(), s.root) for s in self.stores.values()], self.scores, self.log_bytes)
+        return si.build([(s.results(), s.root) for s in self.stores.values()], self.scores, self.log_bytes,
+                        self.sched)
 
 
 class PerBlockStoreTests(PerBlockStoreBase):
@@ -655,7 +656,7 @@ class PerBlockStoreTests(PerBlockStoreBase):
         self.give_log(dup, self.order[1])
         stores = list(self.stores.values()) + [dup]
         with self.assertRaisesRegex(s1.ContractError, "appears in two dispatches"):
-            si.build([(s.results(), s.root) for s in stores], self.scores, self.log_bytes)
+            si.build([(s.results(), s.root) for s in stores], self.scores, self.log_bytes, self.sched)
 
     def test_merge_gives_analyze_the_resolvers_slots(self):
         out = self.path("merged")
@@ -1628,22 +1629,167 @@ class GptRound1Of02c8ac8Tests(PerBlockStoreBase):
         bad["stage1_schedule_sha256"] = "ab" * 32
         with open(sealed_path, "wb") as h:
             h.write(schedule.schedule_bytes(bad))
-        with self.assertRaisesRegex(s1.ContractError, "not valid"):
+        with self.assertRaisesRegex(s1.ContractError, "not a valid block schedule"):
             self.attempts()
         with open(sealed_path, "wb") as h:
             h.write(good_sealed)
         out = self.path("m-ok")
         d.merge(final, self.log_bytes, [s.root for s in self.stores.values()], out)  # every valid prefix passes
         self.assertEqual(len(self.attempts()), 29)  # every run but the never-dispatched calibration block's
-        with self.assertRaisesRegex(s1.ContractError, "needs --block-log"):
+        with self.assertRaisesRegex(s1.ContractError, "needs --stage1-schedule and --block-log"):
             si.build([(s.results(), s.root) for s in self.stores.values()], self.scores)
         # The command line takes it as --block-log.
         cmd = [sys.executable, "-I", si.__file__, "--scores", self.scores, "--out", self.path("att.json")]
         for s_ in self.stores.values():
             cmd += ["--dispatch", s_.results(), s_.root]
         self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, 2)
+        final_path = self.path("final-schedule.json")
+        with open(final_path, "wb") as h:
+            h.write(final)
         self.assertEqual(subprocess.run(cmd + ["--block-log", self.path("block-log.jsonl")],
-                                        capture_output=True).returncode, 0)
+                                        capture_output=True).returncode, 2)  # the final schedule is needed too
+        self.assertEqual(subprocess.run(cmd + ["--block-log", self.path("block-log.jsonl"), "--stage1-schedule",
+                                               final_path], capture_output=True).returncode, 0)
+
+
+
+# ------------------------------------------------------------------ GPT review round 2 of a0b9564
+
+class GptRound2OfA0b9564Tests(PerBlockStoreBase):
+    """Regression tests for GPT review round 2 of a0b9564 (STAGE1-RECORD.md A5.12)."""
+
+    def setUp(self):
+        super().setUp()
+        self.plain = ts.stage1()
+        self.approval = filled(d.build_approval(self.plain, pins(), fake_delivery()))
+        self.log0 = write_log(self.path("log0"), self.plain, [])
+
+    def deps(self, *blocks):
+        return [deployment("aqd-stage1-" + b, i) for i, b in enumerate(blocks, start=1)]
+
+    # finding 1: no not_started of any kind while a STOP is in force
+    def test_f1_no_not_started_while_a_stop_holds(self):
+        b1, b2, b3 = self.order[:3]
+        cut = [("started", b1, None, None), ("stop", None, "operator", None), ("stopped", b1, "stop", None)]
+        for cause in ("operator_cancel", "sandbox_failure", "service_outage"):
+            with self.subTest(cause=cause):
+                with self.assertRaisesRegex(d.DispatchError, "while a STOP"):
+                    write_log(self.path(f"ns-{cause}"), self.plain, cut + [("not_started", b2, cause, None)])
+        # The stage ends under the STOP: B02 has no entry and resolves as kept from starting by it, never replaceable.
+        ended = schedule.parse_block_log(write_log(self.path("ended"), self.plain, cut))
+        events = d.block_events(ended, self.plain)
+        self.assertEqual(events[b2], {"state": "not_started", "cause": "stop"})
+        self.assertEqual(events[b1], {"state": "cancelled", "cause": "stop"})
+        with self.assertRaises(d.DispatchError):  # B02 cannot be logged replaced (it is not closed)
+            write_log(self.path("repl"), self.plain, cut + [("replaced", b2, None, "x")])
+        # A dispatch of B02 refused during the STOP is logged at its own place after stop_cleared, where the gate
+        # checks its deployment.
+        honest = write_log(self.path("honest"), self.plain, cut + [("stop_cleared", None, None, "review in git"),
+                                                                   ("not_started", b2, "operator_cancel", None)])
+        self.assertEqual(d.check_dispatch(b3, self.approval, self.plain, self.log0, honest, self.deps(b1, b2, b3)), [])
+        self.assertTrue(d.check_dispatch(b3, self.approval, self.plain, self.log0, honest, self.deps(b1, b3)))
+
+    # finding 2: the store's block schedule and its own log are bound to each other and to the final schedule
+    def test_f2_a_store_from_another_schedule_is_refused_by_stage1_inputs(self):
+        target = next(b for b in self.order if b not in (self.paired, self.calib))
+        foreign_sub = schedule.make_block_schedule(ts.stage1("abcd" * 8), target)
+        foreign = ts.Stage1Store(self.tmp, "foreign", foreign_sub, self.path("scores-f"))
+        self.give_log(foreign, target)  # a valid dispatch log of the FINAL schedule's stage, a prefix of its log
+        stores = [s for b, s in self.stores.items() if b != target] + [foreign]
+        with self.assertRaisesRegex(s1.ContractError, "not cut from the final Stage 1 schedule"):
+            si.build([(s.results(), s.root) for s in stores], self.scores, self.log_bytes, self.sched)
+        with self.assertRaises(d.DispatchError):
+            d.merge(schedule.schedule_bytes(self.sched), self.log_bytes, [s.root for s in stores], self.path("m"))
+
+    def test_f2_a_dispatch_log_must_be_valid_for_its_own_schedule_version(self):
+        # The final log records `replaced` early (right after the cancellation), and a later original block's store
+        # was cut from the first version, which has no replacement: its own log, a prefix of the final log, replaces
+        # a block its schedule does not hold. The dispatch's gate would have refused this; the store check does too.
+        special = {self.paired: [("started", self.paired, None, None), ("cancelled", self.paired, "usage_limit", None),
+                                 ("replaced", self.paired, None, "usage limit")]}
+        seq = sealed_sequence(self.sched)
+        nxt = seq[seq.index(self.paired) + 1]
+        if nxt == self.calib or nxt.endswith("-R"):
+            nxt = None  # no plain original right after the cancelled block: the cancelled block's own store is used
+        path = self.path("early-replaced")
+        d.append_log(path, "opened", note=f"seed={self.sched['seed']}", utc=UTC)
+        snapshot = None
+        for b in seq:
+            for event, block, cause, note in special.get(b, ran(b)) if b != self.calib else \
+                    [("not_started", self.calib, "service_outage", None)]:
+                d.append_log(path, event, block, cause, note, utc=UTC)
+            if b == (nxt or self.paired):
+                with open(path, "rb") as h:
+                    snapshot = h.read()
+        with open(path, "rb") as h:
+            final_log = h.read()
+        block = nxt or self.paired
+        sub = schedule.make_block_schedule(self.first_version(), block)
+        with self.assertRaisesRegex(schedule.BlockLogError, "no replacement block"):
+            schedule.check_dispatch_log(sub, snapshot, final_log, self.sched)
+        # The same log with the store cut from the version that holds the replacement passes.
+        if nxt is not None:
+            schedule.check_dispatch_log(schedule.make_block_schedule(self.sched, block), snapshot, final_log,
+                                        self.sched)
+
+    # finding 3: what the resolver will class as run-level infrastructure cancels the block at once
+    def store_run(self, status=None, transcript=None):
+        sub = schedule.make_block_schedule(self.plain, self.order[1])
+        store = ts.Stage1Store(self.tmp, f"r{len(os.listdir(self.tmp))}", sub, self.path("scores-r"), skip=["x"])
+        run = sub["runs"][0]
+        store.native(run, status=status or {})
+        if transcript is not None:
+            with open(os.path.join(store.cap(run), "driver", "transcript.ndjson"), "w") as h:
+                h.write("".join(json.dumps(e) + "\n" for e in transcript))
+        return store, sub, run
+
+    def test_f3_an_unrecognised_cli_error_or_a_run_level_infrastructure_cause_cancels_the_block(self):
+        unknown_error = [{"type": "system", "subtype": "init"},
+                         {"type": "assistant", "message": {"model": "m", "content": []}},
+                         {"type": "result", "subtype": "error_during_execution", "is_error": True,
+                          "result": "API Error: something nobody anticipated"}]
+        provider = {"valid": False, "invalid_reasons": [
+            "session ended with a provider/API error (infrastructure failure; see export-checks.json errors)"]}
+        cases = {
+            "an unrecognised CLI error, recorded as a provider error": (1, provider, unknown_error),
+            "an unrecognised CLI error, whatever run-status.json says": (0, None, unknown_error),
+            "a provider error in run-status.json": (1, provider, None),
+            "another run-level invalid reason": (1, {"valid": False, "invalid_reasons": ["model did not match"]},
+                                                 None),
+            "a launcher stop": (1, {"valid": False, "invalid_reasons": ["launcher stopped at step 'run'"]}, None),
+        }
+        for name, (code, status, transcript) in cases.items():
+            with self.subTest(case=name):
+                store, sub, run = self.store_run(status, transcript)
+                self.assertIsNone(d.classify_session(os.path.join(store.cap(run), "driver", "transcript.ndjson")))
+                out = d.after_run(code, store.cap(run), run["run_id"], run["task"], run["group"], False)
+                self.assertEqual((out["action"], out["block_event"], out["block_cause"], out["stop_cause"]),
+                                 ("cancel", "cancelled", "operator_cancel", None))
+                # Integration: logged as the runner logs it, `next` hands out no second run, so it is never spent.
+                sealed = os.path.join(store.root, "sealed")
+                log_path = os.path.join(sealed, schedule.BLOCK_LOG_NAME)
+                if os.path.exists(log_path):
+                    os.remove(log_path)
+                write_log(log_path, self.plain, self.before(sub["block"], self.plain) + [
+                    ("started", sub["block"], None, None), (out["block_event"], sub["block"], out["block_cause"],
+                                                            None)])
+                proc = subprocess.run([sys.executable, os.path.join(HARNESS, "schedule.py"), "next", "--schedule",
+                                       store.schedule_path, "--captures", os.path.join(store.root, "captures")],
+                                      capture_output=True, text=True)
+                self.assertEqual((proc.returncode, proc.stdout.strip()), (3, ""))
+        # The agent's own outcomes never cancel: a scope violation alone (a valid run under the mode), a valid run.
+        scope = "immutable files changed or missing"
+        max_turns = [{"type": "system", "subtype": "init"},
+                     {"type": "assistant", "message": {"model": "m", "content": []}},
+                     {"type": "result", "subtype": "error_max_turns", "is_error": True, "num_turns": 200}]
+        for name, status, transcript in (("a scope violation", {"scope_violation": True, "outcome_reasons": [scope]},
+                                          None),
+                                         ("a valid run", None, None),
+                                         ("the turn limit (an outcome the CLI marks is_error)", None, max_turns)):
+            with self.subTest(case=name):
+                store, sub, run = self.store_run(status, transcript)
+                self.assertEqual(d.after_run(0, store.cap(run), run["run_id"], run["task"], run["group"],
+                                             False)["action"], "continue")
 
 
 if __name__ == "__main__":

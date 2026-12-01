@@ -50,6 +50,7 @@ import cc_adapter  # noqa: E402
 import check_single_use  # noqa: E402
 import results_record  # noqa: E402
 import schedule  # noqa: E402
+import stage1_record  # noqa: E402
 import task_pack  # noqa: E402
 
 APPROVAL_KIND = "aqd-phase-3.3-stage1-approval"
@@ -467,10 +468,23 @@ def classify_session(transcript):
     return _retry_cause(trailing[-1]) if trailing else None
 
 
+def terminal_cli_error(transcript):
+    """True when the session's last result event is one the CLI marked as an error (is_error true), other than the
+    turn limit: an error the CLI reported, whether or not classify_session recognises it as a limit."""
+    if not os.path.isfile(transcript):
+        return False
+    events, _ = cc_adapter.read_events(transcript, allow_truncated_tail=True)
+    result = next((e for e in reversed(events) if e.get("type") == "result"), None)
+    return isinstance(result, dict) and result.get("is_error") is True \
+        and cc_adapter.result_outcome(result) != "max_turns"
+
+
 def after_run(exit_code, capture, run_id, task, group, stop_file_present):
     """The block runner's decision after one launcher exit (launch-run-cc.sh codes):
       * continue: exit 0 or 1 (an invalid run is recorded; the resolver applies the block rule), nothing else found;
-      * cancel the block (D4, no stage STOP): the session ended on a usage limit, rate limit or service outage;
+      * cancel the block (D4, no stage STOP): the session ended on a usage limit, rate limit or service outage (that
+        cause); or the run is one the resolver classes as run-level infrastructure (stage1_record.run_cause), or the
+        CLI ended it on an error it did not recognise (cause operator_cancel: the harness cancels the rest);
       * stop: the stage STOP is written to the block log, and holds every later dispatch until a stop_cleared entry:
         a non-empty placeholder (owner decision 7; the block is cancelled as sandbox_failure), exit 22 (the Bash
         sandbox could not start; cancelled as sandbox_failure), exit 21 (isolation failure), exit 20 (auth or
@@ -498,9 +512,20 @@ def after_run(exit_code, capture, run_id, task, group, stop_file_present):
             return broken
         if stop_file_present:
             return {"action": "stop", "block_event": "stopped", "block_cause": "stop", "stop_cause": "launcher_error"}
-        cause = classify_session(os.path.join(capture, "driver", "transcript.ndjson"))
+        transcript = os.path.join(capture, "driver", "transcript.ndjson")
+        cause = classify_session(transcript)
         if cause is not None:
             return {"action": "cancel", "block_event": "cancelled", "block_cause": cause, "stop_cause": None}
+        # Anything the resolver will class as run-level infrastructure (stage1_record.run_cause, the resolver's own
+        # function, on the same results entry: provider_error, launcher_stopped, run_invalid, arm_mismatch,
+        # no_record), and any session the CLI ended on an error it did not recognise as a limit, cancels the block
+        # now: that block attempt is infrastructure-invalid whatever its other run does, so the other run is never
+        # spent (GPT review round 2 of a0b9564, finding 3). The run keeps its own cause in the record
+        # (outcome_before_block_rule); the block's cause is the harness's cancellation.
+        run_class, _ = stage1_record.run_cause({"run_id": run_id, "task": task, "group": group}, record, None, None)
+        if run_class == "infrastructure" or terminal_cli_error(transcript):
+            return {"action": "cancel", "block_event": "cancelled", "block_cause": "operator_cancel",
+                    "stop_cause": None}
         return {"action": "continue", "block_event": None, "block_cause": None, "stop_cause": None}
     if exit_code == 22:
         return {"action": "stop", "block_event": "cancelled", "block_cause": "sandbox_failure",
@@ -522,14 +547,14 @@ def _store_schedule(store):
     return sub
 
 
-def check_store_log(store, sub, final_log):
-    """A per-block store's own block log (STORE/sealed/block-log.jsonl) against the final log:
-    schedule.check_dispatch_log (present, valid, of the store's block schedule, a byte prefix of the final log, and
-    recording the store's block as started). Raises DispatchError."""
+def check_store_log(store, sub, final_log, final):
+    """A per-block store against the final schedule and log: schedule.check_dispatch_log (its block schedule a cut
+    of the final schedule or an earlier version; its own block log present, a regular file, valid for its schedule,
+    a byte prefix of the final log, recording its block as started). Raises DispatchError."""
     path = os.path.join(store, "sealed", schedule.BLOCK_LOG_NAME)
     try:
         data = _read(path) if os.path.isfile(path) and not os.path.islink(path) else None
-        schedule.check_dispatch_log(sub, data, final_log)
+        schedule.check_dispatch_log(sub, data, final_log, final)
     except (OSError, schedule.BlockLogError) as exc:
         raise DispatchError(f"{store}: {exc}") from None
 
@@ -547,20 +572,14 @@ def merge(final_bytes, log_bytes, stores, out):
         schedule.check_block_log_against(log, sched)
     except schedule.BlockLogError as exc:
         raise DispatchError(f"block log: {exc}") from None
-    final_runs = sorted(sched["runs"], key=lambda r: r["order"])
     seen = {}
     for store in stores:
         sub = _store_schedule(store)
-        full = sub["stage1_schedule"]
-        # Its runs a prefix of the final runs: the same seed, design and environments follow (validate_stage1
-        # rebuilds the runs from them).
-        version = sorted(full["runs"], key=lambda r: r["order"])
-        if _canon(final_runs[:len(version)]) != _canon(version):
-            raise DispatchError(f"{store}: its block schedule was not cut from the final Stage 1 schedule or an "
-                                "earlier version of it")
         block = sub["block"]
-        if _canon([r for r in final_runs if r["block"] == block]) != _canon(sub["runs"]):
-            raise DispatchError(f"{store}: block {block}'s runs differ from the final schedule's")
+        try:  # checked again, with the store's own log, by check_store_log below (one shared check)
+            schedule.check_block_schedule_version(sub, sched)
+        except schedule.BlockLogError as exc:
+            raise DispatchError(f"{store}: {exc}") from None
         if block in seen:
             raise DispatchError(f"block {block} has two stores")
         if log["state"].get(block, (None,))[0] in (None, "not_started"):
@@ -570,7 +589,7 @@ def merge(final_bytes, log_bytes, stores, out):
         stray = sorted(set(names) - {r["run_id"] for r in sub["runs"]})
         if stray:
             raise DispatchError(f"{store}: captures outside its block ({len(stray)})")
-        check_store_log(store, sub, log_bytes)
+        check_store_log(store, sub, log_bytes, sched)
         seen[block] = (store, names)
     dispatched = sorted(b for b, (state, _) in log["state"].items() if state != "not_started")
     missing = [b for b in dispatched if b not in seen]

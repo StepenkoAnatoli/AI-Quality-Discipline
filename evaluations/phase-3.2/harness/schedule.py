@@ -822,6 +822,12 @@ def _replay(out, entry, seq):
     elif event == "not_started":
         if state is not None:
             return f"block {block} was already {state}"
+        if out["stop"] is not None:
+            # No not_started of any kind while a STOP holds (GPT review round 2 of a0b9564, finding 1): a STOP-held
+            # block stays unlogged (final_block_states reads it as not_started/stop if the stage ends so), and a
+            # dispatch refused during the STOP is logged at its own place after stop_cleared, where the gate checks
+            # its deployment. Otherwise it would read as an infrastructure cause, replaceable, and never be checked.
+            return f"block {block}: no not_started entry while a STOP ({out['stop']}) is in force"
         if block.endswith(REPLACEMENT_SUFFIX) and block[:-len(REPLACEMENT_SUFFIX)] not in out["replaced"]:
             return f"replacement block {block} exists only after `replaced {block[:-len(REPLACEMENT_SUFFIX)]}`"
     elif event == "replaced":
@@ -913,14 +919,35 @@ def check_block_log_against(log, schedule, exact=True):
             closed.add(block)
 
 
-def check_dispatch_log(sub, dispatch_log, final_log):
-    """A per-block dispatch store's own block log (STORE/sealed/block-log.jsonl, bytes) against the final committed
-    log (bytes): present, valid, a byte prefix of the final log, and recording the store's own
-    block as started (a store exists only for a dispatch that started its block). Raises BlockLogError (GPT review
-    round 1 of 02c8ac8, finding 3)."""
-    # A missing log (None) is refused by parse_block_log. Being a prefix of the final log, which is itself checked
-    # against the final schedule, also makes it a valid log of the store's schedule version.
+def check_block_schedule_version(sub, final):
+    """A per-block store's block schedule against the final Stage 1 schedule: it must validate, its embedded schedule
+    must be the final one or an earlier version of it (its runs, in order, a prefix of the final runs: replace-block
+    only appends, and validate_stage1 rebuilds the originals from the seed and design), and its block's runs must be
+    the final schedule's. Raises BlockLogError. Shared by stage1_dispatch.merge and stage1_inputs.py."""
+    if not isinstance(sub, dict) or sub.get("kind") != STAGE1_BLOCK_KIND or validate(sub):
+        raise BlockLogError("the store's sealed schedule is not a valid block schedule")
+    final_runs = sorted(final["runs"], key=lambda r: r["order"])
+    version = sorted(sub["stage1_schedule"]["runs"], key=lambda r: r["order"])
+    if json.dumps(final_runs[:len(version)], sort_keys=True) != json.dumps(version, sort_keys=True):
+        raise BlockLogError(f"block {sub['block']}'s block schedule was not cut from the final Stage 1 schedule or an "
+                            "earlier version of it")
+    if json.dumps([r for r in final_runs if r["block"] == sub["block"]], sort_keys=True) \
+            != json.dumps(sub["runs"], sort_keys=True):
+        raise BlockLogError(f"block {sub['block']}'s runs differ from the final schedule's")
+
+
+def check_dispatch_log(sub, dispatch_log, final_log, final):
+    """A per-block dispatch store (its block schedule `sub` and its own block log, STORE/sealed/block-log.jsonl,
+    bytes) against the final Stage 1 schedule `final` and the final committed log (bytes): the block schedule is a cut
+    of the final schedule or an earlier version (check_block_schedule_version); the store's log is present, valid, a
+    log of the store's own schedule version (seed, blocks, sealed order and replacements, exactly as the dispatch's
+    gate checked them), a byte prefix of the final log, and records the store's block as started (a store exists only
+    for a dispatch that started its block). Raises BlockLogError (GPT review round 1 of 02c8ac8, finding 3; round 2
+    of a0b9564, finding 2: before, a log of another schedule could pass with a final log of that schedule)."""
+    check_block_schedule_version(sub, final)
+    # A missing log (None) is refused by parse_block_log.
     log = parse_block_log(dispatch_log)
+    check_block_log_against(log, sub)
     if not final_log.startswith(dispatch_log):
         raise BlockLogError(f"the block log of block {sub['block']}'s dispatch is not a prefix of the final log (the "
                             "final log was edited after the dispatch)")
