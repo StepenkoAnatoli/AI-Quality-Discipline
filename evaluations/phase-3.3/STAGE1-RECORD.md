@@ -695,8 +695,8 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 **A4.6 Transport: the order of decoding.**
 - **Secrets** (decision 5: one GitHub environment per block): `AQD_TASK_PACK_B64` and `AQD_HIDDEN_PACK_B64`, environment-scoped, so every block's environment uses the same names. The environment of block `Bnn` (or `Bnn-R`) is `aqd-stage1-Bnn` (`block_environment`). H4 makes the environments and may rename them; only this function changes.
 - **Before the runs** (as corrected by A4.10):
-  - `verify` reads both secrets from the environment. It checks the raw SHA-256 and size of both packs against the approval before anything is decompressed, then opens and fully verifies the task pack. **The hidden pack is not decompressed or parsed** (owner decision 6).
-  - `deliver-task` does the same for the task pack and writes the task root.
+  - `verify` reads both secrets from the environment; both are required (A4.11). It checks the raw SHA-256 and size of both packs against the approval before anything is decompressed, then opens and fully verifies the task pack. **The hidden pack is not decompressed or parsed** (owner decision 6).
+  - `deliver-task` takes both secrets too and does the same before it writes the task root. A hidden pack whose raw bytes differ from the pin is refused before anything is written (A4.11).
   - The full verification of both packs together is `check`, run offline on the orchestrator's machine before the approval is written.
 - **After the runs** (as corrected by A4.9 and A4.10): `deliver-hidden` first checks the raw SHA-256 and size of both packs against the approval, without decompressing the hidden pack, then:
   1. **The schedule.** It refuses unless the sealed schedule passes `schedule.validate`, holds at least one run of the task, every run of every block holding the task has its `run-status.json` (a replaced block is set aside, as `schedule.py next` sets it aside), and `schedule.py next` reports no run left (exit 3, as `score-all.sh` requires). The sealed schedule must therefore both validate, as the native preflight already requires, and be finished. H4 decides which runs a dispatch's schedule holds.
@@ -720,7 +720,7 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 
 **A4.8 Refused** (exit 1; the message names the rule and the task, never a file name or content):
 - **The secret:** empty; not base64; above 48 KB.
-- **The archive:** raw SHA-256 or size other than the approval's pin, checked before decompression wherever an approval is given (A4.10); not xz; truncated; trailing data; a decompression bomb, meaning output beyond 2 MB or an xz stream declaring more than 72 MiB of decoder memory (A4.10); more than 400 members; a symbolic or hard link; a directory, device or FIFO; an absolute path; `..` or a backslash; a dot-file, `__pycache__` or `.pyc` name; a duplicate member; non-canonical order or metadata.
+- **The archive:** raw SHA-256 or size other than the approval's pin, checked before decompression wherever an approval is given (A4.10); not xz; truncated; trailing data; a decompression bomb, meaning output beyond 2 MB or an xz stream needing more than 2.5 MiB of decoder memory (A4.10); more than 400 members; a symbolic or hard link; a directory, device or FIFO; an absolute path; `..` or a backslash; a dot-file, `__pycache__` or `.pyc` name; a duplicate member; non-canonical order or metadata.
 - **The task pack:**
   - another task, kind or schema, or an unknown field;
   - a variant other than the drawn one;
@@ -799,10 +799,10 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
   | Task pack | 15,264 B (H1) | 6,160 B (E9) |
   | Hidden pack | 13,424 B (H5) | 4,156 B (E12) |
 
-  These are the sizes as rebuilt with the 2 MiB dictionary of A4.10. With the earlier 64 MiB dictionary, the task packs were the same size and the hidden packs between 8 B larger and 12 B smaller.
+  These are the sizes of the packs as built with the dictionary of A4.10.
 
   So every pack is within decision 6's 16 KB (16,384 B). The largest pair for one environment is 27,000 B (H1).
-- **The pack set:** SHA-256 over the sorted lines `ID task_pack_sha256 hidden_pack_sha256` is `7c659cf3cc7bca1aa66ff28cab965d96a77ec934062d925d8510053b64a3d555`, with the 2 MiB dictionary of A4.10. It was `51d7f507…8957` with the earlier 64 MiB dictionary. No pack hash had been pinned anywhere.
+- **The pack set:** SHA-256 over the sorted lines `ID task_pack_sha256 hidden_pack_sha256` is `7c659cf3cc7bca1aa66ff28cab965d96a77ec934062d925d8510053b64a3d555` (A4.10).
 - **Delivered and scored:** each of the 28 was delivered and run through `setup-host.sh`'s loop, decoded after a simulated lock, and scored through `score-all.sh`'s command with the local stand-in for Docker, on the private reference solution and on the pristine project.
   - **The reference:** every hidden and baseline check passed, as VALID evaluations.
   - **The pristine project:** failed at least one hidden check in every task.
@@ -885,7 +885,7 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
    - **The limit:** `XZ_MEMLIMIT` = 2.5 MiB (2,621,440 bytes).
      - **Measured:** every one of the 56 real packs needs exactly 2,163,352 bytes (2.06 MiB) to decode, so the limit leaves about 21% margin.
      - **What it admits:** every dictionary up to 2 MiB. It refuses the next size an xz header can declare (3 MiB, about 3.1 MiB to decode), and everything up to the format's 1.5 GiB.
-   - **The packs, rebuilt:** byte-identical across two builds with Python 3.13 and one each with 3.11 and 3.12. The base64 sizes barely moved: task packs by 0 B, hidden packs by −8 to +12 B (A4.5 table). The pack-set digest changed, as expected (A4.5).
+   - **The packs, rebuilt:** byte-identical across two builds with Python 3.13 and one each with 3.11 and 3.12. The base64 sizes barely moved from the 64 MiB-dictionary packs: task packs by 0 B, hidden packs by −8 to +12 B (A4.5 table). The pack-set digest changed, as expected, from `51d7f507…8957` to `7c659cf3…d555` (A4.5). No pack hash had been pinned anywhere.
    - **The raw SHA-256 comes first:** wherever an approval pin is available, it is checked before decompression, for both packs, in `verify` (offline, when given an approval), `verify_before_runs` and `deliver_hidden`.
    - **Tests:**
      - an xz stream whose block header declares a 256 MiB dictionary, with its CRC fixed, is refused (`PackError`, exit 1, "more decoder memory than allowed");
@@ -929,3 +929,29 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
   - `check` against the private manifest v2: 28 of 28;
   - `verify` in job mode, against an approval section built from their pins, in scratch: 28 of 28;
   - the deliver-and-score pass, repeated: 28 of 28, with the reference fully correct and the pristine project failing at least one hidden check in every task.
+
+**A4.11 Fixes from GPT review round 2 of `b8fad8c` (2026-12-01).** No Stage 1 run exists, so no outcome is known. Each fix has a regression test that fails at `b8fad8c`.
+
+1. **The live pre-run commands did not require the hidden pack's raw pin.**
+   - **The defect:**
+     - `verify` took the hidden pack as an optional argument;
+     - `deliver-task` could not take it at all;
+     - `verify_before_runs` checked the hidden pin only when given a hidden pack.
+
+     So a job could pass every pre-run step without ever presenting a hidden secret that matches the approval.
+   - **The fix:**
+     - `verify_before_runs` refuses without the hidden pack; there is no path that skips it;
+     - `verify` and `deliver-task` both require it, from `--hidden-pack-file` or `--hidden-pack-env`. Without it they refuse with exit 1 ("no hidden pack given"), not a usage error, because either option can supply it;
+     - `deliver-task` checks both raw pins, with the hidden pack unopened, before it writes anything.
+   - **Updated to match:** the rehearsal passes both secrets to `deliver-task`. `secret-commands` already sets both secrets in every block's environment.
+   - **Tests:**
+     - `verify` and `deliver-task` without the hidden pack are refused, and no task root is written;
+     - `deliver-task` with a hidden pack whose raw bytes differ from the pin is refused with "hidden_pack_sha256 differs", not with a parse error, so the pack was not opened, and no task root is written;
+     - `verify_before_runs` refuses `None` without decompressing anything.
+   - **Broken on purpose:** 4 rules, all caught.
+   - **Counts:** `live/test_task_pack.py` now has 52 cases and the live suite 341.
+   - **The 28 real packages:** the packs are byte-identical to those of A4.10. `check` against the private manifest v2, job-mode `verify` with both secrets, and deliver-and-score each pass 28 of 28.
+2. **Stale figures:** A4.8 named 72 MiB. It now names the 2.5 MiB limit. The 64 MiB and 72 MiB figures remain only where A4.10 records the history.
+3. **Operational conditions the security argument depends on** (stressed by the review):
+   - **The offline procedure comes first.** `build`, then `check` (both packs, opened, against the private manifest v2), then `approval-entry` and `secret-commands`, all on the orchestrator's machine, before the approval is written. Before the runs the live job checks the hidden pack only against the approval's SHA-256 pin. That pin is worth only as much as the offline full check that preceded it. An approval written for packs that were never checked offline would let an unverified hidden pack through until after the lockdown. It is still fully verified there, before anything is written.
+   - **The allowlist is bound to the frozen package only after the lockdown,** when the whole-package digest is re-proved with the hidden pack. Before that, during the runs that use it, the allowlist is bound only by the approval's pin of the task pack. The manifest has no allowlist digest of its own (A4.5).
