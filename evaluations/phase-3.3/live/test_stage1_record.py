@@ -147,7 +147,7 @@ class Stage1RecordTests(unittest.TestCase):
         self.assertEqual(c["outcome_before_block_rule"]["fully_correct"], True)
         self.assertEqual(c["cause"], "usage_limit")
         self.assertEqual(r["blocks"]["b1"], "infrastructure_invalid")
-        self.assertEqual(r["summary"]["infrastructure_invalid_rate"], 1.0)
+        self.assertEqual(r["summary"]["invalid_attempt_burden"], 1.0)
 
     def test_one_infrastructure_failure_invalidates_the_whole_block(self):
         r = self.resolve(pair("b1"), {"b1-c": ok(True), "b1-t": invalid("session ended with a provider/API error (x)")},
@@ -258,7 +258,7 @@ class Stage1RecordTests(unittest.TestCase):
         self.assertEqual(self.slot(r, "b2:control")["disposition"], "not_run")
         s = r["summary"]
         self.assertEqual((s["attempts_started_or_cancelled"], s["not_run_after_stop"]), (2, 2))
-        self.assertEqual(s["infrastructure_invalid_rate"], 0.0)
+        self.assertEqual(s["invalid_attempt_burden"], 0.0)  # A6.8: a block STOP kept from starting is outside
 
     def test_a_missing_record_in_a_completed_block_is_infrastructure(self):
         r = self.resolve(pair("b1"), {"b1-c": ok(True)}, {"b1": done()})
@@ -383,7 +383,7 @@ class Stage1RecordTests(unittest.TestCase):
         self.assertEqual(arm["treatment"]["timeouts"], 1)
         self.assertIs(self.slot(r, "b1:control")["scope_violation"], True)
 
-    def test_a_block_cut_by_stop_is_kept_out_of_the_rate_and_is_never_replaced(self):
+    def test_a_block_cut_by_stop_counts_in_the_burden_and_is_never_replaced(self):
         # Corrected by A6: a block cut by STOP is never replaceable, whatever evidence is offered (A6.7: the log
         # refuses its `replaced` entry, and the resolver reads a replacement only with that log).
         sched = ts.stage1()
@@ -398,8 +398,10 @@ class Stage1RecordTests(unittest.TestCase):
         r = self.resolve(pair("b1"), {"b1-c": ok(True)}, {"b1": {"state": "cancelled", "cause": "stop"}})
         self.assertEqual(r["blocks"]["b1"], "stopped")
         s = r["summary"]
-        self.assertEqual((s["cut_by_stop"], s["attempts_started_or_cancelled"], s["infrastructure_invalid_rate"]),
-                         (2, 0, None))
+        # A6.8 ("Count all, by class"): both runs count in the burden; with no STOP cause given, as unknown.
+        self.assertEqual((s["cut_by_stop"], s["attempts_started_or_cancelled"], s["invalid_attempt_burden"]),
+                         (2, 0, 1.0))
+        self.assertEqual(s["infrastructure_invalid_by_class"], {"unknown": {"control": 1, "treatment": 1}})
 
     def test_a_block_marked_not_started_cannot_hide_recorded_runs(self):
         with self.assertRaisesRegex(s1.ContractError, "not started"):
@@ -409,7 +411,7 @@ class Stage1RecordTests(unittest.TestCase):
         r = self.resolve(pair("b1") + pair("b2", rep=2), {"b1-c": ok(True), "b1-t": ok(True)},
                          {"b1": done(), "b2": {"state": "not_started", "cause": "external_outage"}})
         self.assertEqual(r["blocks"]["b2"], "infrastructure_invalid")
-        self.assertEqual(r["summary"]["infrastructure_invalid_rate"], 0.5)
+        self.assertEqual(r["summary"]["invalid_attempt_burden"], 0.5)
 
     def test_malformed_scores_and_reasons_are_never_counted(self):
         bad = ok(True)

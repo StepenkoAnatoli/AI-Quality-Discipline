@@ -318,19 +318,12 @@ def check_prefix(older, newer):
 
 
 def block_events(log, sched, outage_evidence=None):
-    """The --blocks input of stage1_record.py from the final block log: {block: {"state", "cause"?}} for every block
-    of the schedule, from schedule.final_block_states (which analyze.py also reads). A block cut by STOP is the
-    resolver's `cancelled` with cause `stop`."""
+    """The --blocks input of stage1_record.py from the final block log (schedule.block_events_from_log, which the
+    resolver's --block-log also reads): a block cut by STOP is `cancelled` with cause `stop` and its STOP's cause."""
     try:
-        states = schedule.final_block_states(log, sched, outage_evidence)
+        return schedule.block_events_from_log(log, sched, outage_evidence)
     except schedule.BlockLogError as exc:
         raise DispatchError(str(exc)) from None
-    events = {}
-    for block, (state, cause) in states.items():
-        if state == "stopped":
-            state, cause = "cancelled", "stop"
-        events[block] = {"state": state} if cause is None else {"state": state, "cause": cause}
-    return events
 
 
 # ------------------------------------------------------------------ the dispatch gate

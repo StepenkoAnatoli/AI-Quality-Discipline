@@ -360,39 +360,8 @@ class F6TimeoutTests(Base):
 
 
 class F7RateTests(Base):
-    """Finding 7: the pre-registered rate governs; the fixed denominator of 28 is reported apart, pending the owner."""
-
-    def test_two_paired_outages_with_clean_replacements_exceed_under_either_denominator(self):
-        resolve, b, _ = tr.Stage1RecordTests.replaced_stage(self)
-        s = resolve()["summary"]  # one paired outage: 2 of 30 attempts
-        self.assertEqual((s["infrastructure_invalid_attempts"], s["infrastructure_rate_denominator"],
-                          s["infrastructure_limit_exceeded"]), (2, 30, False))
-        pending = s["infrastructure_rate_fixed_denominator_pending_owner_decision"]
-        self.assertEqual((pending["denominator"], pending["infrastructure_limit_exceeded"]), (28, False))
-        self.assertIn("pending the owner's decision", pending["status"])
-        # Two paired outages, both replaced and clean (r9): 4 of 32 and 4 of 28 both exceed.
-        sched = copy.deepcopy(self.sched)
-        paired = [x for x in self.order if self.blocks[x][0]["kind"] == "paired"][:2]
-        for x in paired:
-            schedule.add_block_replacement(sched, x, "outage")
-        log = schedule.parse_block_log(ts.outage_log(self.path("two"), sched, paired[0], replaced=paired,
-                                                     fail={paired[1]: "external_outage"}))
-        cited = {x: next(r for r in self.blocks[x] if r["group"] == "control") for x in paired}
-        ev = {x: fx.for_attempt(log, x, run_id=cited[x]["run_id"]) for x in paired}
-        attempts = {}
-        for r in sched["runs"]:
-            if r["block"] in paired and r["group"] == "treatment":
-                continue  # never started
-            entry = tr.invalid(fx.PROVIDER_REASON) if r in cited.values() else tr.ok(True)
-            entry["results"].update(run_id=r["run_id"], task=r["task"], group=r["group"])
-            attempts[r["run_id"]] = tr.stamp_v2(entry)
-        s = s1.resolve(sched, attempts, d.block_events(log, sched, ev), outage_evidence_by_block=ev,
-                       block_log=log)["summary"]
-        self.assertEqual((s["infrastructure_invalid_attempts"], s["infrastructure_rate_denominator"],
-                          s["infrastructure_limit_exceeded"]), (4, 32, True))
-        pending = s["infrastructure_rate_fixed_denominator_pending_owner_decision"]
-        self.assertEqual((pending["denominator"], pending["infrastructure_limit_exceeded"]), (28, True))
-        self.assertNotIn("fixed denominator", s1.__doc__.split("Amendment A6 (")[1].split("Amendment A6.7")[0])
+    """Finding 7, as decided after it by the owner (A6.8, "Fixed 28 (Recommended)"): the invalid-attempt burden over
+    the 28 original run slots decides the 10% rule; the attempt-based rate of §4 v1 is a diagnostic only."""
 
     def outages(self, blocks):
         """Each block in `blocks` cancelled by a verified external outage and replaced cleanly; the cited control run
@@ -400,7 +369,7 @@ class F7RateTests(Base):
         sched = copy.deepcopy(self.sched)
         for x in blocks:
             schedule.add_block_replacement(sched, x, "outage")
-        log = schedule.parse_block_log(ts.outage_log(self.path(f"o{len(blocks)}"), sched, blocks[0],
+        log = schedule.parse_block_log(ts.outage_log(self.path("o-" + "-".join(blocks)), sched, blocks[0],
                                                      replaced=blocks, fail={x: "external_outage" for x in blocks}))
         cited = {x: next(r for r in self.blocks[x] if r["group"] == "control") for x in blocks}
         ev = {x: fx.for_attempt(log, x, run_id=cited[x]["run_id"]) for x in blocks}
@@ -414,15 +383,23 @@ class F7RateTests(Base):
         return s1.resolve(sched, attempts, d.block_events(log, sched, ev), outage_evidence_by_block=ev,
                           block_log=log)["summary"]
 
-    def test_the_two_denominators_can_disagree_and_only_the_pre_registered_one_applies(self):
-        paired = next(x for x in self.order if self.blocks[x][0]["kind"] == "paired")
+    def burden(self, s):
+        diag = s["attempt_based_rate_diagnostic"]
+        return (s["infrastructure_invalid_attempts"], s["invalid_attempt_burden_denominator"],
+                s["infrastructure_limit_exceeded"], diag["attempts_started_or_cancelled"])
+
+    def test_the_cap_and_the_burden(self):
+        paired = [x for x in self.order if self.blocks[x][0]["kind"] == "paired"]
         calib = next(x for x in self.order if self.blocks[x][0]["kind"] == "calibration")
-        s = self.outages([paired, calib])  # 3 infrastructure-invalid attempts of 31; of the fixed 28, more than 10%
-        self.assertEqual((s["infrastructure_invalid_attempts"], s["infrastructure_rate_denominator"],
-                          s["infrastructure_limit_exceeded"]), (3, 31, False))
-        pending = s["infrastructure_rate_fixed_denominator_pending_owner_decision"]
-        self.assertEqual((pending["denominator"], pending["infrastructure_limit_exceeded"]), (28, True))
-        self.assertAlmostEqual(pending["infrastructure_invalid_rate"], 3 / 28)
+        self.assertEqual(self.burden(self.outages(paired[:1])), (2, 28, False, 30))  # one paired outage
+        self.assertEqual(self.burden(self.outages(paired[:2])), (4, 28, True, 32))  # two: exceeded either way
+        s = self.outages([paired[0], calib])  # 3 of 28 exceeds; the diagnostic's 3 of 31 decides nothing
+        self.assertEqual(self.burden(s), (3, 28, True, 31))
+        self.assertAlmostEqual(s["invalid_attempt_burden"], 3 / 28)
+        self.assertAlmostEqual(s["attempt_based_rate_diagnostic"]["rate"], 3 / 31)
+        self.assertIs(s["attempt_based_rate_diagnostic"]["decides_nothing"], True)
+        self.assertNotIn("infrastructure_invalid_rate", s)
+        self.assertIn('"Fixed 28 (Recommended)"', s1.__doc__)
 
 
 class ResolverCommandLineTests(Base):

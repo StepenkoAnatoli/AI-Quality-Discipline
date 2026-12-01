@@ -313,8 +313,8 @@ class CapTests(Base):
 
 
 class RateTests(unittest.TestCase):
-    """The 10% rule. A6.7: the pre-registered rate governs (every attempt that started or was cancelled, in numerator
-    and denominator); A6.4's fixed denominator of 28 is reported apart, pending the owner's decision."""
+    """The 10% rule. A6.8 (owner decision "Fixed 28"): the invalid-attempt burden over the 28 original run slots
+    decides; the attempt-based rate of §4 v1 is a diagnostic."""
 
     def schedule(self, replaced=()):
         runs = []
@@ -334,7 +334,7 @@ class RateTests(unittest.TestCase):
         attempts = {r["run_id"]: tr.ok(True) for r in runs}
         attempts["b1-t"] = tr.invalid("session ended with a provider/API error (x)")  # 2 infrastructure attempts
         s = self.resolve(runs, base, attempts=attempts)["summary"]
-        self.assertEqual((s["infrastructure_invalid_attempts"], s["infrastructure_rate_denominator"]), (2, 28))
+        self.assertEqual((s["infrastructure_invalid_attempts"], s["invalid_attempt_burden_denominator"]), (2, 28))
         self.assertFalse(s["infrastructure_limit_exceeded"])  # 2/28 = 7%
         events = dict(base, b2={"state": "cancelled", "cause": "usage_limit"})  # + 2: a resource constraint counts
         s = self.resolve(runs, events, attempts=copy.deepcopy(attempts))["summary"]
@@ -348,27 +348,29 @@ class RateTests(unittest.TestCase):
         events = {f"b{i}": tr.done() for i in range(1, 16)}
         events.update(b1={"state": "cancelled", "cause": "rate_limit"}, b14={"state": "cancelled", "cause": "timeout"})
         s = self.resolve(runs, events)["summary"]
-        self.assertEqual((s["infrastructure_invalid_attempts"], s["infrastructure_rate_denominator"]), (3, 28))
+        self.assertEqual((s["infrastructure_invalid_attempts"], s["invalid_attempt_burden_denominator"]), (3, 28))
         self.assertTrue(s["infrastructure_limit_exceeded"])
 
     def test_a_successful_replacement_never_erases_the_original_count(self):
         resolve, _, _ = tr.Stage1RecordTests.replaced_stage(self)  # a real schedule and log (A6.7)
         s = resolve()["summary"]
-        self.assertEqual((s["infrastructure_invalid_attempts"], s["infrastructure_rate_denominator"]), (2, 30))
-        self.assertEqual(s["infrastructure_rate_fixed_denominator_pending_owner_decision"]["denominator"], 28)
+        self.assertEqual((s["infrastructure_invalid_attempts"], s["invalid_attempt_burden_denominator"]), (2, 28))
+        self.assertEqual(s["attempt_based_rate_diagnostic"]["attempts_started_or_cancelled"], 30)
         resolve, _, _ = tr.Stage1RecordTests.replaced_stage(self, fail="rate_limit")  # the failed one counts too
         s = resolve()["summary"]
         self.assertEqual(s["infrastructure_invalid_attempts"], 4)
         self.assertTrue(s["infrastructure_limit_exceeded"])
         self.assertEqual(sorted(s["infrastructure_invalid_by_class"]), ["external_outage", "resource_constraint"])
 
-    def test_an_interruption_counts_and_a_stop_cut_stays_outside(self):
+    def test_an_interruption_and_a_stop_cut_both_count(self):
         runs = self.schedule()
         events = {f"b{i}": tr.done() for i in range(1, 15)}
         events.update(b1={"state": "cancelled", "cause": "runner_loss"}, b2={"state": "cancelled", "cause": "stop"})
         s = self.resolve(runs, events)["summary"]
-        self.assertEqual((s["infrastructure_invalid_attempts"], s["cut_by_stop"]), (2, 2))
-        self.assertEqual(s["infrastructure_invalid_by_class"], {"interruption": {"control": 1, "treatment": 1}})
+        # A6.8 ("Count all, by class"): the STOP-cut block counts too; with no STOP cause given, as unknown.
+        self.assertEqual((s["infrastructure_invalid_attempts"], s["cut_by_stop"]), (4, 2))
+        self.assertEqual(s["infrastructure_invalid_by_class"], {"interruption": {"control": 1, "treatment": 1},
+                                                                "unknown": {"control": 1, "treatment": 1}})
 
 
 class StopRuleBoundsTests(unittest.TestCase):

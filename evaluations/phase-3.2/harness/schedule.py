@@ -802,7 +802,7 @@ def parse_block_log(data):
     if not data.endswith(b"\n"):
         raise BlockLogError("the block log does not end with a newline (a truncated or altered last line)")
     out = {"entries": [], "seed": None, "state": {}, "replaced": {}, "stop": None, "stop_utc": None, "open": None,
-           "pending": None}
+           "pending": None, "stop_cut": {}}
     offset = 0
     for seq, raw in enumerate(data[:-1].split(b"\n"), start=1):
         line = raw + b"\n"
@@ -891,6 +891,8 @@ def _replay(out, entry, seq):
         if event == "stopped" and out["stop"] not in LAUNCHER_STOP_CAUSES:
             return (f"block {block} is logged as cut by STOP, but no launcher or operator STOP is in force (under a "
                     "block cause the block is cancelled with it)")
+        if event == "stopped":
+            out["stop_cut"][block] = out["stop"]  # A6.8: the STOP that cut it, which classes it in the burden
         if out["stop"] is not None and event == "completed":
             # A STOP cuts the open block: it is never `completed` after the STOP, which would let a block count past
             # it (GPT review round 1 of 02c8ac8, finding 2; since A6 every cancellation needs the STOP).
@@ -1109,6 +1111,20 @@ def final_block_states(log, schedule, evidence=None):
             state, cause = "not_started", "stop"
         out[block] = (state, cause)
     return out
+
+
+def block_events_from_log(log, schedule, evidence=None):
+    """The resolver's block events from the final block log: {block: {"state", "cause"?, "stop_cause"?}} for every
+    block of the schedule, from final_block_states. A block cut by STOP is the resolver's `cancelled` with cause
+    `stop` and the cause of the STOP that cut it (A6.8: it counts in the invalid-attempt burden, classed by it).
+    Shared by stage1_dispatch.py block-events and stage1_record.py --block-log (A6.7). Raises BlockLogError."""
+    events = {}
+    for block, (state, cause) in final_block_states(log, schedule, evidence).items():
+        if state == "stopped":
+            events[block] = {"state": "cancelled", "cause": "stop", "stop_cause": log["stop_cut"][block]}
+        else:
+            events[block] = {"state": state} if cause is None else {"state": state, "cause": cause}
+    return events
 
 
 def main(argv=None):

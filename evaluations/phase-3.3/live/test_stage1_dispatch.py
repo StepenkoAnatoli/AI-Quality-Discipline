@@ -306,7 +306,7 @@ class BlockLogTests(Base):
         self.assertEqual(events[self.paired], {"state": "cancelled", "cause": "external_outage"})
         self.assertEqual(events[self.calib], {"state": "not_started", "cause": "external_outage"})
         self.assertEqual(events[last], {"state": "cancelled", "cause": "sandbox_failure"})
-        self.assertEqual(events[stopped], {"state": "cancelled", "cause": "stop"})
+        self.assertEqual(events[stopped], {"state": "cancelled", "cause": "stop", "stop_cause": "operator"})
         self.assertEqual(events[self.paired + "-R"], {"state": "completed"})
         self.assertEqual(sorted(events), sorted(ts.blocks_of(self.sched)))
         for e in events.values():  # every one is a state and cause the resolver accepts
@@ -1746,7 +1746,7 @@ class GptRound2OfA0b9564Tests(PerBlockStoreBase):
         ended = schedule.parse_block_log(write_log(self.path("ended"), self.plain, cut))
         events = d.block_events(ended, self.plain)
         self.assertEqual(events[b2], {"state": "not_started", "cause": "stop"})
-        self.assertEqual(events[b1], {"state": "cancelled", "cause": "stop"})
+        self.assertEqual(events[b1], {"state": "cancelled", "cause": "stop", "stop_cause": "operator"})
         with self.assertRaises(d.DispatchError):  # B02 cannot be logged replaced (it is not closed)
             write_log(self.path("repl"), self.plain, cut + [("replaced", b2, None, "x")])
         # A dispatch of B02 refused during the STOP is logged at its own place after stop_cleared, where the gate
