@@ -144,9 +144,11 @@ def blocks_in_order(sched):
 
 
 def dispatch_plan(sched):
-    """One dispatch per block attempt (owner decision 5): its environment, task, kind and run IDs, in order."""
-    plan = []
-    for block, runs in blocks_in_order(sched).items():
+    """One dispatch per block attempt (owner decision 5): its environment, task, kind and run IDs, in the sealed order
+    (schedule.stage1_block_sequence: originals in schedule order, then replacements in their originals' order)."""
+    plan, runs_of = [], blocks_in_order(sched)
+    for block in schedule.stage1_block_sequence(sched):
+        runs = runs_of[block]
         plan.append({"block": block, "environment": task_pack.block_environment(block), "task": runs[0]["task"],
                      "tier": runs[0]["tier"], "kind": runs[0]["kind"],
                      "replaces_block": runs[0].get("replaces_block"), "run_ids": [r["run_id"] for r in runs]})
@@ -355,11 +357,12 @@ def check_dispatch(block, approval, sched, log_at_approval, log_now, deployments
       * a replacement block whose original the log has not `replaced`;
       * this environment with other than exactly one deployment (check_single_use.check_stage1: replay, re-dispatch);
       * a deployment to an aqd-stage1-* environment the approval does not name;
-      * any other block's environment with a deployment that the log does not show closed (completed, cancelled,
-        stopped, or not_started for a dispatch refused or dead before its first run): a dispatch still running, or
-        one whose outcome, perhaps a STOP, was never recorded;
-      * a block whose predecessors in the sealed schedule order are not all closed in the log (A3.1: the order is
-        sealed and random; replacements come after every original, in their own order);
+      * a block whose predecessors in the sealed order (schedule.stage1_block_sequence) are not all closed in the
+        log. A deployed block not yet due is tolerated: its dispatch was refused by this same rule, and when it is due
+        it can only be logged not_started (its environment is spent);
+      * a block logged not_started whose environment does not hold exactly one deployment: not_started records a
+        dispatch refused or dead before its first run, so it needs that deployment as evidence; a block never
+        dispatched cannot be closed to bring a later one forward (GPT review round 1 of 02c8ac8, finding 1);
       * with `block_schedule`: a dispatch's sealed block schedule that is not this block's cut of the approved
         schedule (check_block_schedule)."""
     blocks = approval.get("blocks") if isinstance(approval, dict) else None
@@ -388,10 +391,10 @@ def check_dispatch(block, approval, sched, log_at_approval, log_now, deployments
         reasons.append(f"block {log['open']} is still open in the block log (no concurrent block)")
     # A replacement block before `replaced` of its original: check_block_log_against above requires the log's
     # replacements to equal the approved schedule's, so such a log is refused there.
-    # The sealed random block order (A3.1, A3.2): every block before this one in schedule order, originals first and
-    # replacements after them in their own order, must already be closed in the log (the review of 835fc62, 5).
+    # The sealed random block order (A3.1, A3.2): every block before this one in the sealed sequence must already be
+    # closed in the log (the review of 835fc62, 5).
     earlier = []
-    for name in blocks_in_order(sched):
+    for name in schedule.stage1_block_sequence(sched):
         if name == block:
             break
         if log["state"].get(name, (None,))[0] not in CLOSED_FOR_DISPATCH:
@@ -403,14 +406,14 @@ def check_dispatch(block, approval, sched, log_at_approval, log_now, deployments
         return reasons + ["the deployments listing is missing, of an unexpected shape, or full (no paging)"]
     stage = [d for d in deployments if str(d.get("environment", "")).startswith(check_single_use.STAGE1_PREFIX)]
     reasons.extend(check_single_use.check_stage1([d for d in stage if d.get("environment") == env], block))
-    known = {b["environment"]: name for name, b in blocks.items() if isinstance(b, dict)}
-    for name in sorted({d.get("environment") for d in stage} - {env}):
-        other = known.get(name)
-        if other is None:
-            reasons.append("a deployment exists for a Stage 1 environment the approval does not name")
-        elif log["state"].get(other, (None,))[0] not in CLOSED_FOR_DISPATCH:
-            reasons.append(f"block {other} was dispatched but the block log does not show it closed (still running, "
-                           "or its outcome was never recorded)")
+    known = {b["environment"] for b in blocks.values() if isinstance(b, dict)}
+    if {d.get("environment") for d in stage} - known:
+        reasons.append("a deployment exists for a Stage 1 environment the approval does not name")
+    for name, (state, _) in sorted(log["state"].items()):
+        if state == "not_started" and check_single_use.check_stage1(
+                [d for d in stage if d.get("environment") == check_single_use.STAGE1_PREFIX + name], name):
+            reasons.append(f"block {name} is logged not_started, but its environment does not hold exactly one "
+                           "deployment (the refused dispatch it records)")
     if block_schedule is not None:
         reasons.extend(check_block_schedule(block_schedule, block, approval))
     return reasons
@@ -470,14 +473,13 @@ def after_run(exit_code, capture, run_id, task, group, stop_file_present):
         a non-empty placeholder (owner decision 7; the block is cancelled as sandbox_failure), exit 22 (the Bash
         sandbox could not start; cancelled as sandbox_failure), exit 21 (isolation failure), exit 20 (auth or
         billing blocked), exit 2 (the launcher refused), any other exit, or a STOP file the harness wrote; and exit 0
-        or 1 with no capture, or a missing, unreadable or malformed run-status.json (the block is cancelled as
-        operator_cancel: the harness cancels it, and the resolver already sees the run as no_record)."""
+        or 1 with no capture, or a missing, unreadable or malformed run-status.json (the block is stopped: under the
+        STOP it raises, an open block closes only as stopped; GPT review round 1 of 02c8ac8, finding 2)."""
     if exit_code in (0, 1):
         # The launcher writes run-status.json on every exit path, so a missing, unreadable or malformed one is a
-        # launcher failure: the resolver's `no_record` (or an unreadable record), infrastructure that invalidates the
-        # block. Its other run is not started, and the stage stops (the review of 835fc62, 9).
-        broken = {"action": "stop", "block_event": "cancelled", "block_cause": "operator_cancel",
-                  "stop_cause": "launcher_error"}
+        # launcher failure: the stage stops, and the block is stopped (set aside, never counted; the review of 835fc62,
+        # 9, as amended by GPT round 1 of 02c8ac8, finding 2: after a STOP the block closes only as stopped).
+        broken = {"action": "stop", "block_event": "stopped", "block_cause": "stop", "stop_cause": "launcher_error"}
         try:
             record = results_record.record_run(capture, run_id, task, group)
         except (OSError, ValueError, TypeError, AttributeError):  # a record results_record.py cannot read
@@ -518,11 +520,24 @@ def _store_schedule(store):
     return sub
 
 
+def check_store_log(store, sub, final_log):
+    """A per-block store's own block log (STORE/sealed/block-log.jsonl) against the final log:
+    schedule.check_dispatch_log (present, valid, of the store's block schedule, a byte prefix of the final log, and
+    recording the store's block as started). Raises DispatchError."""
+    path = os.path.join(store, "sealed", schedule.BLOCK_LOG_NAME)
+    try:
+        data = _read(path) if os.path.isfile(path) and not os.path.islink(path) else None
+        schedule.check_dispatch_log(sub, data, final_log)
+    except (OSError, schedule.BlockLogError) as exc:
+        raise DispatchError(f"{store}: {exc}") from None
+
+
 def merge(final_bytes, log_bytes, stores, out):
     """One analysis store for analyze.py from the per-block stores: their captures, the final Stage 1 schedule and
     the final block log. Refused: a store whose block schedule was not cut from a version of the final schedule
-    (the same seed and design, its runs a prefix of the final runs, its block's runs the final ones), two stores of
-    one block, a capture outside its store's block, a block the log shows dispatched without a store, a store of a
+    (the same seed and design, its runs a prefix of the final runs, its block's runs the final ones), a store whose
+    own block log is missing, malformed, not a prefix of the final log or silent on its block (check_store_log), two
+    stores of one block, a capture outside its store's block, a block the log shows dispatched without a store, a store of a
     block the log never started, or an output directory that exists."""
     sched = load_stage1(final_bytes)
     try:
@@ -553,6 +568,7 @@ def merge(final_bytes, log_bytes, stores, out):
         stray = sorted(set(names) - {r["run_id"] for r in sub["runs"]})
         if stray:
             raise DispatchError(f"{store}: captures outside its block ({len(stray)})")
+        check_store_log(store, sub, log_bytes)
         seen[block] = (store, names)
     dispatched = sorted(b for b, (state, _) in log["state"].items() if state != "not_started")
     missing = [b for b in dispatched if b not in seen]

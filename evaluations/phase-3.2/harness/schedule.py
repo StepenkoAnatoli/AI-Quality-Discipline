@@ -726,7 +726,10 @@ def _log_entry_problem(entry, seq, prev):
             return f"a {event} entry names no block"
     elif not isinstance(block, str) or not _ANY_BLOCK.fullmatch(block):
         return f"a {event} entry needs a block B<2 digits> or B<2 digits>-R"
-    allowed = {"cancelled": BLOCK_CANCEL_CAUSES, "not_started": BLOCK_CANCEL_CAUSES + ("stop",),
+    # not_started takes an infrastructure cause only: a block a STOP kept from starting is NOT logged (it stays in its
+    # place in the sealed order and runs after stop_cleared, or is read as not_started/stop if the stage ends under the
+    # STOP; final_block_states). An explicit entry could take blocks out of the order (GPT round 1 of 02c8ac8, 1).
+    allowed = {"cancelled": BLOCK_CANCEL_CAUSES, "not_started": BLOCK_CANCEL_CAUSES,
                "stopped": ("stop",), "stop": STOP_CAUSES}.get(event, (None,))
     if cause not in allowed:
         return f"cause {cause!r} is not allowed for {event}"
@@ -810,12 +813,15 @@ def _replay(out, entry, seq):
             return f"block {block} is {state or 'not started'}: only a started block is {event}"
         if event == "stopped" and out["stop"] is None:
             return f"block {block} is logged as cut by STOP, but no STOP is in force"
+        if out["stop"] is not None and event != "stopped" and cause not in STOP_REQUIRED_CAUSES:
+            # A STOP cuts the open block: it is never `completed` (or cancelled for an ordinary cause) after the STOP,
+            # which would let a block count past it (GPT review round 1 of 02c8ac8, finding 2).
+            return (f"block {block}: while a STOP is in force, an open block closes only as stopped or as cancelled "
+                    f"{'/'.join(STOP_REQUIRED_CAUSES)}")
         out["open"] = None
     elif event == "not_started":
         if state is not None:
             return f"block {block} was already {state}"
-        if cause == "stop" and out["stop"] is None:
-            return f"block {block} is logged as kept from starting by STOP, but no STOP is in force"
         if block.endswith(REPLACEMENT_SUFFIX) and block[:-len(REPLACEMENT_SUFFIX)] not in out["replaced"]:
             return f"replacement block {block} exists only after `replaced {block[:-len(REPLACEMENT_SUFFIX)]}`"
     elif event == "replaced":
@@ -858,6 +864,19 @@ def blocks_held_back(log, blocks):
     return held
 
 
+def stage1_block_sequence(schedule):
+    """The sealed order of a Stage 1 schedule's block attempts: the original blocks in schedule order (A3.1), then the
+    replacement blocks in the order of the blocks they replace (A3.2). Replacements follow their originals' order, not
+    the order `replace-block` happened to be run in, so the operator cannot choose it either."""
+    first = {}
+    for run in sorted(schedule["runs"], key=lambda r: r["order"]):
+        first.setdefault(run["block"], run)
+    originals = [b for b, r in first.items() if "replaces_block" not in r]
+    replacements = sorted((b for b, r in first.items() if "replaces_block" in r),
+                          key=lambda b: originals.index(first[b]["replaces_block"]))
+    return originals + replacements
+
+
 def check_block_log_against(log, schedule, exact=True):
     """Refuse a block log that does not belong to this Stage 1 schedule (or block schedule): another seed, a block the
     schedule does not have, or `replaced` entries that are not exactly the schedule's replacement blocks (with
@@ -879,6 +898,36 @@ def check_block_log_against(log, schedule, exact=True):
     if exact and unlogged:
         raise BlockLogError(f"the schedule replaces {sorted(set(unlogged))[:3]}, but the block log has no `replaced` "
                             "entry for it (a replacement of a block that resolved normally is a rerun for wrong code)")
+    # The sealed order, in the log itself (GPT review round 1 of 02c8ac8, finding 1): a block is started, or logged
+    # not_started, only when it is the first block of stage1_block_sequence that is not yet closed. So no block can be
+    # closed early, honestly or not, to bring a later one forward.
+    sequence, closed = stage1_block_sequence(full), set()
+    for entry in log["entries"]:
+        event, block = entry["event"], entry["block"]
+        if event in ("started", "not_started"):
+            due = next((b for b in sequence if b not in closed), None)
+            if block != due:
+                raise BlockLogError(f"line {entry['seq']}: block {block} is {event} out of the sealed order (the next "
+                                    f"block is {due})")
+        if event in ("completed", "cancelled", "stopped", "not_started"):
+            closed.add(block)
+
+
+def check_dispatch_log(sub, dispatch_log, final_log):
+    """A per-block dispatch store's own block log (STORE/sealed/block-log.jsonl, bytes) against the final committed
+    log (bytes): valid, of the store's block schedule, a byte prefix of the final log, and recording the store's own
+    block as started (a store exists only for a dispatch that started its block). Raises BlockLogError (GPT review
+    round 1 of 02c8ac8, finding 3)."""
+    if dispatch_log is None:
+        raise BlockLogError(f"the store of block {sub.get('block')} holds no sealed/{BLOCK_LOG_NAME}")
+    log = parse_block_log(dispatch_log)
+    check_block_log_against(log, sub)
+    if not final_log.startswith(dispatch_log):
+        raise BlockLogError(f"the block log of block {sub['block']}'s dispatch is not a prefix of the final log (the "
+                            "final log was edited after the dispatch)")
+    if not any(e["event"] == "started" and e["block"] == sub["block"] for e in log["entries"]):
+        raise BlockLogError(f"the block log of block {sub['block']}'s dispatch does not record that block started")
+    return log
 
 
 def final_block_states(log, schedule):
