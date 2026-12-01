@@ -137,7 +137,8 @@ def rehearse(work):
             env[var] = h.read()
     packs = ["--task", TASK, "--task-pack-env", tp.TASK_SECRET, "--hidden-pack-env", tp.HIDDEN_SECRET]
     p = cli("verify", *packs, "--approval", approval, *common, digests_sha256=pin, env=env)
-    step("verify", p.returncode == 0 and "approval pins match" in p.stdout, p.stderr.strip())
+    step("verify (task pack opened; hidden pack checked by its pin, not opened)",
+         p.returncode == 0 and "(not opened)" in p.stdout, p.stderr.strip())
 
     # 3. deliver the task pack
     task_root = os.path.join(operator, "task-root")
@@ -185,8 +186,15 @@ def rehearse(work):
     p = cli("deliver-hidden", *hidden_args, digests_sha256=pin, env=env)
     step("sealed while runs remain", p.returncode == 1 and "runs remain" in p.stderr and not os.listdir(evaluator),
          p.stderr.strip())
-    tpk, hpk, _ = tp.verify(TASK, tp.decode_b64(env[tp.TASK_SECRET]), tp.decode_b64(env[tp.HIDDEN_SECRET]),
-                            tp.load_draw(fx.DRAW)[0], tp.load_digests(digests, expected_digests_sha256=pin)[0])
+    variants, draw_sha = tp.load_draw(fx.DRAW)
+    dig, dig_sha = tp.load_digests(digests, expected_digests_sha256=pin)
+    hidden_data = tp.decode_b64(env[tp.HIDDEN_SECRET])
+    tpk, _ = tp.verify_before_runs(TASK, tp.decode_b64(env[tp.TASK_SECRET]), hidden_data, variants, dig, delivery,
+                                   dig_sha, draw_sha)
+
+    def deliver(schedule_path, host):
+        tp.deliver_hidden(TASK, tpk, hidden_data, evaluator, schedule_path, captures, USERS, dig, delivery, dig_sha,
+                          draw_sha, run=host)
 
     def refused(why, schedule_path=sched, host=None, check=None):
         host = host or fx.FakeHost(USERS)
@@ -194,7 +202,7 @@ def rehearse(work):
             if check:
                 check(host)
             else:
-                tp.deliver_hidden(hpk, TASK, evaluator, schedule_path, captures, USERS, run=host)
+                deliver(schedule_path, host)
             return False
         except tp.PackError as exc:
             return why in str(exc) and not os.listdir(evaluator)
@@ -241,7 +249,7 @@ def rehearse(work):
 
     # 8. the lockdown, by deliver-hidden itself on the simulated host, then the hidden pack
     host = fx.FakeHost(USERS)
-    tp.deliver_hidden(hpk, TASK, evaluator, sched, captures, USERS, run=host)
+    deliver(sched, host)
     locked = all(host.shadow[u].split(":")[7] == "1" and not host.procs[u] for u in USERS) \
         and all(["sudo", "-n", "usermod", "-L", "-e", "1", u] in host.calls for u in USERS)
     step("hidden pack after the lockdown", locked and os.path.isfile(os.path.join(evaluator, "inventory", f"{TASK}.json"))

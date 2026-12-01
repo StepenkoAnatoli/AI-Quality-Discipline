@@ -7,7 +7,8 @@ Each block's GitHub environment holds two secrets, base64 of two packs built her
   AQD_TASK_PACK_B64    the TASK PACK: the task's project, its allowlist and the DRAWN prompt only.
                        Verified and written to an operator-only task root before the runs.
   AQD_HIDDEN_PACK_B64  the HIDDEN PACK: the hidden tests and the test inventory, laid out as score-all.sh expects.
-                       Verified before the runs in memory; written only after every run of the block has finished
+                       Before the runs only its raw SHA-256 and size are checked against the approval; it is
+                       decompressed, verified and written only after every run of the block has finished
                        and this tool has locked and expired every agent account and killed its processes.
 
 Both are pinned by SHA-256 in the Stage 1 approval (`task_delivery`, below) and checked against the freeze manifest
@@ -25,8 +26,11 @@ v2 (private build-log/manifest-2026-11-30.json, SHA-256 MANIFEST_V2_SHA256), thr
     task_pack.py check-digests --manifest FILE [--digests FILE]
         The committed digest table is exactly the projection of the manifest whose SHA-256 is MANIFEST_V2_SHA256.
     task_pack.py verify --task ID (--task-pack-file F | --task-pack-env VAR)
-                        [--hidden-pack-file F | --hidden-pack-env VAR] [--approval FILE]
-                        [--draw FILE] [--digests FILE | --manifest FILE]
+                        [--hidden-pack-file F | --hidden-pack-env VAR] --approval FILE [--draw FILE] [--digests FILE]
+        THE LIVE JOB, before the runs: both packs' raw SHA-256 and size against the approval first; then the task pack
+        is opened and fully verified. The hidden pack is NEVER decompressed here (owner decision 6).
+    task_pack.py check  (as verify, --approval optional, --manifest allowed)
+        OFFLINE ONLY, on the orchestrator's machine before the approval is written: opens and fully verifies both.
     task_pack.py deliver-task  --task ID --dest NEW_DIR --approval FILE (--task-pack-file F | --task-pack-env VAR)
                                [--draw FILE] [--digests FILE]
         Verify, then write the TASK ROOT (AQD_TASK_ROOT): allowlist.json (the package's, with TASK.md added as an
@@ -34,10 +38,12 @@ v2 (private build-log/manifest-2026-11-30.json, SHA-256 MANIFEST_V2_SHA256), thr
         NEW_DIR must not exist; its parent must be an operator-only directory. Files 0600, directories 0700.
     task_pack.py deliver-hidden --task ID --dest EVALUATOR_DIR --approval FILE --schedule F --captures DIR
                                 --agent-users U1,U2,... (both packs as for verify) [--draw FILE] [--digests FILE]
-        Verify both packs; refuse unless the sealed schedule passes schedule.validate, holds a run of ID, every run
+        Check both packs' raw SHA-256 against the approval and verify the task pack (the hidden pack is not opened);
+        refuse unless the sealed schedule passes schedule.validate, holds a run of ID, every run
         of ID's block(s) has its run-status.json and `schedule.py next` reports no run left (exit 3). Then LOCK DOWN
         every agent user (`sudo usermod -L -e 1`: locked and expired; `sudo pkill -KILL -u`) and verify it (shadow
-        password "!" and expiry set, which setup-host.sh never does; `pgrep -u` finds nothing). Only then write
+        password "!" and expiry set, which setup-host.sh never does; `pgrep -u` finds nothing). Only then decompress
+        and fully verify the hidden pack (oracle and whole-package digests with the task pack), and write
         hidden_tests/ID/hidden_tests/... and inventory/ID.json into the EMPTY operator-only (0700) evaluator directory.
     task_pack.py approval-entry --pins F [F ...] [--digests FILE]
         Print the `task_delivery` section of the Stage 1 approval for these packs.
@@ -124,6 +130,10 @@ INVENTORY_CREATED_UTC = "2026-11-30T00:00:00Z"
 LOCK_SETTLE_TRIES = 25
 LOCK_SETTLE_SECONDS = 0.2
 XZ_PRESET = 9 | lzma.PRESET_EXTREME
+# The decoder's memory limit (GPT review round 1 of 02d8f35, finding 2). XZ_PRESET fixes a 64 MiB dictionary, and every
+# one of the 56 real packs needs 67,175,064 bytes (64.06 MiB) to decode, measured; 72 MiB leaves about 12% margin and
+# refuses any stream that declares more (an xz stream may declare up to 1.5 GiB of dictionary).
+XZ_MEMLIMIT = 72 * 1024 * 1024
 # Secrets and environments (owner decision 5: one GitHub environment per block). H4 finalises dispatch; these names
 # are the contract between the owner's secret commands and the job that reads them.
 TASK_SECRET = "AQD_TASK_PACK_B64"
@@ -218,10 +228,12 @@ def decode_b64(text):
 
 def read_members(data):
     """{name: bytes} from pack bytes. Fails closed on anything but the canonical form this module writes."""
-    decomp = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
+    decomp = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=XZ_MEMLIMIT)
     try:
         raw = decomp.decompress(data, max_length=MAX_TAR_BYTES + 1)
-    except lzma.LZMAError:
+    except lzma.LZMAError as exc:
+        if "memory" in str(exc).lower():
+            raise PackError("the pack's xz stream needs more decoder memory than allowed") from None
         raise PackError("the pack is not a readable xz stream") from None
     if len(raw) > MAX_TAR_BYTES:
         raise PackError("the pack expands beyond its size limit")
@@ -594,9 +606,23 @@ def verify_hidden_pack(pack, task_pack, task, entry):
     return {"hidden_pack_sha256": pack.sha256, "hidden_pack_bytes": pack.size}
 
 
+def raw_pins(task_data=None, hidden_data=None):
+    """The SHA-256 and size of the pack bytes as decoded from base64: checkable before any decompression."""
+    out = {}
+    if task_data is not None:
+        out.update(task_pack_sha256=sha256(task_data), task_pack_bytes=len(task_data))
+    if hidden_data is not None:
+        out.update(hidden_pack_sha256=sha256(hidden_data), hidden_pack_bytes=len(hidden_data))
+    return out
+
+
 def verify(task, task_data, hidden_data, variants, digests, delivery=None, digests_sha256=None, draw_sha256=None):
-    """Open and verify the task pack (and the hidden pack when given) against the draw, the manifest digests and,
-    when given, the approval's task_delivery section. Returns (task_pack, hidden_pack or None, summary)."""
+    """OFFLINE (the orchestrator's machine, before the approval is written): open and fully verify the task pack and,
+    when given, the hidden pack against the draw, the manifest digests and, when given, the approval's task_delivery
+    section, whose pins are then checked on the raw bytes first. Returns (task_pack, hidden_pack or None, summary).
+    A live job never calls this with a hidden pack: it uses verify_before_runs and deliver_hidden."""
+    if delivery is not None:
+        check_delivery(delivery, task, raw_pins(task_data, hidden_data), digests, digests_sha256, draw_sha256)
     if task not in variants:
         raise PackError(f"{task}: not a task of the sealed draw")
     if task not in digests["tasks"]:
@@ -611,6 +637,18 @@ def verify(task, task_data, hidden_data, variants, digests, delivery=None, diges
     if delivery is not None:
         check_delivery(delivery, task, summary, digests, digests_sha256, draw_sha256)
     return task_pack, hidden_pack, summary
+
+
+def verify_before_runs(task, task_data, hidden_data, variants, digests, delivery, digests_sha256, draw_sha256):
+    """The live job before the runs (GPT review round 1 of 02d8f35, finding 1): the approval's pins are checked on the
+    raw bytes of both packs before anything is decompressed; then the task pack is opened and fully verified. The
+    hidden pack is NEVER decompressed or parsed here: before the runs it is bound only by the approval's SHA-256 pin,
+    which was written after an offline full verification (`check`). Returns (task_pack, summary)."""
+    check_delivery(delivery, task, raw_pins(task_data, hidden_data), digests, digests_sha256, draw_sha256)
+    task_pack, _, summary = verify(task, task_data, None, variants, digests, delivery, digests_sha256, draw_sha256)
+    if hidden_data is not None:
+        summary.update(raw_pins(hidden_data=hidden_data))
+    return task_pack, summary
 
 
 # ------------------------------------------------------------------ approval pins
@@ -789,12 +827,19 @@ def verify_locked(users, run=run_cmd):
             raise PackError("an agent account still runs a process: the hidden pack stays sealed")
 
 
-def deliver_hidden(hidden_pack, task, dest, schedule_path, captures, users, run=run_cmd):
-    """Write the hidden tests and inventory into the empty operator-only evaluator directory: only after every run of
-    the task's block has finished, and after this call has locked down the agent accounts and verified it.
+def deliver_hidden(task, task_pack, hidden_data, dest, schedule_path, captures, users, digests, delivery,
+                   digests_sha256, draw_sha256, run=run_cmd):
+    """Write the hidden tests and inventory into the empty operator-only evaluator directory. In this order:
+    (a) the raw hidden bytes against the approval's SHA-256 and size pin, without decompressing them; (b) every run of
+    the task's block has finished (runs_finished); (c) the lockdown of the agent accounts and its check; (d) only then
+    the hidden pack is decompressed and fully verified (layout, inventory, oracle digest, whole-package digest with the
+    already verified `task_pack`, and the task pack's SHA-256 it names); (e) it is written.
     `run` is injectable for tests and the offline rehearsal only; the command line always runs the real commands."""
+    check_delivery(delivery, task, raw_pins(task_pack.data, hidden_data), digests, digests_sha256, draw_sha256)
     runs_finished(schedule_path, captures, task)
     lockdown(users, run)
+    hidden_pack = open_pack(hidden_data, "hidden")
+    verify_hidden_pack(hidden_pack, task_pack, task, digests["tasks"][task])
     _operator_dir(dest, "evaluator directory")
     _operator_dir(os.path.dirname(os.path.abspath(dest)), "evaluator's parent")
     if os.listdir(dest):
@@ -912,6 +957,10 @@ def main(argv=None):
     s.add_argument("--digests", default=DEFAULT_DIGESTS)
     s = sub.add_parser("verify")
     packs(s, True)
+    s.add_argument("--approval", required=True)
+    inputs(s, manifest=False)
+    s = sub.add_parser("check")
+    packs(s, True)
     s.add_argument("--approval")
     inputs(s)
     s = sub.add_parser("deliver-task")
@@ -997,7 +1046,7 @@ def main(argv=None):
                 print(line)
             return 0
         task = args.task
-        if args.command == "verify" and args.approval and args.manifest:
+        if args.command == "check" and args.approval and args.manifest:
             raise PackError("check approval pins against the committed digest table, not the manifest")
         task_data = _read_pack_arg(args, "task")
         if task_data is None:
@@ -1006,20 +1055,28 @@ def main(argv=None):
         if args.command == "deliver-hidden" and hidden_data is None:
             raise PackError("no hidden pack given")
         delivery = load_delivery(args.approval) if args.approval else None
-        task_pack, hidden_pack, summary = verify(task, task_data, hidden_data, variants, digests, delivery,
-                                                 digests_sha, draw_sha)
-        if args.command == "verify":
+        if args.command == "check":  # offline only: opens both packs
+            _, hidden_pack, summary = verify(task, task_data, hidden_data, variants, digests, delivery,
+                                             digests_sha, draw_sha)
             what = "both packs" if hidden_pack else "the task pack"
             pinned = "; approval pins match" if delivery is not None else "; no approval given"
-            print(f"{task}: {what} verified against the freeze manifest and the draw (variant "
+            print(f"{task}: {what} fully checked against the freeze manifest and the draw (variant "
                   f"{summary['variant']}){pinned}")
+            return 0
+        task_pack, summary = verify_before_runs(task, task_data, hidden_data, variants, digests, delivery,
+                                                digests_sha, draw_sha)
+        if args.command == "verify":
+            hidden = "; hidden pack matches its pinned SHA-256 (not opened)" if hidden_data is not None else ""
+            print(f"{task}: task pack verified against the freeze manifest, the draw and the approval (variant "
+                  f"{summary['variant']}){hidden}")
             return 0
         if args.command == "deliver-task":
             deliver_task(task_pack, task, args.dest)
             print(f"{task}: task root written (operator-only); prompt SHA-256 {summary['prompt_sha256']}")
             return 0
         users = [u for u in args.agent_users.split(",") if u]
-        deliver_hidden(hidden_pack, task, args.dest, args.schedule, args.captures, users)
+        deliver_hidden(task, task_pack, hidden_data, args.dest, args.schedule, args.captures, users, digests, delivery,
+                       digests_sha, draw_sha)
         print(f"{task}: hidden tests and inventory written to the operator-only evaluator directory after the lock")
         return 0
     except PackError as exc:

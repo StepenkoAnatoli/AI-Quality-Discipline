@@ -252,10 +252,29 @@ class VerifyRefusalTests(Fixture):
                 path = os.path.join(self.tmp, f"long-{fmt}.b64")
                 with open(path, "wb") as fh:
                     fh.write(tp.b64(data))
-                p = fx.cli(["verify", "--task", fx.TASK_S, "--task-pack-file", path, "--digests", self.digests_path,
+                p = fx.cli(["check", "--task", fx.TASK_S, "--task-pack-file", path, "--digests", self.digests_path,
                             "--draw", fx.DRAW], digests_sha256=self.digests_sha)
                 self.assertEqual(p.returncode, 1, p.stderr)
         self.refused(lambda: tp.pack_bytes({long_name: b""}), "too long")
+
+    def test_the_xz_decoder_has_a_memory_limit(self):
+        """GPT review round 1 of 02d8f35, finding 2: a stream declaring a dictionary above XZ_MEMLIMIT is refused."""
+        import zlib
+        data = bytearray(self.build()[0])
+        size = (data[12] + 1) * 4                       # the block header follows the 12-byte stream header
+        self.assertEqual((data[14], data[15]), (0x21, 0x01))  # one LZMA2 filter, one property byte: the dictionary
+        data[16] = 32                                   # 2 << (32 // 2 + 11) = 256 MiB
+        data[12 + size - 4:12 + size] = zlib.crc32(bytes(data[12:12 + size - 4])).to_bytes(4, "little")
+        self.refused(lambda: tp.read_members(bytes(data)), "more decoder memory than allowed")
+        path = os.path.join(self.tmp, "big-dictionary.b64")
+        with open(path, "wb") as fh:
+            fh.write(tp.b64(bytes(data)))
+        p = fx.cli(["check", "--task", fx.TASK_S, "--task-pack-file", path, "--digests", self.digests_path,
+                    "--draw", fx.DRAW], digests_sha256=self.digests_sha)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("decoder memory", p.stderr)
+        self.assertGreaterEqual(tp.XZ_MEMLIMIT, 67175064)  # the measured need of every real pack (64 MiB dictionary)
+        self.assertLessEqual(tp.XZ_MEMLIMIT, 80 * 1024 * 1024)
 
     def test_stream_refusals(self):
         good = self.build()[0]
@@ -517,6 +536,8 @@ class DeliveryTests(Fixture):
         super().setUp()
         t, h = self.build()
         self.tpk, self.hpk, _ = self.verify(t, h)
+        self.hdata = h
+        self.delivery = self.delivery_for()
         self.op = os.path.join(self.tmp, "op")
         os.mkdir(self.op, 0o700)
 
@@ -576,9 +597,82 @@ class DeliveryTests(Fixture):
 
     USERS = ["aqd-a", "aqd-b", "aqd-eval"]
 
-    def deliver(self, ev, sched, caps, host=None, users=None):
-        return tp.deliver_hidden(self.hpk, fx.TASK_S, ev, sched, caps, self.USERS if users is None else users,
-                                 run=host or fx.FakeHost(self.USERS))
+    def deliver(self, ev, sched, caps, host=None, users=None, hidden=None):
+        return tp.deliver_hidden(fx.TASK_S, self.tpk, self.hdata if hidden is None else hidden, ev, sched, caps,
+                                 self.USERS if users is None else users, self.digests, self.delivery,
+                                 self.digests_sha, self.draw_sha, run=host or fx.FakeHost(self.USERS))
+
+    def test_the_hidden_pack_is_not_decompressed_before_the_gates(self):
+        """GPT review round 1 of 02d8f35, finding 1 (owner decision 6): before the runs and the lockdown, the hidden
+        pack is checked only by its pinned SHA-256 and size. A pinned 'hidden pack' that is not even xz passes every
+        step before the gates, and read_members never sees it until they have passed."""
+        junk = b"not an xz stream, only pinned " * 4
+        delivery = copy.deepcopy(self.delivery)
+        delivery["tasks"][fx.TASK_S].update(hidden_pack_sha256=tp.sha256(junk), hidden_pack_bytes=len(junk))
+        seen = []
+        real = tp.read_members
+
+        def spy(data):
+            seen.append(tp.sha256(data))
+            return real(data)
+        task_data = self.tpk.data
+        with mock.patch.object(tp, "read_members", spy):
+            tpk, summary = tp.verify_before_runs(fx.TASK_S, task_data, junk, self.variants, self.digests, delivery,
+                                                 self.digests_sha, self.draw_sha)
+            self.assertEqual(summary["hidden_pack_sha256"], tp.sha256(junk))
+            ev = self.evaluator()
+            sched, caps = self.schedule(1)  # one run of the block left: refused at the schedule gate
+            self.refused(lambda: tp.deliver_hidden(fx.TASK_S, tpk, junk, ev, sched, caps, self.USERS, self.digests,
+                                                   delivery, self.digests_sha, self.draw_sha,
+                                                   run=fx.FakeHost(self.USERS)), "runs remain")
+            sched, caps = self.schedule()  # accounts as setup leaves them, usermod refused: refused at the lockdown
+            self.refused(lambda: tp.deliver_hidden(fx.TASK_S, tpk, junk, ev, sched, caps, self.USERS, self.digests,
+                                                   delivery, self.digests_sha, self.draw_sha,
+                                                   run=fx.FakeHost(self.USERS, sudo_ok=False)), "could not be locked")
+            self.assertNotIn(tp.sha256(junk), seen)
+            # after both gates, and only then, the junk is opened, and refused
+            self.refused(lambda: tp.deliver_hidden(fx.TASK_S, tpk, junk, ev, sched, caps, self.USERS, self.digests,
+                                                   delivery, self.digests_sha, self.draw_sha,
+                                                   run=fx.FakeHost(self.USERS)), "not a readable xz")
+        self.assertIn(tp.sha256(junk), seen)
+        self.assertEqual(os.listdir(ev), [])
+        # a hidden pack whose raw bytes differ from the pin is refused before the gates, unopened
+        other = self.hdata + b"\0"
+        seen.clear()
+        with mock.patch.object(tp, "read_members", spy):
+            self.refused(lambda: tp.verify_before_runs(fx.TASK_S, task_data, other, self.variants, self.digests,
+                                                       self.delivery, self.digests_sha, self.draw_sha),
+                         "hidden_pack_sha256 differs")
+            self.refused(lambda: self.deliver(ev, sched, caps, hidden=other), "hidden_pack_sha256 differs")
+        self.assertNotIn(tp.sha256(other), seen)
+
+    def test_a_pinned_but_wrong_hidden_pack_is_refused_after_the_gates(self):
+        """Pinned bytes are not trusted blindly: after the gates the hidden pack is fully verified (here: a hidden
+        test changed, the approval pinned to the changed pack, as a mistaken approval would)."""
+        files = tp.read_members(self.hdata)
+        name = f"hidden_tests/{fx.TASK_S}/hidden_tests/__init__.py"
+        files[name] = b"# changed\n"
+        bad = tp.pack_bytes(files)
+        delivery = copy.deepcopy(self.delivery)
+        delivery["tasks"][fx.TASK_S].update(hidden_pack_sha256=tp.sha256(bad), hidden_pack_bytes=len(bad))
+        ev = self.evaluator()
+        sched, caps = self.schedule()
+        self.refused(lambda: tp.deliver_hidden(fx.TASK_S, self.tpk, bad, ev, sched, caps, self.USERS, self.digests,
+                                               delivery, self.digests_sha, self.draw_sha,
+                                               run=fx.FakeHost(self.USERS)), "hidden-file hashes")
+        self.assertEqual(os.listdir(ev), [])
+        self.refused(lambda: tp.verify_before_runs(fx.TASK_S, self.tpk.data, bad, self.variants, self.digests, None,
+                                                   self.digests_sha, self.draw_sha), "malformed")
+
+    def test_raw_pins_are_checked_before_any_decompression(self):
+        """GPT review round 1 of 02d8f35, finding 2: wherever an approval pin exists, the raw SHA-256 comes first."""
+        junk = b"\xfd7zXZ\0 junk that is not the pinned task pack"
+        for fn in (lambda: tp.verify(fx.TASK_S, junk, None, self.variants, self.digests, self.delivery,
+                                     self.digests_sha, self.draw_sha),
+                   lambda: tp.verify_before_runs(fx.TASK_S, junk, self.hdata, self.variants, self.digests,
+                                                 self.delivery, self.digests_sha, self.draw_sha)):
+            with mock.patch.object(tp, "read_members", side_effect=AssertionError("decompressed")):
+                self.refused(fn, "task_pack_sha256 differs")
 
     def test_the_hidden_pack_stays_sealed_until_the_block_has_finished(self):
         ev = self.evaluator()
@@ -638,8 +732,7 @@ class DeliveryTests(Fixture):
         sched, caps = self.schedule()
         other = fx.stage1_schedule()
         self.assertNotIn("E1", {r["task"] for r in other["runs"]})
-        self.refused(lambda: tp.deliver_hidden(self.hpk, "E1", ev, sched, caps, self.USERS,
-                                               run=fx.FakeHost(self.USERS)), "no run of this task")
+        self.refused(lambda: tp.runs_finished(sched, caps, "E1"), "no run of this task")
         self.assertEqual(os.listdir(ev), [])
 
     def test_accounts_as_setup_leaves_them_are_not_locked_down(self):
@@ -754,16 +847,43 @@ class CommandLineTests(Fixture):
                      "--hidden-pack-file", self.pack_file(fx.TASK_S, "hidden"), "--approval", self.approval,
                      *self.common)
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn("approval pins match", p.stdout)
+        self.assertIn("matches its pinned SHA-256 (not opened)", p.stdout)
         with open(self.pack_file(fx.TASK_D, "task"), encoding="ascii") as fh:
             env = dict(os.environ, AQD_TASK_PACK_B64=fh.read())
         p = self.cli("verify", "--task", fx.TASK_S, "--task-pack-env", "AQD_TASK_PACK_B64", "--approval",
                      self.approval, *self.common, env=env)
         self.assertEqual(p.returncode, 1)
         self.assertIn("REFUSED", p.stderr)
-        p = self.cli("verify", "--task", fx.TASK_S, "--task-pack-env", "AQD_UNSET_FOR_TEST", *self.common)
+        p = self.cli("verify", "--task", fx.TASK_S, "--task-pack-file", self.pack_file(fx.TASK_S, "task"),
+                     *self.common)
+        self.assertEqual(p.returncode, 2)  # the live job's verify always needs the approval
+        self.assertEqual(p.stdout, "")
+        p = self.cli("verify", "--task", fx.TASK_S, "--task-pack-env", "AQD_UNSET_FOR_TEST", "--approval",
+                     self.approval, *self.common)
         self.assertEqual(p.returncode, 1)
         self.assertIn("empty", p.stderr)
+
+    def test_verify_never_opens_the_hidden_pack(self):
+        """GPT review round 1 of 02d8f35, finding 1, through the command line: a pinned 'hidden pack' that is not even
+        xz passes `verify` (only its SHA-256 and size are checked); `check`, offline, opens it and refuses."""
+        junk = b"not an xz stream, only pinned " * 4
+        with open(self.approval, encoding="utf-8") as fh:
+            approval = json.load(fh)
+        approval["task_delivery"]["tasks"][fx.TASK_S].update(hidden_pack_sha256=tp.sha256(junk),
+                                                              hidden_pack_bytes=len(junk))
+        path, junk_file = os.path.join(self.tmp, "junk-approval.json"), os.path.join(self.tmp, "junk.b64")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(approval, fh)
+        with open(junk_file, "wb") as fh:
+            fh.write(tp.b64(junk))
+        args = ["--task", fx.TASK_S, "--task-pack-file", self.pack_file(fx.TASK_S, "task"), "--hidden-pack-file",
+                junk_file, "--approval", path, *self.common]
+        p = self.cli("verify", *args)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("(not opened)", p.stdout)
+        p = self.cli("check", *args)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("not a readable xz", p.stderr)
 
     def test_messages_never_quote_member_names_or_content(self):
         with open(self.pack_file(fx.TASK_S, "hidden"), "rb") as fh:
@@ -774,7 +894,7 @@ class CommandLineTests(Fixture):
         bad = os.path.join(self.tmp, "bad.b64")
         with open(bad, "wb") as fh:
             fh.write(tp.b64(tp.pack_bytes(files)))
-        p = self.cli("verify", "--task", fx.TASK_S, "--task-pack-file", self.pack_file(fx.TASK_S, "task"),
+        p = self.cli("check", "--task", fx.TASK_S, "--task-pack-file", self.pack_file(fx.TASK_S, "task"),
                      "--hidden-pack-file", bad, *self.common)
         self.assertEqual(p.returncode, 1)
         for leak in ("SECRET-MARKER", "test_ops_hidden", "clamp"):
@@ -821,7 +941,7 @@ class CommandLineTests(Fixture):
         self.assertIn("no hidden pack", p.stderr)
 
     def test_verify_against_the_manifest_refuses_approval_pins(self):
-        p = self.cli("verify", "--task", fx.TASK_S, "--task-pack-file", self.pack_file(fx.TASK_S, "task"),
+        p = self.cli("check", "--task", fx.TASK_S, "--task-pack-file", self.pack_file(fx.TASK_S, "task"),
                      "--approval", self.approval, "--manifest", self.digests_path, "--draw", fx.DRAW)
         self.assertEqual(p.returncode, 1)
         self.assertIn("committed digest table", p.stderr)
@@ -896,7 +1016,7 @@ class CommittedDigestTableTests(unittest.TestCase):
         with self.assertRaises(tp.PackError) as ctx:
             tp.load_digests(bad)
         self.assertIn("not the committed one", str(ctx.exception))
-        p = fx.cli(["verify", "--task", "E5", "--task-pack-file", bad, "--digests", bad])
+        p = fx.cli(["check", "--task", "E5", "--task-pack-file", bad, "--digests", bad])
         self.assertEqual(p.returncode, 1)
         self.assertIn("not the committed one", p.stderr)
 
