@@ -130,10 +130,16 @@ INVENTORY_CREATED_UTC = "2026-11-30T00:00:00Z"
 LOCK_SETTLE_TRIES = 25
 LOCK_SETTLE_SECONDS = 0.2
 XZ_PRESET = 9 | lzma.PRESET_EXTREME
-# The decoder's memory limit (GPT review round 1 of 02d8f35, finding 2). XZ_PRESET fixes a 64 MiB dictionary, and every
-# one of the 56 real packs needs 67,175,064 bytes (64.06 MiB) to decode, measured; 72 MiB leaves about 12% margin and
-# refuses any stream that declares more (an xz stream may declare up to 1.5 GiB of dictionary).
-XZ_MEMLIMIT = 72 * 1024 * 1024
+# One LZMA2 filter with an explicit 2 MiB dictionary (= MAX_TAR_BYTES): the dictionary only holds data already seen, so
+# one larger than the whole input can never be used, and preset 9's default (64 MiB) only raises the memory a decoder
+# must accept. The preset still fixes every other encoder setting (match finder, nice length, depth), so the bytes stay
+# deterministic.
+XZ_DICT_SIZE = MAX_TAR_BYTES
+XZ_FILTERS = [{"id": lzma.FILTER_LZMA2, "preset": XZ_PRESET, "dict_size": XZ_DICT_SIZE}]
+# The decoder's memory limit (GPT review round 1 of 02d8f35, finding 2). A pack with XZ_FILTERS needs 2,163,352 bytes
+# (2.06 MiB) to decode, measured on all 56 real packs. 2.5 MiB admits every dictionary up to 2 MiB and refuses the next
+# size an xz header can declare (3 MiB, about 3.1 MiB to decode), and anything up to the format's 1.5 GiB.
+XZ_MEMLIMIT = 5 * 512 * 1024
 # Secrets and environments (owner decision 5: one GitHub environment per block). H4 finalises dispatch; these names
 # are the contract between the owner's secret commands and the job that reads them.
 TASK_SECRET = "AQD_TASK_PACK_B64"
@@ -204,7 +210,7 @@ def pack_bytes(files):
         raw = tar_bytes(files)
     except ValueError:
         raise PackError("a file name is too long for the pack format") from None
-    return lzma.compress(raw, format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64, preset=XZ_PRESET)
+    return lzma.compress(raw, format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64, filters=XZ_FILTERS)
 
 
 def b64(data):

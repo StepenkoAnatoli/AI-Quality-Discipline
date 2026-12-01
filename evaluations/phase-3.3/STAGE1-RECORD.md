@@ -666,7 +666,7 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 **A4.3 The packs** (`task_pack.py build`, on the orchestrator's machine, from one private package and the draw).
 - **Task pack:** `allowlist.json`, `tasks/<ID>/project/...` and `prompts/<V>.md` for the drawn variant `V`, plus `PACK.json` (task, variant, and the SHA-256 of the other prompt file: its hash, never its text).
 - **Hidden pack:** `hidden_tests/<ID>/hidden_tests/...` and `inventory/<ID>.json`, the layout `score-all.sh` expects, plus `PACK.json` (task, the task pack's SHA-256, and the SHA-256 of every package file neither pack carries: the rest of the oracle, `task.json`, `BUILD-NOTES.md`).
-- **Bytes:** xz of a USTAR tar of regular files only, sorted, mtime 0, mode 0644, uid and gid 0, no names, no directory entries. Reading requires the decoded tar to re-encode to the same bytes. The same package gives the same bytes: rebuilt twice here, and once with Python 3.12, all 56 packs were identical.
+- **Bytes:** xz (one LZMA2 filter, 2 MiB dictionary, preset 9 extreme; A4.10) of a USTAR tar of regular files only, sorted, mtime 0, mode 0644, uid and gid 0, no names, no directory entries. Reading requires the decoded tar to re-encode to the same bytes. The same package gives the same bytes: rebuilt twice with Python 3.13, and once each with 3.11 and 3.12, all 56 packs were identical.
 - **Out of band:** `<ID>.pins.json` records every member's SHA-256 and size. It names hidden files, so it stays private. The packs carry no per-file hashes of their own members: the approval pins the whole pack.
 - **Size:** the build refuses a pack above GitHub's 48 KB secret limit and reports whether it is within decision 6's 16 KB.
 
@@ -791,16 +791,18 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 
 **The 28 real packages** (offline, in a scratch directory outside both repositories; only IDs, hashes and sizes recorded):
 - **Built and verified:** all 28 task packs (each task's drawn variant) and all 28 hidden packs, against the private manifest v2 itself: 28 of 28. `check-digests` confirms the committed table is its projection.
-- **Cross-version:** Python 3.11 and 3.12 verify the packs built with 3.13, and a 3.12 rebuild is byte-identical.
+- **Cross-version:** Python 3.11 and 3.12 verify the packs built with 3.13, and rebuilds with 3.11 and 3.12 are byte-identical.
 - **Base64 sizes:**
 
   | Pack | Largest | Smallest |
   |---|---|---|
   | Task pack | 15,264 B (H1) | 6,160 B (E9) |
-  | Hidden pack | 13,416 B (H5) | 4,152 B (E12) |
+  | Hidden pack | 13,424 B (H5) | 4,156 B (E12) |
 
-  So every pack is within decision 6's 16 KB (16,384 B). The largest pair for one environment is 26,988 B (H1).
-- **The pack set:** SHA-256 over the sorted lines `ID task_pack_sha256 hidden_pack_sha256` is `51d7f50747666d9db29d5859203457b9a968484cc317f006f924268c57d38957`.
+  These are the sizes as rebuilt with the 2 MiB dictionary of A4.10. With the earlier 64 MiB dictionary, the task packs were the same size and the hidden packs between 8 B larger and 12 B smaller.
+
+  So every pack is within decision 6's 16 KB (16,384 B). The largest pair for one environment is 27,000 B (H1).
+- **The pack set:** SHA-256 over the sorted lines `ID task_pack_sha256 hidden_pack_sha256` is `7c659cf3cc7bca1aa66ff28cab965d96a77ec934062d925d8510053b64a3d555`, with the 2 MiB dictionary of A4.10. It was `51d7f507…8957` with the earlier 64 MiB dictionary. No pack hash had been pinned anywhere.
 - **Delivered and scored:** each of the 28 was delivered and run through `setup-host.sh`'s loop, decoded after a simulated lock, and scored through `score-all.sh`'s command with the local stand-in for Docker, on the private reference solution and on the pristine project.
   - **The reference:** every hidden and baseline check passed, as VALID evaluations.
   - **The pristine project:** failed at least one hidden check in every task.
@@ -877,12 +879,19 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
    - **Tests:** a pinned "hidden pack" that is not xz at all passes `verify` and `verify_before_runs`. `read_members` is spied on and never sees it until both gates have passed, through a refusal at the schedule gate and one at the lockdown; only then is it opened and refused. A hidden pack whose raw bytes differ from the pin is refused unopened. `check` opens and refuses the same junk. A well-formed but wrong hidden pack, pinned by a mistaken approval, is refused after the gates by its full verification.
    - **Removed as redundant:** the separate "approval required" checks in `verify_before_runs` and `deliver_hidden`, since `check_delivery` refuses a missing section. Also removed: a re-check of the pins after opening, which re-hashed bytes already checked. Breaking these on purpose made no test fail, because the remaining code already enforces them.
 2. **No memory limit on the xz decoder.**
-   - **The fix:** `XZ_MEMLIMIT` = 72 MiB.
-   - **Measured:** `XZ_PRESET` (9, extreme) fixes a 64 MiB dictionary. Python's liblzma does not shrink it for small inputs, so every one of the 56 real packs needs exactly 67,175,064 bytes (64.06 MiB) to decode. 72 MiB leaves about 12% margin. An xz stream can declare up to 1.5 GiB.
-   - **Unchanged:** only the reader changed, so the pack bytes are unchanged.
-   - **A smaller bound, not taken:** the builder could use a smaller dictionary, such as 1 MiB, since a tar is at most about 100 KB. That would allow a bound of a few MiB, but would change every pack's bytes and hashes. It is left for the owner to decide before the packs are pinned.
+   - **The builder's dictionary:** one LZMA2 filter with an explicit `dict_size` of 2 MiB (`XZ_DICT_SIZE` = `MAX_TAR_BYTES`); preset 9 extreme still fixes every other encoder setting, and the check type is CRC64.
+     - **Why 2 MiB:** the dictionary only holds data already seen, and a pack's tar is at most `MAX_TAR_BYTES` (2 MiB), so a larger dictionary can never be used. Preset 9's default of 64 MiB only raised the memory a decoder had to accept, to 67,175,064 bytes per pack.
+     - **No pack hash was pinned anywhere** (no approval exists yet), so the change was made now rather than left to the owner.
+   - **The limit:** `XZ_MEMLIMIT` = 2.5 MiB (2,621,440 bytes).
+     - **Measured:** every one of the 56 real packs needs exactly 2,163,352 bytes (2.06 MiB) to decode, so the limit leaves about 21% margin.
+     - **What it admits:** every dictionary up to 2 MiB. It refuses the next size an xz header can declare (3 MiB, about 3.1 MiB to decode), and everything up to the format's 1.5 GiB.
+   - **The packs, rebuilt:** byte-identical across two builds with Python 3.13 and one each with 3.11 and 3.12. The base64 sizes barely moved: task packs by 0 B, hidden packs by −8 to +12 B (A4.5 table). The pack-set digest changed, as expected (A4.5).
    - **The raw SHA-256 comes first:** wherever an approval pin is available, it is checked before decompression, for both packs, in `verify` (offline, when given an approval), `verify_before_runs` and `deliver_hidden`.
-   - **Tests:** an xz stream whose block header declares a 256 MiB dictionary, with its CRC fixed, is refused (`PackError`, exit 1, "more decoder memory than allowed"); and decompression is never reached when the raw pin differs.
+   - **Tests:**
+     - an xz stream whose block header declares a 256 MiB dictionary, with its CRC fixed, is refused (`PackError`, exit 1, "more decoder memory than allowed");
+     - so is a stream from the library's default preset (8 MiB dictionary);
+     - every pack the builder makes declares exactly a 2 MiB dictionary, so a regression to preset 9's 64 MiB is caught;
+     - decompression is never reached when the raw pin differs.
 3. **There was no automated test of a real lockdown.**
    - **The fix:** `live/realhost_lockdown_check.py`, opt-in. It is skipped unless `AQD_H5_REAL_LOCKDOWN=1` and root or passwordless sudo, and is not in CI. Its name does not match `test_*.py`, because the CI job that discovers `live/test_*.py` refuses any skip.
    - **What it does:**
@@ -899,7 +908,7 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 
      This is the evidence for the real lockdown; the unit tests and the rehearsal use the simulated host.
 
-**Tests now:** `live/test_task_pack.py` has 49 cases; the live suite has 338; the opt-in real-lockdown test is 1 more.
+**Tests now:** `live/test_task_pack.py` has 50 cases; the live suite has 339; the opt-in real-lockdown test is 1 more.
 - **Failing at `02d8f35`:**
   - `verify` accepting a pinned junk hidden pack fails there on its assertion: exit 1, "not a readable xz stream";
   - the raw-pin-first test fails there with "decompressed";
@@ -916,7 +925,7 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
     - the A4 set: 71 apply and are caught; 2 more were re-targeted at changed code and are caught; 6 target the superseded `passwd -S` gate;
     - the A4.9 set: 28 of 28 caught.
 - **The 28 real packages:**
-  - rebuilt byte-identical, so no hash or size in this section changed;
+  - rebuilt with the 2 MiB dictionary: new pack hashes and the new pack-set digest; sizes in A4.5;
   - `check` against the private manifest v2: 28 of 28;
   - `verify` in job mode, against an approval section built from their pins, in scratch: 28 of 28;
   - the deliver-and-score pass, repeated: 28 of 28, with the reference fully correct and the pristine project failing at least one hidden check in every task.

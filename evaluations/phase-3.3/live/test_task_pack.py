@@ -47,7 +47,7 @@ def raw_pack(entries, compress=True):
             info.uname = info.gname = ""
             tar.addfile(info, io.BytesIO(data) if info.type == tarfile.REGTYPE else None)
     raw = buf.getvalue()
-    return lzma.compress(raw, format=lzma.FORMAT_XZ) if compress else raw
+    return lzma.compress(raw, format=lzma.FORMAT_XZ, filters=tp.XZ_FILTERS) if compress else raw
 
 
 class Fixture(unittest.TestCase):
@@ -247,7 +247,7 @@ class VerifyRefusalTests(Fixture):
                         info = tarfile.TarInfo(name)
                         info.size, info.mtime, info.mode, info.uname, info.gname = len(data), 0, 0o644, "", ""
                         tar.addfile(info, io.BytesIO(data))
-                data = lzma.compress(buf.getvalue(), format=lzma.FORMAT_XZ)
+                data = lzma.compress(buf.getvalue(), format=lzma.FORMAT_XZ, filters=tp.XZ_FILTERS)
                 self.refused(lambda: tp.read_members(data), "canonical form")
                 path = os.path.join(self.tmp, f"long-{fmt}.b64")
                 with open(path, "wb") as fh:
@@ -273,17 +273,33 @@ class VerifyRefusalTests(Fixture):
                     "--draw", fx.DRAW], digests_sha256=self.digests_sha)
         self.assertEqual(p.returncode, 1, p.stderr)
         self.assertIn("decoder memory", p.stderr)
-        self.assertGreaterEqual(tp.XZ_MEMLIMIT, 67175064)  # the measured need of every real pack (64 MiB dictionary)
-        self.assertLessEqual(tp.XZ_MEMLIMIT, 80 * 1024 * 1024)
+        self.assertGreaterEqual(tp.XZ_MEMLIMIT, 2163352)  # the measured need of every real pack (2 MiB dictionary)
+        self.assertLess(tp.XZ_MEMLIMIT, 3 * 1024 * 1024)
+        # a stream from the library's default preset (8 MiB dictionary) is refused too
+        self.refused(lambda: tp.read_members(lzma.compress(tp.tar_bytes({"a": b"x"}), format=lzma.FORMAT_XZ)),
+                     "more decoder memory than allowed")
+
+    def test_the_builder_declares_a_dictionary_of_at_most_max_tar_bytes(self):
+        """A preset regression (preset 9 alone declares 64 MiB) is caught: every pack's LZMA2 filter declares at most
+        MAX_TAR_BYTES, and the packs decode within the limit."""
+        for data in self.build() + self.build(fx.TASK_D):
+            self.assertEqual(data[:6], b"\xfd7zXZ\0")
+            self.assertEqual((data[14], data[15]), (0x21, 0x01))  # LZMA2, one property byte
+            code = data[16]
+            dict_size = (2 | (code & 1)) << (code // 2 + 11)
+            self.assertLessEqual(dict_size, tp.MAX_TAR_BYTES)
+            self.assertEqual(dict_size, tp.XZ_DICT_SIZE)
+            tp.read_members(data)
 
     def test_stream_refusals(self):
         good = self.build()[0]
         self.refused(lambda: tp.read_members(good[:-10]), "")
         self.refused(lambda: tp.read_members(good + good), "trailing data")
         self.refused(lambda: tp.read_members(b"not an xz stream " * 4), "not a readable xz")
-        bomb = lzma.compress(b"\0" * (tp.MAX_TAR_BYTES + 10240), format=lzma.FORMAT_XZ)
+        bomb = lzma.compress(b"\0" * (tp.MAX_TAR_BYTES + 10240), format=lzma.FORMAT_XZ, filters=tp.XZ_FILTERS)
         self.refused(lambda: tp.read_members(bomb), "beyond its size limit")
-        self.refused(lambda: tp.read_members(lzma.compress(b"x" * 1024, format=lzma.FORMAT_XZ)), "")
+        not_tar = lzma.compress(b"x" * 1024, format=lzma.FORMAT_XZ, filters=tp.XZ_FILTERS)
+        self.refused(lambda: tp.read_members(not_tar), "")
         self.refused(lambda: tp.decode_b64("A" * (tp.MAX_B64_BYTES + 4)), "48 KB")
         many = [{"name": f"tasks/E5/project/f{i:04d}", "data": b""} for i in range(tp.MAX_MEMBERS + 1)]
         self.refused(lambda: tp.read_members(raw_pack(many)), "too many members")
