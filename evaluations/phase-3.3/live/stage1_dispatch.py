@@ -24,7 +24,8 @@ No model, no network, no credential: everything here reads files and prints; not
                                       [--outage-evidence F]
         The stage-wide gate of one dispatch: approval, block log, single use and no concurrent or earlier open block.
     stage1_dispatch.py classify --transcript F
-        A usage limit, rate limit or service outage that ended a session, from its stream-json transcript.
+        A usage limit, rate limit, outage-type error (external_outage, replaceable only with verified outage
+        evidence) or unknown error that ended a session, from its stream-json transcript; "none" otherwise.
     stage1_dispatch.py after-run --exit N --capture DIR --run-id R --task T --group G [--stop-file F]
         What the block runner does after one run: continue, cancel the block (D4) or stop the stage.
     stage1_dispatch.py merge --schedule FINAL --log F --store DIR [--store DIR ...] --out NEW_DIR
@@ -446,7 +447,10 @@ USAGE_PATTERNS = (re.compile(r"usage limit", re.I), re.compile(r"hit your (?:usa
                   re.compile(r"out of (?:extra )?usage", re.I))
 RATE_ERRORS = ("rate_limit", "rate_limit_error", "too_many_requests")
 OUTAGE_ERRORS = ("overloaded", "overloaded_error", "server_error", "api_error", "service_unavailable",
-                 "internal_server_error", "timeout")
+                 "internal_server_error")
+# A6.7 (the independent review of 977bf6e, finding 6): a timeout is no evidence of an outage; a session that ended on
+# one is an interruption (unknown_error), never replaceable.
+UNKNOWN_ERRORS = ("timeout",)
 
 
 def _retry_cause(error):
@@ -455,16 +459,21 @@ def _retry_cause(error):
         return "rate_limit"
     if error in OUTAGE_ERRORS:
         return "external_outage"
+    if error in UNKNOWN_ERRORS:
+        return "unknown_error"
     return None
 
 
 def classify_session(transcript):
     """usage_limit, rate_limit or external_outage (an outage-type error; whether it is a VERIFIED outage is
-    outage_evidence.verify's question, A6) when the transcript shows the session ENDED on one; otherwise None
-    (a clean end, a recovered retry, or an error this does not recognise)."""
+    outage_evidence.verify's question, A6) when the transcript shows the session ENDED on one, unknown_error when it
+    ended on a timeout or the transcript has a malformed line (A6.7: never read as clean or as an outage); otherwise
+    None (a clean end, a recovered retry, or an error this does not recognise)."""
     if not os.path.isfile(transcript):
         return None
-    events, _ = cc_adapter.read_events(transcript, allow_truncated_tail=True)
+    events, bad = cc_adapter.read_events(transcript, allow_truncated_tail=True)
+    if bad:
+        return "unknown_error"
     result = next((e for e in reversed(events) if e.get("type") == "result"), None)
     last_turn = max((i for i, e in enumerate(events) if e.get("type") == "assistant"), default=-1)
     trailing = [e.get("error") for i, e in enumerate(events)
@@ -491,7 +500,9 @@ def terminal_cli_error(transcript):
     turn limit: an error the CLI reported, whether or not classify_session recognises it as a limit."""
     if not os.path.isfile(transcript):
         return False
-    events, _ = cc_adapter.read_events(transcript, allow_truncated_tail=True)
+    events, bad = cc_adapter.read_events(transcript, allow_truncated_tail=True)
+    if bad:
+        return True  # A6.7: a transcript with a malformed line is never read as a clean end
     result = next((e for e in reversed(events) if e.get("type") == "result"), None)
     return isinstance(result, dict) and result.get("is_error") is True \
         and cc_adapter.result_outcome(result) != "max_turns"
@@ -666,7 +677,8 @@ def main(argv=None):
         s.add_argument(name, required=True)
     s.add_argument("--block-schedule", help="the dispatch's sealed block schedule, checked against the approval")
     s.add_argument("--outage-evidence", help="outage evidence records keyed by replaced block (A6)")
-    s = sub.add_parser("classify")
+    s = sub.add_parser("classify", help="the usage limit, rate limit, outage-type or unknown error that ended a "
+                                        "session (A6, A6.7)")
     s.add_argument("--transcript", required=True)
     s = sub.add_parser("after-run")
     s.add_argument("--exit", type=int, required=True)
