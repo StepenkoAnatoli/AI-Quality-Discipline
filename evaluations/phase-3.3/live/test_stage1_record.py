@@ -193,8 +193,12 @@ class Stage1RecordTests(unittest.TestCase):
         schedule.add_block_replacement(sched, b, "wrong code")
         tmp = tempfile.mkdtemp()
         self.addCleanup(lambda: __import__("shutil").rmtree(tmp))
+        path = os.path.join(tmp, "l")
+        stage1_dispatch.append_log(path, "opened", note=f"seed={sched['seed']}", utc="2026-12-01T10:00:00Z")
+        for step in (("started", b, None, None), ("completed", b, None, None)):
+            stage1_dispatch.append_log(path, *step, utc="2026-12-01T10:01:00Z")
         with self.assertRaisesRegex(stage1_dispatch.DispatchError, "only a block closed by an external_outage"):
-            ts.outage_log(os.path.join(tmp, "l"), sched, None, replaced=(b,))
+            stage1_dispatch.append_log(path, "replaced", b, None, "wrong code", utc="2026-12-01T10:02:00Z")
 
     def test_one_replacement_per_block(self):
         runs = pair("b1") + pair("b1r", replaces="b1") + pair("b1s", replaces="b1")

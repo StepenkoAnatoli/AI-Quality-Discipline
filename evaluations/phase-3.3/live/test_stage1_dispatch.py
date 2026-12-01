@@ -105,11 +105,18 @@ def ran(block):
     return [("started", block, None, None), ("completed", block, None, None)]
 
 
-def skipped(block, cause="external_outage"):
+def verdict(block, replaced=False):
+    """A6.8: the replacement verdict on a block closed by an external outage, due before the next dispatch."""
+    return ("replaced", block, None, "verified external outage") if replaced else \
+        ("not_replaced", block, "not_eligible", None)
+
+
+def skipped(block, cause="external_outage", replaced=False):
     """A6.7: a block logged not_started raises the stage STOP with its cause on the very next line; the review (for a
-    resource constraint, the cool-down) then clears it."""
+    resource constraint, the cool-down) then clears it. A6.8: after an external outage, its verdict comes first."""
     note = COOL if cause in schedule.RESOURCE_CAUSES else "review in git"
-    return [("not_started", block, cause, None), ("stop", None, cause, None), ("stop_cleared", None, None, note)]
+    return [("not_started", block, cause, None), ("stop", None, cause, None)] \
+        + ([verdict(block, replaced)] if cause == "external_outage" else []) + [("stop_cleared", None, None, note)]
 
 
 def sealed_sequence(sched):
@@ -286,14 +293,14 @@ class BlockLogTests(Base):
         first_r = seq[16]
         steps = self.in_order({
             self.paired: [("started", self.paired, None, None), ("stop", None, "external_outage", None),
-                          ("cancelled", self.paired, "external_outage", None), ("stop_cleared", None, None, "review in git")],
-            self.calib: skipped(self.calib),
+                          ("cancelled", self.paired, "external_outage", None), verdict(self.paired, replaced=True),
+                          ("stop_cleared", None, None, "review in git")],
+            self.calib: skipped(self.calib, replaced=True),
             last: [("started", last, None, None), ("stop", None, "sandbox_failure", None),
                    ("cancelled", last, "sandbox_failure", None), ("stop_cleared", None, None, "review in git")],
             stopped: [("started", stopped, None, None), ("stop", None, "operator", None),
                       ("stopped", stopped, "stop", None), ("stop_cleared", None, None, "review in git")],
-            first_r: [("replaced", self.paired, None, "usage limit"), ("replaced", self.calib, None, "outage")]
-            + ran(first_r)}) + [("stop", None, "operator", None)]
+            first_r: ran(first_r)}) + [("stop", None, "operator", None)]
         data = write_log(self.path("log"), self.sched, steps)
         log = schedule.parse_block_log(data)
         self.assertEqual((log["stop"], log["open"], len(log["entries"])), ("operator", None, len(steps) + 1))
@@ -437,8 +444,7 @@ class BlockLogTests(Base):
         stray = schedule.parse_block_log(write_log(self.path("b"), self.sched, skipped("B17")))
         with self.assertRaisesRegex(schedule.BlockLogError, "does not have"):
             schedule.check_block_log_against(stray, self.sched)
-        repl = schedule.parse_block_log(write_log(self.path("c"), self.sched, skipped(self.paired)
-                                                  + [("replaced", self.paired, None, "x")]))
+        repl = schedule.parse_block_log(write_log(self.path("c"), self.sched, skipped(self.paired, replaced=True)))
         with self.assertRaisesRegex(schedule.BlockLogError, "no replacement block"):
             schedule.check_block_log_against(repl, self.sched)
         with self.assertRaisesRegex(schedule.BlockLogError, "Stage 1 schedule only"):
@@ -490,6 +496,10 @@ class BlockLogTests(Base):
         # A6.7: until its STOP line is there, the block is not resolved.
         self.assertEqual(run("block-events", "--log", log, "--schedule", sched_path, "--out", out).returncode, 1)
         self.assertEqual(run("log", "--log", log, "--event", "stop", "--cause", "external_outage").returncode, 0)
+        # A6.8: nor until its replacement verdict is there.
+        self.assertEqual(run("block-events", "--log", log, "--schedule", sched_path, "--out", out).returncode, 1)
+        self.assertEqual(run("log", "--log", log, "--event", "not_replaced", "--block", self.order[-1], "--cause",
+                             "not_eligible").returncode, 0)
         proc = run("block-events", "--log", log, "--schedule", sched_path, "--out", out)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         with open(out, encoding="utf-8") as h:
@@ -617,18 +627,22 @@ class PerBlockStoreBase(Base):
         self.stores = {}
         never = {self.blocks[self.paired][1]["run_id"]}
         self.dropped = None
+        seq = sealed_sequence(self.sched)
         for block in ts.blocks_of(self.sched):
             if block == self.calib:  # an outage kept it from starting, and it is never replaced: no dispatch
                 continue
-            sub = schedule.make_block_schedule(self.sched if block.endswith("-R") else self.first_version(), block)
+            # A6.8: the paired block's verdict (replaced) is logged right after it closes, and replace-block extends
+            # the schedule before the next dispatch: every later dispatch is cut from the extended schedule.
+            later = seq.index(block) > seq.index(self.paired)
+            sub = schedule.make_block_schedule(self.sched if later else self.first_version(), block)
             self.stores[block] = ts.Stage1Store(self.tmp, f"store-{block}", sub, self.scores, skip=never)
         # The final log, in the sealed order; each dispatch's own log (STORE/sealed/block-log.jsonl) is the final log
         # as it stood when that dispatch closed its block, as the job writes it (A5.3, A5.11).
         special = {self.paired: [("started", self.paired, None, None), ("stop", None, "external_outage", None),
-                          ("cancelled", self.paired, "external_outage", None), ("stop_cleared", None, None, "review in git")],
-                   self.calib: [("not_started", self.calib, "external_outage", None),
-                                ("stop", None, "external_outage", None), ("stop_cleared", None, None, "review in git")],
-                   self.paired + "-R": [("replaced", self.paired, None, "usage limit")] + ran(self.paired + "-R")}
+                                 ("cancelled", self.paired, "external_outage", None)],
+                   self.calib: skipped(self.calib)}
+        # After the dispatch's own job: the verdict (A6.8) and the review that clears the STOP.
+        after = {self.paired: [verdict(self.paired, replaced=True), ("stop_cleared", None, None, "review in git")]}
         path = self.path("block-log.jsonl")
         d.append_log(path, "opened", note=f"seed={self.sched['seed']}", utc=UTC)
         self.snapshots, utc = {}, UTC
@@ -637,6 +651,8 @@ class PerBlockStoreBase(Base):
                 d.append_log(path, event, block, cause, note, utc=utc)
             with open(path, "rb") as h:
                 self.snapshots[b] = h.read()
+            for (event, block, cause, note), utc in log_times(after.get(b, []), utc):
+                d.append_log(path, event, block, cause, note, utc=utc)
             if b in self.stores:
                 self.give_log(self.stores[b], b)
         with open(path, "rb") as h:
@@ -1112,19 +1128,28 @@ class DispatchGateTests(Base):
         self.assertEqual(self.gate(self.second, log, deps), [])
 
     def test_a_replacement_block_has_its_own_environment_and_waits_for_replaced(self):
+        plain, plain_approval = copy.deepcopy(self.sched), self.approval
         schedule.add_block_replacement(self.sched, self.first, "usage limit")
         approval = filled(d.build_approval(self.sched, pins(), fake_delivery()))
         repl = self.first + "-R"
         deps = [deployment(self.env(b), i) for i, b in enumerate(self.order, start=1)] + [deployment(self.env(repl), 99)]
-        steps = [("started", self.first, None, None), ("stop", None, "external_outage", None),
-                 ("cancelled", self.first, "external_outage", None), ("stop_cleared", None, None, "review in git")]
+        closed = [("started", self.first, None, None), ("stop", None, "external_outage", None),
+                  ("cancelled", self.first, "external_outage", None)]
+        rest = []
         for b in self.order[1:]:
-            steps += ran(b)  # a replacement comes after every original block (A3.2)
-        log = write_log(self.path("l1"), self.sched, steps)
-        evidence = {self.first: a6_fixtures.for_attempt(schedule.parse_block_log(log), self.first,
-                                                        run_id=self.blocks[self.first][0]["run_id"])}
+            rest += ran(b)  # a replacement comes after every original block (A3.2)
+        evidence = {self.first: a6_fixtures.for_attempt(schedule.parse_block_log(
+            write_log(self.path("l0"), self.sched, closed)), self.first, run_id=self.blocks[self.first][0]["run_id"])}
+        # A6.8: until the closed block's verdict is logged, nothing more is dispatched.
+        reasons = self.gate(self.order[1], write_log(self.path("l0b"), self.sched, closed), deps,
+                            approval=plain_approval, sched=plain, evidence=evidence)
+        self.assertTrue(any("no replacement verdict" in r for r in reasons))
+        # A verdict that disagrees with the evidence (not_replaced for an eligible block) is refused.
+        log = write_log(self.path("l1"), self.sched, closed + [verdict(self.first), ("stop_cleared", None, None, "r")]
+                        + rest)
         self.assertTrue(self.gate(repl, log, deps, approval=approval, evidence=evidence))
-        log = write_log(self.path("l2"), self.sched, steps + [("replaced", self.first, None, "verified outage")])
+        log = write_log(self.path("l2"), self.sched, closed + [verdict(self.first, replaced=True),
+                                                               ("stop_cleared", None, None, "r")] + rest)
         self.assertEqual(self.gate(repl, log, deps, approval=approval, evidence=evidence), [])
         self.assertTrue(self.gate(repl, log, deps, approval=approval))  # A6: no evidence, no replacement
         self.assertTrue(self.gate(self.first, log, deps, approval=approval, evidence=evidence))  # never again
@@ -1457,8 +1482,7 @@ class ReviewOf835fc62Tests(Base):
         approval = filled(d.build_approval(sched, pins(), fake_delivery()))
         steps = []
         for blk in self.order:
-            steps += skipped(blk) if blk in (a, b) else ran(blk)
-        steps += [("replaced", b, None, "x"), ("replaced", a, None, "y")]
+            steps += skipped(blk, replaced=True) if blk in (a, b) else ran(blk)
         log = write_log(self.path("l"), sched, steps)
         originals = [x for x in self.order if x not in (a, b)]
         parsed = schedule.parse_block_log(log)  # A6: verified GitHub outages, bound to each block's attempt

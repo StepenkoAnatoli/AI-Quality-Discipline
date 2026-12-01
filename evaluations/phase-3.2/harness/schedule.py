@@ -585,18 +585,15 @@ def replaced_blocks(schedule):
 
 def replace_block_verified(schedule, block, reason, log, evidence):
     """What `replace-block` runs (A6): the block log (parsed) must show `block` closed by an external outage, and the
-    outage evidence must verify it (outage_evidence.verify); then add_block_replacement. Eligibility is derived here,
-    never supplied: a reason, an operator's note or a cleared STOP grants nothing."""
+    outage evidence must verify it (eligibility_problem); then add_block_replacement. Eligibility is derived here,
+    never supplied: a reason, an operator's note or a cleared STOP grants nothing. A6.8: it follows the log's
+    `replaced` verdict, before the next dispatch; every reader then requires the schedule and the log to agree."""
     if not isinstance(log, dict) or log.get("seed") != schedule.get("seed"):
         raise ValueError("the block log is not this schedule's")
     state, _ = log["state"].get(block, (None, None))
     if state not in ("cancelled", "not_started"):
         raise ValueError(f"block {block} is {state or 'not closed'} in the block log: not replaceable")
-    try:
-        outage_evidence.verify(evidence, block, block_attempt(log, block))
-    except outage_evidence.EvidenceError as exc:
-        raise ValueError(f"block {block} is not replacement-eligible: {exc}") from None
-    problem = evidence_run_problem(evidence, block, schedule)
+    problem = eligibility_problem(log, {block: evidence}, block, schedule)
     if problem:
         raise ValueError(f"block {block} is not replacement-eligible: {problem}")
     return add_block_replacement(schedule, block, reason)
@@ -657,7 +654,11 @@ STAGE1_BLOCK_KEYS = ("schema_version", "kind", "block", "design", "env_for_group
 _ANY_BLOCK = re.compile(r"B[0-9]{2}(-R)?")
 BLOCK_LOG_NAME = "block-log.jsonl"  # next to the sealed schedule: $AQD_SEALED/block-log.jsonl
 BLOCK_LOG_KEYS = ("seq", "prev_sha256", "utc", "event", "block", "cause", "note")
-BLOCK_EVENTS = ("started", "completed", "cancelled", "stopped", "not_started", "replaced")
+BLOCK_EVENTS = ("started", "completed", "cancelled", "stopped", "not_started", "replaced", "not_replaced")
+# A6.8 (owner decision "Automatic (Recommended)"): every block closed by an external outage gets a replacement verdict
+# before the next dispatch: `replaced`, or `not_replaced` with one of these reason codes. Nobody chooses it: the code
+# recomputes it from the outage evidence and the log (check_replacement_verdicts) and refuses a log that disagrees.
+VERDICT_REASONS = ("not_eligible", "cap_reached")
 STAGE_EVENTS = ("opened", "stop", "stop_cleared")
 # The block causes (STAGE1-RECORD.md section 12, amendment A6; owner decisions of 2026-12-01). Each cancels the whole
 # block attempt (D4: block atomicity is unchanged); = stage1_record.BLOCK_INFRA_CAUSES (a test pins the equality).
@@ -774,7 +775,7 @@ def _log_entry_problem(entry, seq, prev):
     # STOP; final_block_states). An explicit entry could take blocks out of the order (GPT round 1 of 02c8ac8, 1).
     allowed = {"cancelled": BLOCK_CANCEL_CAUSES,
                "not_started": tuple(c for c in BLOCK_CANCEL_CAUSES if c != "sandbox_failure"),
-               "stopped": ("stop",), "stop": STOP_CAUSES}.get(event, (None,))
+               "stopped": ("stop",), "stop": STOP_CAUSES, "not_replaced": VERDICT_REASONS}.get(event, (None,))
     if cause not in allowed:
         return f"cause {cause!r} is not allowed for {event}"
     if event in ("replaced", "stop_cleared") and note is None:
@@ -796,13 +797,16 @@ def parse_block_log(data):
     not_started (a block cause other than sandbox_failure, never while a STOP holds) and the very next entry is the
     `stop` with that cause. Only an original block closed by an external_outage is replaced, at most twice per stage.
     A STOP is set by `stop` and lifted only by `stop_cleared` with a note; a resource STOP's note gives a cool-down
-    that ends after the STOP, and the clearing is logged no earlier than its end. The entries' times never go back."""
+    that ends after the STOP, and the clearing is logged no earlier than its end. The entries' times never go back.
+    A6.8 (owner decision "Automatic"): a block closed by an external_outage gets its replacement verdict before the
+    next dispatch, `replaced` or `not_replaced` (not_eligible, or cap_reached once the stage has its 2); which one is
+    recomputed from the outage evidence by check_replacement_verdicts wherever the evidence is read."""
     if not isinstance(data, (bytes, bytearray)) or not data:
         raise BlockLogError("the block log is empty (it opens with an `opened` entry)")
     if not data.endswith(b"\n"):
         raise BlockLogError("the block log does not end with a newline (a truncated or altered last line)")
     out = {"entries": [], "seed": None, "state": {}, "replaced": {}, "stop": None, "stop_utc": None, "open": None,
-           "pending": None, "stop_cut": {}}
+           "pending": None, "stop_cut": {}, "due": None}
     offset = 0
     for seq, raw in enumerate(data[:-1].split(b"\n"), start=1):
         line = raw + b"\n"
@@ -875,6 +879,11 @@ def _replay(out, entry, seq):
         # as "no STOP" (the review of 835fc62, 1). A6.7 (finding 3): with the STOP's own cause, so a limit is never
         # relabelled as an outage, nor an operator STOP's block as a limit cleared without its cool-down.
         return f"block {block}: a cancellation ({cause}) needs the stage STOP with that cause logged before it"
+    if event in ("started", "not_started") and out["due"] is not None:
+        # A6.8: the verdict on a block closed by an external outage comes before the next dispatch, so the verdicts
+        # follow the blocks' closing order and no eligible block waits for a later one.
+        return (f"block {out['due']} was closed by an external outage and has no replacement verdict yet (`replaced` "
+                "or `not_replaced`): it is logged before the next dispatch")
     if event == "started":
         if state is not None:
             return f"block {block} was already {state}: a block attempt starts once (no replay)"
@@ -910,22 +919,28 @@ def _replay(out, entry, seq):
         if block.endswith(REPLACEMENT_SUFFIX) and block[:-len(REPLACEMENT_SUFFIX)] not in out["replaced"]:
             return f"replacement block {block} exists only after `replaced {block[:-len(REPLACEMENT_SUFFIX)]}`"
         out["pending"] = (block, cause)
-    elif event == "replaced":
-        if block.endswith(REPLACEMENT_SUFFIX):
-            return f"block {block} is a replacement; a replacement is never itself replaced"
-        if block in out["replaced"]:
-            return f"block {block} already has its one replacement"
-        if out["state"].get(block) not in (("cancelled", OUTAGE_CAUSE), ("not_started", OUTAGE_CAUSE)):
+    elif event in ("replaced", "not_replaced"):
+        if block != out["due"]:
             # A6 ("Adopt consensus"): only an external outage is ever replaceable, and only once the outage evidence
             # verifies (final_block_states, replace_block_verified, the resolver, analyze.py, the gate). A usage or
-            # rate limit, an interruption, a sandbox failure, a STOP cut or wrong code never is.
+            # rate limit, an interruption, a sandbox failure, a STOP cut or wrong code never is. A6.8: the verdict
+            # is the one due, once, before the next dispatch.
             return (f"block {block} is {state or 'not started'}"
                     f"{' (' + str(out['state'][block][1]) + ')' if state else ''}: only a block closed by an "
-                    "external_outage is replaced, and only with verified outage evidence")
-        if len(out["replaced"]) >= MAX_REPLACEMENTS:
+                    "external_outage is replaced, and only as its verdict, due before the next dispatch")
+        if event == "replaced" and block.endswith(REPLACEMENT_SUFFIX):
+            return f"block {block} is a replacement; a replacement is never itself replaced"
+        full = len(out["replaced"]) >= MAX_REPLACEMENTS
+        if event == "replaced" and full:
             return f"the stage already has its {MAX_REPLACEMENTS} replacements (owner decision: 2 per stage)"
-        out["replaced"][block] = entry["note"]
+        if cause == "cap_reached" and not full:
+            return f"block {block}: cap_reached, but the stage has {len(out['replaced'])} of its replacements"
+        if event == "replaced":
+            out["replaced"][block] = entry["note"]
+        out["due"] = None
         return None
+    if cause == OUTAGE_CAUSE:  # a cancelled or not_started entry
+        out["due"] = block  # A6.8: its replacement verdict is due before the next dispatch
     out["state"][block] = (event, cause)
     return None
 
@@ -951,7 +966,7 @@ def blocks_held_back(log, blocks):
     if log is None:
         return set()
     held = {b for b in blocks if log["state"].get(b, (None,))[0] in CLOSED_STATES}
-    if log["stop"] is not None or log["pending"] is not None:
+    if log["stop"] is not None or log["pending"] is not None or log["due"] is not None:
         held |= {b for b in blocks if b not in log["state"]}
     return held
 
@@ -1071,19 +1086,42 @@ def evidence_run_problem(record, block, schedule):
     return None
 
 
-def verify_replacements(log, evidence, schedule=None):
-    """Raise BlockLogError unless every block the log replaced is replacement-eligible: closed by an external outage
-    and verified by its outage evidence record (evidence: {block: record}), whose cited run is one of the block's
-    when the schedule is given. A6."""
+def eligibility_problem(log, evidence, block, schedule=None):
+    """None when `block` is replacement-eligible: closed by an external outage in the log, its outage evidence record
+    (evidence: {block: record}) verifying against its attempt there, and its cited run one of the block's (when the
+    schedule is given). Otherwise the reason. No record (no matching incident) is never eligible."""
+    try:
+        outage_evidence.verify(evidence.get(block), block, block_attempt(log, block))
+    except outage_evidence.EvidenceError as exc:
+        return str(exc)
+    return evidence_run_problem(evidence[block], block, schedule) if schedule is not None else None
+
+
+def check_replacement_verdicts(log, evidence, schedule=None):
+    """Raise BlockLogError unless every replacement verdict in the log is the one the code computes (A6.8, owner
+    decision "Automatic"): in the log's order (the blocks' closing order), a block closed by an external outage is
+    `replaced` when it is replacement-eligible (eligibility_problem) and the stage has fewer than MAX_REPLACEMENTS,
+    `not_replaced cap_reached` when it is eligible and the cap is reached, and `not_replaced not_eligible` otherwise.
+    Absent evidence only ever gives not_replaced. A6: a replaced block's evidence verifies."""
     evidence = evidence if isinstance(evidence, dict) else {}
-    for block in sorted(log["replaced"]):
-        try:
-            outage_evidence.verify(evidence.get(block), block, block_attempt(log, block))
-        except outage_evidence.EvidenceError as exc:
-            raise BlockLogError(f"block {block} was replaced but is not replacement-eligible: {exc}") from None
-        problem = evidence_run_problem(evidence[block], block, schedule) if schedule is not None else None
-        if problem:
-            raise BlockLogError(f"block {block} was replaced but is not replacement-eligible: {problem}")
+    replaced = 0
+    for entry in log["entries"]:
+        if entry["event"] not in ("replaced", "not_replaced"):
+            continue
+        block = entry["block"]
+        problem = eligibility_problem(log, evidence, block, schedule)
+        if problem is None:
+            expected = ("replaced", None) if replaced < MAX_REPLACEMENTS else ("not_replaced", "cap_reached")
+        else:
+            expected = ("not_replaced", "not_eligible")
+        actual = (entry["event"], entry["cause"])
+        if actual != expected:
+            if entry["event"] == "replaced":
+                raise BlockLogError(f"block {block} was replaced but is not replacement-eligible: {problem}")
+            raise BlockLogError(f"block {block}'s verdict is {' '.join(filter(None, actual))}, but the outage evidence "
+                                f"and the log give {' '.join(filter(None, expected))} (the verdict is computed, never "
+                                "chosen)")
+        replaced += entry["event"] == "replaced"
 
 
 def final_block_states(log, schedule, evidence=None):
@@ -1093,12 +1131,15 @@ def final_block_states(log, schedule, evidence=None):
     (it must be logged not_started); a replacement whose outage evidence does not verify (A6). With a STOP in force,
     a block with no entry was kept from starting by it."""
     check_block_log_against(log, schedule)
-    verify_replacements(log, evidence, schedule)
+    check_replacement_verdicts(log, evidence, schedule)
     if log["open"] is not None:
         raise BlockLogError(f"block {log['open']} is still open: the stage is not finished")
     if log["pending"] is not None:
         raise BlockLogError(f"block {log['pending'][0]} was logged not_started, but its STOP line is missing: the "
                             "stage is not finished")
+    if log["due"] is not None:
+        raise BlockLogError(f"block {log['due']} was closed by an external outage, but its replacement verdict is "
+                            "missing: the stage is not finished")
     out = {}
     for run in sorted(schedule["runs"], key=lambda r: r["order"]):
         block = run["block"]

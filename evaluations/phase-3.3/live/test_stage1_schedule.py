@@ -63,10 +63,11 @@ def forged_schedules():
 def outage_log(path, sched, cut, cause="external_outage", lost=None, replaced=(), tail=(), fail=None):
     """A6: a block log in the sealed order where `cut` was cancelled by `cause` under its STOP, `lost` (if any) was
     kept from starting by an external outage (its not_started entry followed by its STOP, A6.7), the blocks in
-    `replaced` were then replaced, the blocks in `fail` ({block: cause}) were cancelled by that cause under their
-    STOP, and every other block completed; `tail` steps follow. Each entry is a minute after the one before, and a
-    resource STOP clears with a cool-down that ends 30 minutes later (A6.7: the log's times never go back). Returns
-    the bytes."""
+    `fail` ({block: cause}) were cancelled by that cause under their STOP, and every other block completed; `tail`
+    steps follow. A6.8: a block closed by an external outage gets its replacement verdict right after its STOP:
+    `replaced` for the blocks in `replaced`, otherwise `not_replaced` (cap_reached once the stage has 2, else
+    not_eligible). Each entry is a minute after the one before, and a resource STOP clears with a cool-down that ends
+    30 minutes later (A6.7: the log's times never go back). Returns the bytes."""
     clock = [datetime.datetime(2026, 12, 1, 10, 0, 0)]
 
     def tick(minutes=1):
@@ -80,17 +81,20 @@ def outage_log(path, sched, cut, cause="external_outage", lost=None, replaced=()
     fail = dict(fail or {})
     if cut is not None:
         fail[cut] = cause
-    stop = [None]
+    stop, done = [None], []
+
+    def verdict(b):
+        if b in replaced:
+            done.append(b)
+            return [("replaced", b, None, "verified external outage")]
+        return [("not_replaced", b, "cap_reached" if len(done) >= 2 else "not_eligible", None)]
     for b in originals + repls:
-        if b == repls[0] if repls else False:
-            for orig in replaced:
-                stage1_dispatch.append_log(path, "replaced", orig, None, "verified external outage", utc=tick())
         if b in fail:
-            steps = [("started", b, None, None), ("stop", None, fail[b], None), ("cancelled", b, fail[b], None),
-                     ("stop_cleared", None, None, None)]
+            steps = [("started", b, None, None), ("stop", None, fail[b], None), ("cancelled", b, fail[b], None)]
+            steps += (verdict(b) if fail[b] == "external_outage" else []) + [("stop_cleared", None, None, None)]
         elif b == lost:
-            steps = [("not_started", b, "external_outage", None), ("stop", None, "external_outage", None),
-                     ("stop_cleared", None, None, None)]
+            steps = [("not_started", b, "external_outage", None), ("stop", None, "external_outage", None)]
+            steps += verdict(b) + [("stop_cleared", None, None, None)]
         else:
             steps = [("started", b, None, None), ("completed", b, None, None)]
         for event, block, c, n in steps + (list(tail) if b == (originals + repls)[-1] else []):

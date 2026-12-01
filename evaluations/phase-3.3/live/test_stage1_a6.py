@@ -42,9 +42,11 @@ class Base(unittest.TestCase):
     def log(self, steps, sched=None, name=None):
         return td.write_log(self.path(name or f"log-{len(os.listdir(self.tmp))}"), sched or self.sched, steps)
 
-    def cut(self, block, cause, note=COOL):
-        return [("started", block, None, None), ("stop", None, cause, None), ("cancelled", block, cause, None),
-                ("stop_cleared", None, None, note)]
+    def cut(self, block, cause, note=COOL, replaced=False):
+        """A block cancelled by `cause` under its STOP; A6.8: after an external outage, its verdict first."""
+        return [("started", block, None, None), ("stop", None, cause, None), ("cancelled", block, cause, None)] \
+            + ([td.verdict(block, replaced)] if cause == "external_outage" else []) \
+            + [("stop_cleared", None, None, note)]
 
 
 class TaxonomyTests(Base):
@@ -205,13 +207,13 @@ class EligibilityTests(Base):
             with self.subTest(case=name):
                 with self.assertRaisesRegex(d.DispatchError, "only a block closed by an external_outage is replaced"):
                     self.log(closing + rest + [("replaced", b1, None, "x")])
-        self.log(self.cut(b1, "external_outage") + rest + [("replaced", b1, None, "verified outage")])
+        self.log(self.cut(b1, "external_outage", replaced=True) + rest)
 
     def test_eligibility_is_verified_wherever_a_replacement_is_read(self):
         b1 = self.order[0]
         sched = copy.deepcopy(self.sched)
         cited = next(r for r in self.blocks[b1] if r["group"] == "control")
-        log_steps = self.cut(b1, "external_outage") + [e for b in self.order[1:] for e in td.ran(b)]
+        log_steps = self.cut(b1, "external_outage", replaced=True) + [e for b in self.order[1:] for e in td.ran(b)]
         log = schedule.parse_block_log(self.log(log_steps, name="before"))
         ev = {b1: fx.for_attempt(log, b1, run_id=cited["run_id"])}
         # replace-block: derived from the log and the evidence, never supplied.
@@ -230,8 +232,7 @@ class EligibilityTests(Base):
         with self.assertRaisesRegex(ValueError, "completed in the block log: not replaceable"):
             schedule.replace_block_verified(copy.deepcopy(sched), self.order[1], "x", log, ev[b1])
         schedule.replace_block_verified(sched, b1, "verified outage", log, ev[b1])
-        final = schedule.parse_block_log(self.log(log_steps + [("replaced", b1, None, "verified outage")]
-                                                  + td.ran(b1 + "-R"), sched=sched, name="final"))
+        final = schedule.parse_block_log(self.log(log_steps + td.ran(b1 + "-R"), sched=sched, name="final"))
         # The final states (analyze.py and the resolver's block events), and the gate.
         for evidence, ok in ((None, False), ({b1: fx.for_attempt(log, b1, run_id="r-0000000000")}, False),
                              (ev, True)):
@@ -299,12 +300,10 @@ class CapTests(Base):
             two = copy.deepcopy(self.sched)
             for b in targets:
                 schedule.add_block_replacement(two, b, "x")
-        steps = []
-        for b in targets:
-            steps += self.cut(b, "external_outage")
-        steps += [e for b in self.order[3:] for e in td.ran(b)]
+        steps = self.cut(targets[0], "external_outage", replaced=True) \
+            + self.cut(targets[1], "external_outage", replaced=True)
         with self.assertRaisesRegex(d.DispatchError, "already has its 2 replacements"):
-            self.log(steps + [("replaced", b, None, "x") for b in targets])
+            self.log(steps + self.cut(targets[2], "external_outage", replaced=True))
         events = {b: {"state": "completed"} for b in ts.blocks_of(s)}
         events.update({b: {"state": "cancelled", "cause": "external_outage"} for b in targets})
         ev = {b: fx.evidence(b, run_id=self.blocks[b][0]["run_id"]) for b in targets}  # the cap is checked first

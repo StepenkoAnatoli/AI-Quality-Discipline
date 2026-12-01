@@ -383,12 +383,15 @@ def check_dispatch(block, approval, sched, log_at_approval, log_now, deployments
         schedule.check_block_log_against(log, sched)
         # A6: every replacement in the log (and so in the approved schedule) must be eligible: closed by an external
         # outage whose evidence (outage_evidence: {block: record}, committed with the log) verifies.
-        schedule.verify_replacements(log, outage_evidence, sched)
+        schedule.check_replacement_verdicts(log, outage_evidence, sched)
     except (schedule.BlockLogError, DispatchError) as exc:
         return [f"block log: {exc}"]
     reasons = []
     if log["stop"] is not None:
         reasons.append(f"a STOP ({log['stop']}) is in force in the block log: it holds every later block")
+    if log["due"] is not None:
+        # A6.8: the replacement verdict on a block closed by an external outage comes before the next dispatch.
+        reasons.append(f"block {log['due']} was closed by an external outage and has no replacement verdict yet")
     if log["pending"] is not None:
         # A6.7 (finding 4): a not_started entry is followed at once by its STOP; until that line is there the block
         # is not resolved, and nothing else is dispatched.
@@ -624,7 +627,7 @@ def merge(final_bytes, log_bytes, stores, out, outage_evidence=None):
     if missing:
         raise DispatchError(f"blocks dispatched without a store: {missing[:3]}")
     try:
-        schedule.verify_replacements(log, outage_evidence, sched)
+        schedule.check_replacement_verdicts(log, outage_evidence, sched)
     except schedule.BlockLogError as exc:
         raise DispatchError(f"block log: {exc}") from None
     for block in sorted(log["replaced"]):
