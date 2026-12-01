@@ -465,7 +465,15 @@ def classify_session(transcript):
     """usage_limit, rate_limit or external_outage (an outage-type error; whether it is a VERIFIED outage is
     outage_evidence.verify's question, A6) when the transcript shows the session ENDED on one, unknown_error when it
     ended on a timeout or the transcript has a malformed line (A6.7: never read as clean or as an outage); otherwise
-    None (a clean end, a recovered retry, or an error this does not recognise)."""
+    None (a clean end, a recovered retry, or an error this does not recognise).
+
+    A6.9 (B1, the independent review of 6932857):
+      * a session with NO result event was killed (the launcher's 2700 s timeout) and never ended by itself: with
+        trailing retries it is `timeout`, an interruption the owner's policy never replaces, whatever the retries
+        were (cc_adapter records the run invalid, "timed out while retrying provider errors", which
+        stage1_record.run_cause classes run_invalid); without them it is a valid timeout outcome (None);
+      * a resource constraint decides over an outage: any usage-limit or rate-limit retry after the last turn, or
+        such a result text, makes the session a resource constraint, never an external_outage, whatever came last."""
     if not os.path.isfile(transcript):
         return None
     events, bad = cc_adapter.read_events(transcript, allow_truncated_tail=True)
@@ -473,15 +481,17 @@ def classify_session(transcript):
         return "unknown_error"
     result = next((e for e in reversed(events) if e.get("type") == "result"), None)
     last_turn = max((i for i, e in enumerate(events) if e.get("type") == "assistant"), default=-1)
-    trailing = [e.get("error") for i, e in enumerate(events)
+    trailing = [str(e.get("error")) for i, e in enumerate(events)
                 if i > last_turn and e.get("type") == "system" and e.get("subtype") == "api_retry"]
     text = result.get("result") if isinstance(result, dict) and isinstance(result.get("result"), str) else ""
     if result is not None and (result.get("is_error") is not True or cc_adapter.result_outcome(result) is not None):
         return None  # a clean end, a turn limit, or a result the CLI did not mark as an error
-    if any(p.search(text) for p in USAGE_PATTERNS):
+    if any(p.search(t) for p in USAGE_PATTERNS for t in [text] + trailing):
         return "usage_limit"
-    if re.search(r"rate.?limit", text, re.I):
+    if re.search(r"rate.?limit", text, re.I) or any(_retry_cause(t) == "rate_limit" for t in trailing):
         return "rate_limit"
+    if result is None:
+        return "timeout" if trailing else None
     if re.search(r"overloaded|service unavailable|internal server error", text, re.I):
         return "external_outage"
     return _retry_cause(trailing[-1]) if trailing else None
@@ -513,7 +523,8 @@ def after_run(exit_code, capture, run_id, task, group, stop_file_present):
         and the CLI did not end the session on an error;
       * cancelled, with the same STOP cause: a usage or rate limit (a resource constraint: never replaceable; its
         STOP is cleared only after a recorded cool-down), an outage-type error (external_outage: replaceable only if
-        its outage evidence verifies), a non-empty placeholder or exit 22 (sandbox_failure, decision 7), a missing,
+        its outage evidence verifies; A6.9: only when the run's own record shows the provider error too, else
+        unknown_error), a session killed while still retrying (timeout, A6.9), a non-empty placeholder or exit 22 (sandbox_failure, decision 7), a missing,
         unreadable or malformed run record (missing_record), and any run the resolver classes as run-level
         infrastructure or any session the CLI ended on an error it did not recognise (unknown_error);
       * stopped: exit 21 (isolation failure), exit 20 (auth or billing blocked), exit 2 (the launcher refused), any
@@ -539,6 +550,13 @@ def after_run(exit_code, capture, run_id, task, group, stop_file_present):
             return {"action": "stop", "block_event": "stopped", "block_cause": "stop", "stop_cause": "launcher_error"}
         transcript = os.path.join(capture, "driver", "transcript.ndjson")
         cause = classify_session(transcript)
+        run_class, run_cause = stage1_record.run_cause({"run_id": run_id, "task": task, "group": group}, record, None,
+                                                       None)
+        if cause == "external_outage" and (run_class, run_cause) != ("infrastructure", "provider_error"):
+            # A6.9 (B1): an outage only when the run's own record agrees with its transcript: the provider error
+            # run_status.py records when a session ends on one. Otherwise the runner, the resolver and the
+            # eligibility check could disagree about the same run; it is an interruption, never replaced.
+            cause = "unknown_error"
         if cause is not None:
             return _stop_cancel(cause)  # A6: a resource constraint or an outage stops the stage too
         # Anything the resolver will class as run-level infrastructure (stage1_record.run_cause, the resolver's own
@@ -547,7 +565,6 @@ def after_run(exit_code, capture, run_id, task, group, stop_file_present):
         # now: that block attempt is infrastructure-invalid whatever its other run does, so the other run is never
         # spent (GPT review round 2 of a0b9564, finding 3). The run keeps its own cause in the record
         # (outcome_before_block_rule). A6: an unknown or unverified error is an interruption, unknown_error.
-        run_class, _ = stage1_record.run_cause({"run_id": run_id, "task": task, "group": group}, record, None, None)
         if run_class == "infrastructure" or terminal_cli_error(transcript):
             return _stop_cancel("unknown_error")
         return {"action": "continue", "block_event": None, "block_cause": None, "stop_cause": None}

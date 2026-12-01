@@ -84,7 +84,9 @@ class TaxonomyTests(Base):
         sub = schedule.make_block_schedule(self.sched, self.order[1])
         store = ts.Stage1Store(self.tmp, "s", sub, self.path("scores"), skip=["x"])
         run = sub["runs"][0]
-        store.native(run)
+        # A6.9 (B1): a session that ends on an error is recorded with the provider error (run_status.py), and an
+        # outage is an outage only when that record agrees with the transcript.
+        store.native(run, status={"valid": False, "invalid_reasons": [fx.PROVIDER_REASON]})
         cap = store.cap(run)
         transcript = os.path.join(cap, "driver", "transcript.ndjson")
 

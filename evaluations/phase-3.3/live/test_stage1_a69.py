@@ -125,5 +125,80 @@ class B6OneEvidenceReaderTests(Base):
                     oe.verify(record, b, schedule.block_attempt(schedule.load_block_log(log_path), b))
 
 
+class B1SessionEndTests(Base):
+    """B1 (the honest failure): a run the 2700 s timeout killed while the CLI was still retrying overloads is a
+    timeout, never an external_outage; any resource-constraint retry makes a resource constraint; and the runner's
+    external_outage needs the run's own record to agree, so the runner, the resolver and the eligibility check never
+    disagree about one run."""
+
+    TIMEOUT_REASON = "provider, billing or session error (infrastructure failure)"  # cc_adapter.analyse_transcript
+
+    def transcript(self, *events, tail=None):
+        path = self.path(f"t-{len(os.listdir(self.tmp))}.ndjson")
+        with open(path, "w") as h:
+            for e in ({"type": "system", "subtype": "init"}, {"type": "assistant", "message": {"content": []}}) + events:
+                h.write(json.dumps(e) + "\n")
+            if tail:
+                h.write(tail)
+        return path
+
+    def retry(self, error):
+        return {"type": "system", "subtype": "api_retry", "error": error}
+
+    def capture(self, transcript, reasons):
+        block = self.order[1]
+        sub = schedule.make_block_schedule(self.sched, block)
+        store = ts.Stage1Store(self.tmp, f"s{len(os.listdir(self.tmp))}", sub, self.path("scores"), skip=["x"])
+        run = sub["runs"][0]
+        store.native(run, status={"valid": not reasons, "invalid_reasons": list(reasons), "timed_out": True})
+        shutil.copy(transcript, os.path.join(store.cap(run), "driver", "transcript.ndjson"))
+        return store.cap(run), run
+
+    def test_a_session_killed_while_retrying_overloads_is_a_timeout(self):
+        killed = self.transcript(self.retry("overloaded"), self.retry("overloaded"))
+        cut = self.transcript(self.retry("overloaded"), tail='{"type": "system", "subt')  # the kill cut a line
+        for path in (killed, cut):
+            with self.subTest(path=os.path.basename(path)):
+                self.assertEqual(d.classify_session(path), "timeout")
+        cap, run = self.capture(killed, [self.TIMEOUT_REASON])
+        out = d.after_run(1, cap, run["run_id"], run["task"], run["group"], False)
+        self.assertEqual(out, {"action": "stop", "block_event": "cancelled", "block_cause": "timeout",
+                               "stop_cause": "timeout"})
+        self.assertEqual(s1.CAUSE_CLASS["timeout"], "interruption")  # never replaced
+        entry = tr.invalid(self.TIMEOUT_REASON)
+        entry["results"].update(run_id=run["run_id"], task=run["task"], group=run["group"])
+        self.assertEqual(s1.run_cause(run, tr.stamp_v2(entry)["results"], None, None),
+                         ("infrastructure", "run_invalid"))
+        # A killed session that was not retrying is a valid timeout outcome, as before.
+        self.assertIsNone(d.classify_session(self.transcript()))
+
+    def test_any_resource_retry_makes_a_resource_constraint(self):
+        error = {"type": "result", "subtype": "error_during_execution", "is_error": True}
+        for name, events, cause in (
+                ("rate limits, then overloads", [self.retry("rate_limit"), self.retry("overloaded"), error],
+                 "rate_limit"),
+                ("an overload text after a rate limit", [self.retry("rate_limit"),
+                                                         dict(error, result="API Error: 529 Overloaded")],
+                 "rate_limit"),
+                ("killed after rate limits and overloads", [self.retry("rate_limit"), self.retry("overloaded")],
+                 "rate_limit"),
+                ("a usage limit retry, then overloads", [self.retry("You've hit your usage limit"),
+                                                         self.retry("overloaded"), error], "usage_limit")):
+            with self.subTest(case=name):
+                self.assertEqual(d.classify_session(self.transcript(*events)), cause)
+        self.assertEqual(d.classify_session(self.transcript(self.retry("overloaded"), error)), "external_outage")
+
+    def test_an_outage_needs_the_runs_own_record_to_agree(self):
+        path = self.path("outage.ndjson")
+        with open(path, "w") as h:
+            h.write(fx.OUTAGE_TRANSCRIPT)
+        for reasons, cause in (([], "unknown_error"), (["api_checks exit 1"], "unknown_error"),
+                               ([fx.PROVIDER_REASON], "external_outage")):
+            with self.subTest(reasons=reasons):
+                cap, run = self.capture(path, reasons)
+                self.assertEqual(d.after_run(1, cap, run["run_id"], run["task"], run["group"], False)["block_cause"],
+                                 cause)
+
+
 if __name__ == "__main__":
     unittest.main()
