@@ -69,9 +69,9 @@ for task in $AQD_TASKS; do
         continue
     fi
     install -d -m 0700 "$dest"
-    "$(python_bin)" "$AQD_HARNESS/manifest.py" build --phase-root "$AQD_PHASE_ROOT" --task "$task" \
+    "$(python_bin)" "$AQD_HARNESS/manifest.py" build --phase-root "$AQD_TASK_ROOT" --task "$task" \
         --source-commit "$COMMIT" --out "$dest/manifest.json"
-    "$(python_bin)" "$AQD_HARNESS/manifest.py" materialize --phase-root "$AQD_PHASE_ROOT" \
+    "$(python_bin)" "$AQD_HARNESS/manifest.py" materialize --phase-root "$AQD_TASK_ROOT" \
         --manifest "$dest/manifest.json" --dest "$dest/project"
 done
 install -d -m 0700 "$AQD_PRISTINE/skill/$AQD_SKILL_ID" "$AQD_PRISTINE/config"

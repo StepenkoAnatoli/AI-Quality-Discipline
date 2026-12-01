@@ -47,7 +47,7 @@ while IFS= read -r RUN_ID; do
     [[ -d "$AQD_EVALUATOR/hidden_tests/$TASK/hidden_tests" ]] || die "hidden tests for $TASK not uploaded"
     [[ -f "$AQD_EVALUATOR/inventory/$TASK.json" ]] || die "inventory for $TASK not uploaded"
     set +e
-    "$PY" "$AQD_HARNESS/score_run.py" score --phase-root "$AQD_PHASE_ROOT" --task "$TASK" \
+    "$PY" "$AQD_HARNESS/score_run.py" score --phase-root "$AQD_TASK_ROOT" --task "$TASK" \
         --pristine "$AQD_PRISTINE/$TASK/project" --agent "$CAP/project-final" \
         --hidden "$AQD_EVALUATOR/hidden_tests/$TASK" --inventory "$AQD_EVALUATOR/inventory/$TASK.json" \
         --sandbox docker --image "$IMAGE" --out "$CAP/hidden-score.json"
