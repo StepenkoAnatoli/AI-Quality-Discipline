@@ -886,7 +886,7 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
      - **Measured:** every one of the 56 real packs needs exactly 2,163,352 bytes (2.06 MiB) to decode, so the limit leaves about 21% margin.
      - **What it admits:** every dictionary up to 2 MiB. It refuses the next size an xz header can declare (3 MiB, about 3.1 MiB to decode), and everything up to the format's 1.5 GiB.
    - **The packs, rebuilt:** byte-identical across two builds with Python 3.13 and one each with 3.11 and 3.12. The base64 sizes barely moved from the 64 MiB-dictionary packs: task packs by 0 B, hidden packs by −8 to +12 B (A4.5 table). The pack-set digest changed, as expected, from `51d7f507…8957` to `7c659cf3…d555` (A4.5). No pack hash had been pinned anywhere.
-   - **The raw SHA-256 comes first:** wherever an approval pin is available, it is checked before decompression, for both packs, in `verify` (offline, when given an approval), `verify_before_runs` and `deliver_hidden`.
+   - **The raw SHA-256 comes first:** wherever an approval pin is available, it is checked before decompression, for both packs, in the live pre-run commands `verify` and `deliver-task` (both through `verify_before_runs`) and in `deliver-hidden`. The offline `check` opens and fully verifies both packs.
    - **Tests:**
      - an xz stream whose block header declares a 256 MiB dictionary, with its CRC fixed, is refused (`PackError`, exit 1, "more decoder memory than allowed");
      - so is a stream from the library's default preset (8 MiB dictionary);
