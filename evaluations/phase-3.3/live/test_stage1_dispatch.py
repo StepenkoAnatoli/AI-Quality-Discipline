@@ -647,6 +647,8 @@ class PerBlockStoreBase(Base):
         cited = self.blocks[self.paired][0]
         self.stores[self.paired].native(cited, status={"valid": False,
                                                        "invalid_reasons": [a6_fixtures.PROVIDER_REASON]})
+        with open(os.path.join(self.stores[self.paired].cap(cited), "driver", "transcript.ndjson"), "w") as h:
+            h.write(a6_fixtures.OUTAGE_TRANSCRIPT)  # the session ended on the outage-type error the evidence cites
         self.evidence = {self.paired: a6_fixtures.for_attempt(self.log, self.paired, run_id=cited["run_id"])}
 
     def give_log(self, store, block, data=None):
@@ -706,7 +708,7 @@ class PerBlockStoreTests(PerBlockStoreBase):
     def test_merge_gives_analyze_the_resolvers_slots(self):
         out = self.path("merged")
         final = schedule.schedule_bytes(self.sched)
-        summary = d.merge(final, self.log_bytes, [s.root for s in self.stores.values()], out)
+        summary = d.merge(final, self.log_bytes, [s.root for s in self.stores.values()], out, self.evidence)
         self.assertEqual(len(summary["blocks"]), len(self.stores))
         with open(os.path.join(out, "sealed", "schedule.json"), "rb") as h:
             self.assertEqual(h.read(), final)
@@ -734,7 +736,7 @@ class PerBlockStoreTests(PerBlockStoreBase):
         for name, stores in cases.items():
             with self.subTest(case=name):
                 with self.assertRaises(d.DispatchError):
-                    d.merge(final, self.log_bytes, stores, self.path(f"m-{abs(hash(name))}"))
+                    d.merge(final, self.log_bytes, stores, self.path(f"m-{abs(hash(name))}"), self.evidence)
         # The same block, cut from a schedule version the final one does not extend (another replacement appended).
         b = next(x for x in self.order if x not in (self.paired, self.calib))
         v = self.first_version()
@@ -746,16 +748,16 @@ class PerBlockStoreTests(PerBlockStoreBase):
         stray = os.path.join(roots[0], "captures", "r-0000000000")
         os.makedirs(stray)
         with self.assertRaisesRegex(d.DispatchError, "captures outside"):
-            d.merge(final, self.log_bytes, roots, self.path("m-stray"))
+            d.merge(final, self.log_bytes, roots, self.path("m-stray"), self.evidence)
         shutil.rmtree(stray)
         os.makedirs(self.path("exists"))
         with self.assertRaisesRegex(d.DispatchError, "exists"):
-            d.merge(final, self.log_bytes, roots, self.path("exists"))
+            d.merge(final, self.log_bytes, roots, self.path("exists"), self.evidence)
         unstarted = ts.Stage1Store(self.tmp, "unstarted", schedule.make_block_schedule(self.first_version(),
                                                                                          self.calib),
                                    self.path("scores4"))
         with self.assertRaisesRegex(d.DispatchError, "never started"):
-            d.merge(final, self.log_bytes, roots + [unstarted.root], self.path("m-unstarted"))
+            d.merge(final, self.log_bytes, roots + [unstarted.root], self.path("m-unstarted"), self.evidence)
 
 
 class AnalyzeAgreesTests(Base):
@@ -1679,7 +1681,8 @@ class GptRound1Of02c8ac8Tests(PerBlockStoreBase):
             h.write(self.snapshots[target])
         os.symlink(copy_path, path)
         with self.assertRaises(d.DispatchError):
-            d.merge(final, self.log_bytes, [s.root for s in self.stores.values()], self.path("m-link"))
+            d.merge(final, self.log_bytes, [s.root for s in self.stores.values()], self.path("m-link"),
+                    self.evidence)
         with self.assertRaises(s1.ContractError):
             self.attempts()
         os.remove(path)
@@ -1697,7 +1700,8 @@ class GptRound1Of02c8ac8Tests(PerBlockStoreBase):
         with open(sealed_path, "wb") as h:
             h.write(good_sealed)
         out = self.path("m-ok")
-        d.merge(final, self.log_bytes, [s.root for s in self.stores.values()], out)  # every valid prefix passes
+        d.merge(final, self.log_bytes, [s.root for s in self.stores.values()], out,
+                self.evidence)  # every valid prefix passes
         self.assertEqual(len(self.attempts()), 29)  # every run but the never-dispatched calibration block's
         with self.assertRaisesRegex(s1.ContractError, "needs --stage1-schedule and --block-log"):
             si.build([(s.results(), s.root) for s in self.stores.values()], self.scores)

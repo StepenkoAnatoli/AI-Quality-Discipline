@@ -1052,9 +1052,9 @@ def block_attempt(log, block):
             continue
         if entry["event"] == "started":
             out["start_utc"] = entry["utc"]
-        elif entry["event"] == state and state in ("cancelled", "not_started"):
+        elif entry["event"] in ("cancelled", "not_started"):  # a block closes once
             out["end_utc"] = entry["utc"]
-            if state == "not_started":
+            if entry["event"] == "not_started":
                 out["start_utc"] = entries[i - 1]["utc"]
     return out
 

@@ -28,7 +28,7 @@ No model, no network, no credential: everything here reads files and prints; not
         evidence) or unknown error that ended a session, from its stream-json transcript; "none" otherwise.
     stage1_dispatch.py after-run --exit N --capture DIR --run-id R --task T --group G [--stop-file F]
         What the block runner does after one run: continue, cancel the block (D4) or stop the stage.
-    stage1_dispatch.py merge --schedule FINAL --log F --store DIR [--store DIR ...] --out NEW_DIR
+    stage1_dispatch.py merge --schedule FINAL --log F --store DIR [--store DIR ...] --out NEW_DIR [--outage-evidence F]
         One analysis store (sealed/schedule.json, sealed/block-log.jsonl, captures/) from the per-block stores, for
         analyze.py. stage1_inputs.py reads the per-block stores directly (one --dispatch each).
 
@@ -585,13 +585,26 @@ def check_store_log(store, sub, final_log, final):
         raise DispatchError(f"{store}: {exc}") from None
 
 
-def merge(final_bytes, log_bytes, stores, out):
+def evidence_transcript_problem(record, transcript):
+    """A6.7 (the independent review of 977bf6e, finding 2): where the cited run's transcript exists, its own
+    classification must agree with the evidence: a CLI-sourced outage is a session that ended on an outage-type error
+    (classify_session: external_outage). None when it agrees (or the evidence is GitHub's); a reason otherwise."""
+    if record["run_error"]["source"] != "cli":
+        return None
+    cause = classify_session(transcript)
+    if cause != "external_outage":
+        return f"the cited run's transcript shows {cause or 'no session-ending error'}, not an outage-type error"
+    return None
+
+
+def merge(final_bytes, log_bytes, stores, out, outage_evidence=None):
     """One analysis store for analyze.py from the per-block stores: their captures, the final Stage 1 schedule and
     the final block log. Refused: a store whose block schedule was not cut from a version of the final schedule
     (the same seed and design, its runs a prefix of the final runs, its block's runs the final ones), a store whose
     own block log is missing, malformed, not a prefix of the final log or silent on its block (check_store_log), two
     stores of one block, a capture outside its store's block, a block the log shows dispatched without a store, a store of a
-    block the log never started, or an output directory that exists."""
+    block the log never started, or an output directory that exists. A6.7: with a replacement in the log, the outage
+    evidence must verify against the log, and a CLI-sourced record must agree with its cited run's transcript."""
     sched = load_stage1(final_bytes)
     try:
         log = schedule.parse_block_log(log_bytes)
@@ -617,6 +630,17 @@ def merge(final_bytes, log_bytes, stores, out):
     missing = [b for b in dispatched if b not in seen]
     if missing:
         raise DispatchError(f"blocks dispatched without a store: {missing[:3]}")
+    try:
+        schedule.verify_replacements(log, outage_evidence, sched)
+    except schedule.BlockLogError as exc:
+        raise DispatchError(f"block log: {exc}") from None
+    for block in sorted(log["replaced"]):
+        record = outage_evidence[block]
+        if record["run_id"] is not None:
+            transcript = os.path.join(seen[block][0], "captures", record["run_id"], "driver", "transcript.ndjson")
+            problem = evidence_transcript_problem(record, transcript)
+            if problem:
+                raise DispatchError(f"block {block} was replaced, but {problem}")
     if os.path.lexists(out):
         raise DispatchError("the output directory exists")
     os.makedirs(os.path.join(out, "sealed"), mode=0o700)
@@ -689,6 +713,7 @@ def main(argv=None):
     for name in ("--schedule", "--log", "--out"):
         s.add_argument(name, required=True)
     s.add_argument("--store", action="append", required=True)
+    s.add_argument("--outage-evidence", help="outage evidence records keyed by replaced block (A6, A6.7)")
     args = p.parse_args(argv)
     try:
         return _run(args)
@@ -780,7 +805,8 @@ def _run(args):
         print(json.dumps(after_run(args.exit, args.capture, args.run_id, args.task, args.group, stop), sort_keys=True))
         return 0
     if args.command == "merge":
-        summary = merge(_read(args.schedule), _read(args.log), args.store, args.out)
+        evidence = _json_bytes(_read(args.outage_evidence), "the outage evidence") if args.outage_evidence else None
+        summary = merge(_read(args.schedule), _read(args.log), args.store, args.out, evidence)
         print(f"[stage1-dispatch] merged {len(summary['blocks'])} block store(s), {summary['captures']} capture(s)")
         return 0
     raise AssertionError(args.command)

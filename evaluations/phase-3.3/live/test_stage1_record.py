@@ -92,7 +92,7 @@ class Stage1RecordTests(unittest.TestCase):
     def slot(self, result, name):
         return next(x for x in result["slots"] if x["slot"] == name)
 
-    def replaced_stage(self, fail=None, cited_record=None, evidence=True):
+    def replaced_stage(self, fail=None, cited_record=None, evidence=True, source="cli"):
         """A6.7: a real Stage 1 schedule whose first paired block B was cancelled by an external outage and
         replaced: its final block log (the replacement block B-R cancelled by `fail`, if given), the outage evidence
         bound to B's attempt, and every run recorded clean but B's: its control run ended on the provider error the
@@ -109,6 +109,10 @@ class Stage1RecordTests(unittest.TestCase):
         cited = next(r["run_id"] for r in blocks[b] if r["group"] == "control")
         lost = next(r["run_id"] for r in blocks[b] if r["group"] == "treatment")
         ev = {b: a6_fixtures.for_attempt(log, b, run_id=cited)} if evidence else None
+        if evidence and source == "github":  # a GitHub outage that cut the run it names
+            att = schedule.block_attempt(log, b)
+            ev = {b: a6_fixtures.github_evidence(b, run_id=cited, window=(att["start_utc"], att["end_utc"]),
+                                                 error_at=att["start_utc"])}
 
         def resolve(attempts=None, events=None, evidence=ev, block_log=log):
             entries = {r["run_id"]: ok(True) for r in sched["runs"] if r["run_id"] != lost}

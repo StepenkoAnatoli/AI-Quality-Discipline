@@ -108,6 +108,14 @@ class F2BindingTests(Base):
         stale = whole(fx.evidence(self.b1, run_id=self.control))  # an incident and window 19 days earlier
         with self.assertRaisesRegex(ValueError, "the window is not"):
             self.replace(log, stale)
+        incident = dict(started="2026-12-20T14:00:00Z", resolved="2026-12-20T16:00:00Z")
+        for window in ((u % 1, u % 5), (u % 0, u % 4), (u % 0, u % 6)):  # one end off by a minute or less
+            with self.subTest(window=window):
+                rec = whole(fx.evidence(self.b1, run_id=self.control, window=window, error_at=u % 2, **incident))
+                with self.assertRaisesRegex(ValueError, "the window is not"):
+                    self.replace(log, rec)
+        self.replace(log, whole(fx.evidence(self.b1, run_id=self.control, window=(u % 0, u % 5), error_at=u % 2,
+                                            **incident)))
         self.assertEqual(schedule.block_attempt(log, self.b1), {"state": "cancelled", "cause": "external_outage",
                                                                 "start_utc": u % 0, "end_utc": u % 5})
 
@@ -126,10 +134,14 @@ class F2BindingTests(Base):
             self.replace(log, ended)
 
     def test_c_the_cited_run_is_recorded_with_the_error(self):
-        for record, ok in ((tr.ok(True), False), (tr.ok(False), False), (tr.invalid("api_checks exit 1"), False),
-                           (tr.invalid(fx.PROVIDER_REASON), True)):
-            with self.subTest(record=record["results"].get("invalid_reasons"), ok=ok):
-                resolve, _, _ = tr.Stage1RecordTests.replaced_stage(self, cited_record=record)
+        for source, record, ok in (
+                ("cli", tr.ok(True), False), ("cli", tr.ok(False), False),
+                ("cli", tr.invalid("api_checks exit 1"), False), ("cli", tr.invalid(fx.PROVIDER_REASON), True),
+                # A GitHub outage that cut a named run: that run is infrastructure, never a clean or valid run.
+                ("github", tr.ok(True), False), ("github", tr.ok(False), False),
+                ("github", tr.invalid("api_checks exit 1"), True)):
+            with self.subTest(source=source, record=record["results"].get("invalid_reasons"), ok=ok):
+                resolve, _, _ = tr.Stage1RecordTests.replaced_stage(self, cited_record=record, source=source)
                 if ok:
                     resolve()
                 else:
@@ -140,6 +152,9 @@ class F2BindingTests(Base):
         schedule.add_block_replacement(sched, self.b1, "outage")
         log = schedule.parse_block_log(ts.outage_log(self.path("final"), sched, self.b1, replaced=(self.b1,)))
         ev = {self.b1: fx.for_attempt(log, self.b1, run_id=self.control)}
+        att = schedule.block_attempt(log, self.b1)
+        github = {self.b1: fx.github_evidence(self.b1, run_id=self.control, window=(att["start_utc"], att["end_utc"]),
+                                              error_at=att["start_utc"])}
         captures, scores = self.path("caps"), self.path("scores")
         os.makedirs(os.path.join(captures, self.control))
         os.makedirs(scores)
@@ -158,6 +173,12 @@ class F2BindingTests(Base):
                 else:
                     with self.assertRaisesRegex(analyze.AnalysisError, "its cited run"):
                         analyze.resolve_slots(sched, captures, scores, log, ev)
+                # A GitHub outage's cited run is never a valid run either; with no record (the runner lost) it may be.
+                if body is not None and body["valid"]:
+                    with self.assertRaisesRegex(analyze.AnalysisError, "its cited run"):
+                        analyze.resolve_slots(sched, captures, scores, log, github)
+                else:
+                    analyze.resolve_slots(sched, captures, scores, log, github)
 
     def test_d_a_started_block_names_its_run(self):
         log = self.log(self.cut(self.b1, "external_outage"))
@@ -173,12 +194,54 @@ class F2BindingTests(Base):
     def test_e_a_block_that_never_started_has_no_cli_evidence(self):
         log = self.log(td.skipped(self.b1))
         att = schedule.block_attempt(log, self.b1)
-        self.assertEqual(att["state"], "not_started")
+        opened, closing = log["entries"][0], log["entries"][1]  # the attempt runs from when the block became due
+        self.assertEqual(att, {"state": "not_started", "cause": "external_outage", "start_utc": opened["utc"],
+                               "end_utc": closing["utc"]})
+        self.assertNotEqual(opened["utc"], closing["utc"])
+        window = dict(window=(att["start_utc"], att["end_utc"]), error_at=att["start_utc"])
+        for name, record in (("a GitHub record naming a run", fx.github_evidence(self.b1, run_id=self.control,
+                                                                                  **window)),
+                             ("a CLI record naming no run", fx.evidence(self.b1, run_id=None, **window))):
+            with self.subTest(case=name):
+                with self.assertRaisesRegex(ValueError, "never started"):
+                    self.replace(log, record)
         cli = whole(fx.evidence(self.b1, run_id=self.control, window=(att["start_utc"], att["end_utc"]),
                                 error_at=att["start_utc"]))
         with self.assertRaisesRegex(ValueError, "never started"):
             self.replace(log, cli)
         self.replace(log, fx.for_attempt(log, self.b1))  # a GitHub outage, no run
+
+
+class F2TranscriptTests(td.PerBlockStoreBase):
+    """Finding 2: where the cited run's transcript exists (the per-block stores merged for analyze.py), its own
+    classification agrees with the evidence: a CLI-sourced outage ended the session on an outage-type error."""
+
+    def test_merge_checks_the_cited_runs_transcript(self):
+        final = schedule.schedule_bytes(self.sched)
+        roots = [s.root for s in self.stores.values()]
+        cited = self.evidence[self.paired]["run_id"]
+        path = os.path.join(self.stores[self.paired].root, "captures", cited, "driver", "transcript.ndjson")
+        error = {"type": "result", "subtype": "error_during_execution", "is_error": True}
+        for name, events in (
+                ("a clean end", [{"type": "result", "subtype": "success", "is_error": False, "result": "done"}]),
+                ("a rate limit", [{"type": "system", "subtype": "api_retry", "error": "rate_limit"}, error]),
+                ("a timeout", [{"type": "system", "subtype": "api_retry", "error": "timeout"}, error]),
+                ("no transcript", None)):
+            with self.subTest(case=name):
+                if events is None:
+                    os.remove(path)
+                else:
+                    with open(path, "w") as h:
+                        h.write("".join(json.dumps(e) + "\n" for e in events))
+                with self.assertRaisesRegex(d.DispatchError, "transcript shows"):
+                    d.merge(final, self.log_bytes, roots, self.path(f"m-{name}"), self.evidence)
+        with open(path, "w") as h:
+            h.write(fx.OUTAGE_TRANSCRIPT)
+        with self.assertRaisesRegex(d.DispatchError, "not replacement-eligible"):
+            d.merge(final, self.log_bytes, roots, self.path("m-none"))  # a replacement needs its evidence
+        self.assertEqual(d.merge(final, self.log_bytes, roots, self.path("m-ok"), self.evidence)["blocks"],
+                         sorted(self.stores))
+        self.assertIsNone(d.evidence_transcript_problem(fx.github_evidence(self.paired), self.path("none")))
 
 
 class F3StopCauseTests(Base):
@@ -331,6 +394,58 @@ class F7RateTests(Base):
         self.assertEqual((pending["denominator"], pending["infrastructure_limit_exceeded"]), (28, True))
         self.assertNotIn("fixed denominator", s1.__doc__.split("Amendment A6 (")[1].split("Amendment A6.7")[0])
 
+    def outages(self, blocks):
+        """Each block in `blocks` cancelled by a verified external outage and replaced cleanly; the cited control run
+        recorded with the provider error, a paired block's treatment run never started. Returns the summary."""
+        sched = copy.deepcopy(self.sched)
+        for x in blocks:
+            schedule.add_block_replacement(sched, x, "outage")
+        log = schedule.parse_block_log(ts.outage_log(self.path(f"o{len(blocks)}"), sched, blocks[0],
+                                                     replaced=blocks, fail={x: "external_outage" for x in blocks}))
+        cited = {x: next(r for r in self.blocks[x] if r["group"] == "control") for x in blocks}
+        ev = {x: fx.for_attempt(log, x, run_id=cited[x]["run_id"]) for x in blocks}
+        attempts = {}
+        for r in sched["runs"]:
+            if r["block"] in blocks and r["group"] == "treatment":
+                continue
+            entry = tr.invalid(fx.PROVIDER_REASON) if r in cited.values() else tr.ok(True)
+            entry["results"].update(run_id=r["run_id"], task=r["task"], group=r["group"])
+            attempts[r["run_id"]] = tr.stamp_v2(entry)
+        return s1.resolve(sched, attempts, d.block_events(log, sched, ev), outage_evidence_by_block=ev,
+                          block_log=log)["summary"]
+
+    def test_the_two_denominators_can_disagree_and_only_the_pre_registered_one_applies(self):
+        paired = next(x for x in self.order if self.blocks[x][0]["kind"] == "paired")
+        calib = next(x for x in self.order if self.blocks[x][0]["kind"] == "calibration")
+        s = self.outages([paired, calib])  # 3 infrastructure-invalid attempts of 31; of the fixed 28, more than 10%
+        self.assertEqual((s["infrastructure_invalid_attempts"], s["infrastructure_rate_denominator"],
+                          s["infrastructure_limit_exceeded"]), (3, 31, False))
+        pending = s["infrastructure_rate_fixed_denominator_pending_owner_decision"]
+        self.assertEqual((pending["denominator"], pending["infrastructure_limit_exceeded"]), (28, True))
+        self.assertAlmostEqual(pending["infrastructure_invalid_rate"], 3 / 28)
+
+
+class ResolverCommandLineTests(Base):
+    """A6.7: the resolver's --block-log, required for a Stage 1 schedule, and never silently missing."""
+
+    def test_a_named_block_log_must_exist(self):
+        runs = tr.pair("b1")
+        attempts = {}
+        for r in runs:
+            attempts[r["run_id"]] = tr.stamp_v2(tr.ok(True))
+            attempts[r["run_id"]]["results"].update(run_id=r["run_id"], task=r["task"], group=r["group"])
+        paths = {}
+        for name, data in (("s", {"runs": runs}), ("a", attempts), ("b", {"b1": tr.done()})):
+            paths[name] = self.path(name + ".json")
+            with open(paths[name], "w") as h:
+                json.dump(data, h)
+        cmd = [sys.executable, "-I", s1.__file__, "--schedule", paths["s"], "--attempts", paths["a"], "--blocks",
+               paths["b"], "--out", self.path("out.json")]
+        self.assertEqual(subprocess.run(cmd, capture_output=True, text=True).returncode, 0)
+        proc = subprocess.run(cmd + ["--block-log", self.path("missing.jsonl")], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("no block log", proc.stderr)
+
 
 class F8ClassTests(Base):
     """Finding 8: a sandbox failure cut by STOP is reported as a sandbox failure, for both runs of its block."""
@@ -346,6 +461,11 @@ class F8ClassTests(Base):
         s = tr.Stage1RecordTests.resolve(self, runs, attempts, events)["summary"]
         self.assertEqual(s["sandbox_failures"], 1)
         self.assertEqual(s["infrastructure_invalid_by_class"], {"sandbox_failure": {"control": 1, "treatment": 1}})
+        # In a block cancelled for another cause, the run with the sandbox failure is classed by it first.
+        events["b1"] = {"state": "cancelled", "cause": "usage_limit"}
+        s = tr.Stage1RecordTests.resolve(self, runs, copy.deepcopy(attempts), events)["summary"]
+        self.assertEqual(s["infrastructure_invalid_by_class"], {"sandbox_failure": {"control": 1, "treatment": 0},
+                                                                "resource_constraint": {"control": 0, "treatment": 1}})
 
 
 class F9TypeTests(Base):
@@ -366,6 +486,18 @@ class F9TypeTests(Base):
                 target = target[k]
             target[path[-1]] = value
             bad[f"{path[-1]}={value!r}"] = r
+        for name, page in (("no page url", {"id": "p1"}), ("a page url that is not text", {"url": 7})):
+            r = copy.deepcopy(good)
+            raw = json.loads(r["incident"]["raw_json"])
+            raw["page"] = page
+            r["incident"]["raw_json"] = json.dumps(raw)
+            bad[name] = r
+        for ident in (7, "", None):  # the cited ID equals the raw one, but is not an ID
+            r = copy.deepcopy(good)
+            raw = json.loads(r["incident"]["raw_json"])
+            raw["incident"]["id"] = r["incident"]["incident_id"] = ident
+            r["incident"]["raw_json"] = json.dumps(raw)
+            bad[f"incident id {ident!r}"] = r
         dup = copy.deepcopy(good)
         raw = json.loads(dup["incident"]["raw_json"])
         dup["incident"]["raw_json"] = json.dumps(raw)[:-1] + ', "incident": ' + json.dumps(raw["incident"]) + "}"
@@ -377,9 +509,10 @@ class F9TypeTests(Base):
         # The command line keeps its exit codes: 1 for a malformed record, never a traceback.
         log_path, ev_path = self.path("cli-log"), self.path("cli-ev")
         td.write_log(log_path, self.sched, self.cut(self.b1, "external_outage"))
-        for record, code in ((bad["source=['cli']"], 1), (good, 0)):
+        twice = json.dumps(good)[:-1] + ', "block": ' + json.dumps(good["block"]) + "}"  # a repeated key
+        for record, code in ((bad["source=['cli']"], 1), (good, 0), (twice, 2)):
             with open(ev_path, "w") as h:
-                json.dump(record, h)
+                h.write(record) if isinstance(record, str) else json.dump(record, h)
             proc = subprocess.run([sys.executable, os.path.join(HARNESS, "outage_evidence.py"), "verify",
                                    "--evidence", ev_path, "--block-log", log_path, "--block", self.b1],
                                   capture_output=True, text=True)

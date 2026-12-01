@@ -12,6 +12,11 @@ INCIDENT_START = "2026-12-01T09:30:00Z"
 INCIDENT_END = "2026-12-01T12:00:00Z"
 ERROR_AT = "2026-12-01T10:05:00Z"
 START_MS, END_MS = ".796", ".312"  # non-zero milliseconds, as status pages give them
+# A transcript whose session ended on an outage-type error (an overload after its retries), as the CLI writes it.
+OUTAGE_TRANSCRIPT = "".join(json.dumps(e) + "\n" for e in (
+    {"type": "system", "subtype": "init"}, {"type": "assistant", "message": {"content": []}},
+    {"type": "system", "subtype": "api_retry", "error": "overloaded"},
+    {"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "API Error: 529 Overloaded"}))
 # What run_status.py records when a session ends on a provider error: the cited run's own record (A6.7, finding 2c).
 PROVIDER_REASON = "session ended with a provider/API error (infrastructure failure; see export-checks.json errors)"
 
@@ -43,9 +48,10 @@ def evidence(block, run_id="r-0123456789", error_type="overloaded_error", http_s
             "window": {"start_utc": window[0], "end_utc": window[1]}}
 
 
-def github_evidence(block, **kw):
-    """A valid record for a block a GitHub Actions outage kept from reaching its run (run_id null)."""
-    return evidence(block, run_id=None, source="github", provider="github", error_type="actions_service_unavailable",
+def github_evidence(block, run_id=None, **kw):
+    """A valid record for a block a GitHub Actions outage kept from reaching its run (run_id null), or that cut the
+    run it names."""
+    return evidence(block, run_id=run_id, source="github", provider="github", error_type="actions_service_unavailable",
                     http_status=503, component="Actions", **kw)
 
 

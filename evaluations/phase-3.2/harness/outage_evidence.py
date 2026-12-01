@@ -63,7 +63,6 @@ PROVIDER_FOR_SOURCE = {"cli": "anthropic", "github": "github"}
 OUTAGE_ERROR_TYPES = {"cli": ("api_error", "overloaded_error"),
                       "github": ("actions_service_unavailable", "runner_service_outage")}
 OUTAGE_HTTP_STATUS = (500, 502, 503, 504, 529)
-ATTEMPT_STATES = ("cancelled", "not_started")  # how a replaceable block attempt closed (schedule.block_attempt)
 STATUS_PAGES = {"anthropic": ("https://status.anthropic.com", "https://status.claude.com"),
                 "github": ("https://www.githubstatus.com",)}
 RELEVANT_COMPONENTS = {"anthropic": ("Claude API (api.anthropic.com)", "Claude Code"),
@@ -117,8 +116,8 @@ def _text(value):
 def verify(record, block, attempt):
     """None when `record` makes `block`, whose attempt the block log shows as `attempt` (schedule.block_attempt:
     {"state", "cause", "start_utc", "end_utc"}), replacement-eligible; raises EvidenceError otherwise."""
-    if not isinstance(attempt, dict) or attempt.get("state") not in ATTEMPT_STATES \
-            or attempt.get("cause") != ELIGIBLE_CAUSE:
+    # The cause decides: in a block log only a `cancelled` or `not_started` entry takes external_outage.
+    if not isinstance(attempt, dict) or attempt.get("cause") != ELIGIBLE_CAUSE:
         cause = attempt.get("cause") if isinstance(attempt, dict) else None
         raise EvidenceError(f"block {block} closed with {cause!r}: only a block cancelled or kept from starting by a "
                             "verified external_outage is replaceable")
@@ -126,7 +125,7 @@ def verify(record, block, attempt):
         raise EvidenceError(f"the evidence keys are not {list(KEYS)}")
     if record["kind"] != KIND or not _int(record["schema_version"]) or record["schema_version"] != SCHEMA_VERSION:
         raise EvidenceError("the evidence is not an outage evidence record of schema 1")
-    if not isinstance(block, str) or record["block"] != block or block.endswith("-R"):
+    if record["block"] != block or block.endswith("-R"):  # callers name the block, a string
         raise EvidenceError(f"the evidence is not for block {block} (only an original block is replaced)")
     err, inc, win = record["run_error"], record["incident"], record["window"]
     for value, keys, what in ((err, ERROR_KEYS, "run_error"), (inc, INCIDENT_KEYS, "incident"),
@@ -144,7 +143,7 @@ def verify(record, block, attempt):
     elif not (isinstance(run_id, str) and _RUN_ID.fullmatch(run_id)):
         raise EvidenceError(f"block {block} started: its evidence names the run whose error it cites")
     status = err["http_status"]
-    if not isinstance(err["error_type"], str) or err["error_type"] not in OUTAGE_ERROR_TYPES[source] \
+    if err["error_type"] not in OUTAGE_ERROR_TYPES[source] \
             or (status is not None and not (_int(status) and status in OUTAGE_HTTP_STATUS)):
         raise EvidenceError("the run's error is not an outage-type error (a rate or usage limit, a timeout, a generic "
                             "or an unknown error is never an outage)")
@@ -152,9 +151,9 @@ def verify(record, block, attempt):
         raise EvidenceError("the run's request ID is not null or a non-blank string")
     error_at = _utc(err["utc"], "the run's error time")
     provider = inc["provider"]
-    if not isinstance(provider, str) or provider != PROVIDER_FOR_SOURCE[source]:
+    if provider != PROVIDER_FOR_SOURCE[source]:
         raise EvidenceError("the incident's provider does not match the run's error source")
-    if not isinstance(inc["component"], str) or inc["component"] not in RELEVANT_COMPONENTS[provider]:
+    if inc["component"] not in RELEVANT_COMPONENTS[provider]:
         raise EvidenceError("the incident's component is not one the run depends on")
     if not isinstance(inc["raw_json"], str):
         raise EvidenceError("the incident's raw JSON is not the fetched text")
