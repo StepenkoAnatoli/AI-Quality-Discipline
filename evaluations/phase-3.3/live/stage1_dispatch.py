@@ -625,6 +625,11 @@ def merge(final_bytes, log_bytes, stores, out, outage_evidence=None):
         schedule.check_block_log_against(log, sched)
     except schedule.BlockLogError as exc:
         raise DispatchError(f"block log: {exc}") from None
+    if log["due"] is not None:
+        # A6.9 (G5): a block closed by an external outage whose replacement verdict is still due: the stage is not
+        # finished, and the verdict could still go either way, so nothing is merged for analysis.
+        raise DispatchError(f"block log: block {log['due']} was closed by an external outage and its replacement "
+                            "verdict is still due: the stage is not finished")
     seen = {}
     for store in stores:
         sub = _store_schedule(store)

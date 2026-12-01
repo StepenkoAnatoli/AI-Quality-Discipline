@@ -285,5 +285,20 @@ class ScopeWithProviderErrorTests(Base):
                          ("unattributed", "scope_violation_with_other_reasons"))
 
 
+class G5MergeVerdictDueTests(td.PerBlockStoreBase):
+    """G5: merge refuses a final log whose replacement verdict is still due (log["due"])."""
+
+    def test_merge_refuses_a_log_with_a_verdict_due(self):
+        seq = td.sealed_sequence(self.sched)
+        upto = seq[:seq.index(self.paired) + 1]
+        due_log = self.snapshots[self.paired]  # the log as the paired block's dispatch closed it: no verdict yet
+        self.assertEqual(schedule.parse_block_log(due_log)["due"], self.paired)
+        stores = [self.stores[b].root for b in upto if b in self.stores]
+        with self.assertRaisesRegex(d.DispatchError, "verdict is still due"):
+            d.merge(schedule.schedule_bytes(self.first_version()), due_log, stores, self.path("m-due"),
+                    self.evidence)
+        self.assertFalse(os.path.exists(self.path("m-due")))
+
+
 if __name__ == "__main__":
     unittest.main()
