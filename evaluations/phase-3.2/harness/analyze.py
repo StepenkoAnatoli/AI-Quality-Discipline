@@ -412,13 +412,16 @@ def _stage1_block_infrastructure(schedule, captures):
 
 def _stage1_log_cancelled(schedule, captures, block_log):
     """{block: cause} for each Stage 1 block attempt the block log (schedule.parse_block_log) shows cancelled, or
-    cut by STOP (cause "stop"). A recorded run of a block the log shows not started is refused."""
+    cut by STOP (cause "stop"). The states are schedule.final_block_states, which the resolver's block events also
+    come from, so a log the resolver cannot read (replacements other than the schedule's, a block still open, a block
+    never closed without a STOP) is refused here too (the review of 835fc62, 3). A recorded run of a block the log
+    shows not started (or STOP kept from starting) is refused."""
     try:
-        schedule_py.check_block_log_against(block_log, schedule)
+        states = schedule_py.final_block_states(block_log, schedule)
     except schedule_py.BlockLogError as exc:
         raise AnalysisError(f"block log: {exc}")
     out = {}
-    for block, (state, cause) in block_log["state"].items():
+    for block, (state, cause) in states.items():
         if state == "not_started":
             for run in schedule["runs"]:
                 if run["block"] == block and os.path.exists(os.path.join(captures, run["run_id"], "run-status.json")):

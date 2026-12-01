@@ -20,7 +20,7 @@ No model, no network, no credential: everything here reads files and prints; not
     stage1_dispatch.py block-events --log F --schedule F --out NEW_FILE
         The --blocks input of stage1_record.py, from the final block log.
     stage1_dispatch.py check-dispatch --block B --approval F --approval-sha256 H --schedule F --skill F
-                                      --log-at-approval F --log-now F --deployments F
+                                      --log-at-approval F --log-now F --deployments F [--block-schedule F]
         The stage-wide gate of one dispatch: approval, block log, single use and no concurrent or earlier open block.
     stage1_dispatch.py classify --transcript F
         A usage limit, rate limit or service outage that ended a session, from its stream-json transcript.
@@ -74,12 +74,24 @@ NOTE = ("TEMPLATE until the owner fills approved_by, approved_utc (YYYY-MM-DDTHH
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _HEX40 = re.compile(r"[0-9a-f]{40}")
 _VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
-_UTC = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+_UTC = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 MAX_DEPLOYMENTS = 100  # check_single_use: a full page is refused rather than paged
+# A block attempt is closed for the gate once it is completed, cancelled or stopped, or logged not_started: that
+# includes a block whose dispatch was refused, or died, before its first run (its deployment exists, nothing ran;
+# the review of 835fc62, 4). Such a block may be replaced, like any block that never started.
+CLOSED_FOR_DISPATCH = ("completed", "cancelled", "stopped", "not_started")
 
 
 class DispatchError(ValueError):
     """An input breaks a Stage 1 dispatch rule; nothing is written or allowed."""
+
+
+def _real_instant(utc):
+    try:
+        datetime.datetime.strptime(utc, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return False
+    return True
 
 
 def sha256(data):
@@ -119,7 +131,7 @@ def load_stage1(schedule_bytes_):
     problems = schedule.validate_stage1(sched)
     if problems:
         raise DispatchError("the Stage 1 schedule is not valid: " + problems[0])
-    if schedule.schedule_bytes(sched) != schedule_bytes_:
+    if schedule.stage1_canonical_bytes(sched) != schedule_bytes_:
         raise DispatchError("the Stage 1 schedule is not in the form schedule.py writes")
     return sched
 
@@ -235,8 +247,8 @@ def check_approval(approval_bytes, schedule_bytes_, skill_bytes, expected_sha256
     else:
         if not isinstance(by, str) or not by.strip():
             reasons.append("approved_by is empty: an unfilled template is not an approval")
-        if not isinstance(utc, str) or not _UTC.fullmatch(utc):
-            reasons.append("approved_utc is not YYYY-MM-DDTHH:MM:SSZ")
+        if not isinstance(utc, str) or not _UTC.fullmatch(utc) or not _real_instant(utc):
+            reasons.append("approved_utc is not YYYY-MM-DDTHH:MM:SSZ, a real instant")
         if not isinstance(reviewed, str) or not _HEX40.fullmatch(reviewed):
             reasons.append("reviewed_commit is not a 40-hex commit")
     runs = approval["approved_runs"]
@@ -302,24 +314,14 @@ def check_prefix(older, newer):
 
 def block_events(log, sched):
     """The --blocks input of stage1_record.py from the final block log: {block: {"state", "cause"?}} for every block
-    of the schedule. Refused while a block is open, when a block was never closed and no STOP holds, or when the log's
-    replacements and the schedule's replacement blocks differ."""
+    of the schedule, from schedule.final_block_states (which analyze.py also reads). A block cut by STOP is the
+    resolver's `cancelled` with cause `stop`."""
     try:
-        schedule.check_block_log_against(log, sched)
+        states = schedule.final_block_states(log, sched)
     except schedule.BlockLogError as exc:
         raise DispatchError(str(exc)) from None
-    if log["open"] is not None:
-        raise DispatchError(f"block {log['open']} is still open: the stage is not finished")
-    in_schedule = {r["replaces_block"] for r in sched["runs"] if "replaces_block" in r}
-    if in_schedule != set(log["replaced"]):
-        raise DispatchError("the block log's replacements are not the schedule's replacement blocks")
     events = {}
-    for block in blocks_in_order(sched):
-        state, cause = log["state"].get(block, (None, None))
-        if state is None:
-            if log["stop"] is None:
-                raise DispatchError(f"block {block} has no entry and no STOP holds: log it (not_started) first")
-            state, cause = "not_started", "stop"
+    for block, (state, cause) in states.items():
         if state == "stopped":
             state, cause = "cancelled", "stop"
         events[block] = {"state": state} if cause is None else {"state": state, "cause": cause}
@@ -328,7 +330,22 @@ def block_events(log, sched):
 
 # ------------------------------------------------------------------ the dispatch gate
 
-def check_dispatch(block, approval, sched, log_at_approval, log_now, deployments):
+def check_block_schedule(sub, block, approval):
+    """Reasons to refuse a dispatch's sealed block schedule: it must validate, be this block's, and record the SHA-256
+    of exactly the schedule the approval pins (the review of 835fc62, 8)."""
+    problems = schedule.validate(sub) if isinstance(sub, dict) and sub.get("kind") == schedule.STAGE1_BLOCK_KIND \
+        else ["not a block schedule"]
+    if problems:
+        return ["the block schedule: " + problems[0]]
+    reasons = []
+    if sub["block"] != block:
+        reasons.append("the block schedule is another block's")
+    if sub["stage1_schedule_sha256"] != (approval.get("schedule") or {}).get("sha256"):
+        reasons.append("the block schedule was not cut from the schedule the approval pins")
+    return reasons
+
+
+def check_dispatch(block, approval, sched, log_at_approval, log_now, deployments, block_schedule=None):
     """Reasons to refuse one block's dispatch (empty when it may start). `approval` passed check_approval; the logs
     are bytes (the copy in the approval commit, and main's at dispatch); `deployments` is GitHub's "List deployments"
     for the whole repository (no environment filter). Refused:
@@ -338,8 +355,13 @@ def check_dispatch(block, approval, sched, log_at_approval, log_now, deployments
       * a replacement block whose original the log has not `replaced`;
       * this environment with other than exactly one deployment (check_single_use.check_stage1: replay, re-dispatch);
       * a deployment to an aqd-stage1-* environment the approval does not name;
-      * any other block's environment with a deployment that the log does not show completed, cancelled or stopped
-        (a dispatch still running, or one whose outcome, perhaps a STOP, was never recorded)."""
+      * any other block's environment with a deployment that the log does not show closed (completed, cancelled,
+        stopped, or not_started for a dispatch refused or dead before its first run): a dispatch still running, or
+        one whose outcome, perhaps a STOP, was never recorded;
+      * a block whose predecessors in the sealed schedule order are not all closed in the log (A3.1: the order is
+        sealed and random; replacements come after every original, in their own order);
+      * with `block_schedule`: a dispatch's sealed block schedule that is not this block's cut of the approved
+        schedule (check_block_schedule)."""
     blocks = approval.get("blocks") if isinstance(approval, dict) else None
     if not isinstance(blocks, dict) or block not in blocks:
         return ["the block is not in the approval"]
@@ -353,7 +375,7 @@ def check_dispatch(block, approval, sched, log_at_approval, log_now, deployments
         before = schedule.parse_block_log(log_at_approval)
         log = schedule.parse_block_log(log_now)
         check_prefix(log_at_approval, log_now)
-        schedule.check_block_log_against(before, sched)
+        schedule.check_block_log_against(before, sched, exact=False)
         schedule.check_block_log_against(log, sched)
     except (schedule.BlockLogError, DispatchError) as exc:
         return [f"block log: {exc}"]
@@ -367,6 +389,16 @@ def check_dispatch(block, approval, sched, log_at_approval, log_now, deployments
     original = blocks[block].get("replaces_block")
     if original is not None and original not in log["replaced"]:
         reasons.append("a replacement block starts only after the block log records `replaced` for its original")
+    # The sealed random block order (A3.1, A3.2): every block before this one in schedule order, originals first and
+    # replacements after them in their own order, must already be closed in the log (the review of 835fc62, 5).
+    earlier = []
+    for name in blocks_in_order(sched):
+        if name == block:
+            break
+        if log["state"].get(name, (None,))[0] not in CLOSED_FOR_DISPATCH:
+            earlier.append(name)
+    if earlier:
+        reasons.append(f"blocks earlier in the sealed schedule order are not closed in the block log: {earlier[:3]}")
     if not isinstance(deployments, list) or not all(isinstance(d, dict) for d in deployments) \
             or len(deployments) >= MAX_DEPLOYMENTS:
         return reasons + ["the deployments listing is missing, of an unexpected shape, or full (no paging)"]
@@ -377,21 +409,24 @@ def check_dispatch(block, approval, sched, log_at_approval, log_now, deployments
         other = known.get(name)
         if other is None:
             reasons.append("a deployment exists for a Stage 1 environment the approval does not name")
-        elif log["state"].get(other, (None,))[0] not in ("completed", "cancelled", "stopped"):
+        elif log["state"].get(other, (None,))[0] not in CLOSED_FOR_DISPATCH:
             reasons.append(f"block {other} was dispatched but the block log does not show it closed (still running, "
                            "or its outcome was never recorded)")
+    if block_schedule is not None:
+        reasons.extend(check_block_schedule(block_schedule, block, approval))
     return reasons
 
 
 # ------------------------------------------------------------------ usage-limit detection and the block runner
 
 # NOT VERIFIED against the real CLI: these are the shapes the mock emits and the error names test_cc_adapter.py uses
-# for api_retry events. An unrecognised session-ending error stays a run-level provider error, which the resolver
+# for api_retry events; part B checks them against the pinned CLI. Only CLI-authored signals count: a result event
+# with is_error true, and api_retry events. A successful result is never a limit, whatever its text says: that text
+# is the agent's own, and the agent (or the task) must not choose which blocks count (the review of 835fc62, 2). An unrecognised session-ending error stays a run-level provider error, which the resolver
 # already makes infrastructure (block_invalidated:provider_error): a miss changes the cause's label and whether the
 # runner skips the block's second run, never whether a run counts.
 USAGE_PATTERNS = (re.compile(r"usage limit", re.I), re.compile(r"hit your (?:usage )?limit", re.I),
                   re.compile(r"out of (?:extra )?usage", re.I))
-LEGACY_USAGE_RESULT = re.compile(r"Claude AI usage limit reached\|[0-9]+")  # a "success" result with only this text
 RATE_ERRORS = ("rate_limit", "rate_limit_error", "too_many_requests")
 OUTAGE_ERRORS = ("overloaded", "overloaded_error", "server_error", "api_error", "service_unavailable",
                  "internal_server_error", "timeout")
@@ -417,8 +452,8 @@ def classify_session(transcript):
     trailing = [e.get("error") for i, e in enumerate(events)
                 if i > last_turn and e.get("type") == "system" and e.get("subtype") == "api_retry"]
     text = result.get("result") if isinstance(result, dict) and isinstance(result.get("result"), str) else ""
-    if result is not None and cc_adapter.result_outcome(result) is not None:
-        return "usage_limit" if LEGACY_USAGE_RESULT.fullmatch(text.strip()) else None
+    if result is not None and (result.get("is_error") is not True or cc_adapter.result_outcome(result) is not None):
+        return None  # a clean end, a turn limit, or a result the CLI did not mark as an error
     if any(p.search(text) for p in USAGE_PATTERNS):
         return "usage_limit"
     if re.search(r"rate.?limit", text, re.I):
@@ -435,18 +470,32 @@ def after_run(exit_code, capture, run_id, task, group, stop_file_present):
       * stop: the stage STOP is written to the block log, and holds every later dispatch until a stop_cleared entry:
         a non-empty placeholder (owner decision 7; the block is cancelled as sandbox_failure), exit 22 (the Bash
         sandbox could not start; cancelled as sandbox_failure), exit 21 (isolation failure), exit 20 (auth or
-        billing blocked), exit 2 (the launcher refused), any other exit, or a STOP file the harness wrote."""
+        billing blocked), exit 2 (the launcher refused), any other exit, or a STOP file the harness wrote; and exit 0
+        or 1 with no capture, or a missing, unreadable or malformed run-status.json (the block is cancelled as
+        operator_cancel: the harness cancels it, and the resolver already sees the run as no_record)."""
     if exit_code in (0, 1):
+        # The launcher writes run-status.json on every exit path, so a missing, unreadable or malformed one is a
+        # launcher failure: the resolver's `no_record` (or an unreadable record), infrastructure that invalidates the
+        # block. Its other run is not started, and the stage stops (the review of 835fc62, 9).
+        broken = {"action": "stop", "block_event": "cancelled", "block_cause": "operator_cancel",
+                  "stop_cause": "launcher_error"}
         try:
             record = results_record.record_run(capture, run_id, task, group)
-        except (OSError, ValueError):  # a record results_record.py refuses: fail closed
-            return {"action": "stop", "block_event": "stopped", "block_cause": "stop", "stop_cause": "launcher_error"}
+        except (OSError, ValueError, TypeError, AttributeError):  # a record results_record.py cannot read
+            return broken
         placeholders = record.get("placeholders_not_empty")
-        if placeholders is None and not record.get("recorded"):
-            placeholders = []
-        if placeholders != []:
+        if placeholders != [] and (placeholders is not None or record.get("recorded") is True):
+            # Decision 7 first, recorded or not: a written placeholder, or a malformed list, is a sandbox failure.
             return {"action": "stop", "block_event": "cancelled", "block_cause": "sandbox_failure",
                     "stop_cause": "sandbox_failure"}
+        try:
+            with open(os.path.join(capture, "run-status.json"), encoding="utf-8") as handle:
+                status = json.load(handle)
+        except (OSError, ValueError):
+            return broken
+        if not isinstance(status, dict) or not isinstance(status.get("valid"), bool) \
+                or record.get("recorded") is not True:
+            return broken
         if stop_file_present:
             return {"action": "stop", "block_event": "stopped", "block_cause": "stop", "stop_cause": "launcher_error"}
         cause = classify_session(os.path.join(capture, "driver", "transcript.ndjson"))
@@ -570,6 +619,7 @@ def main(argv=None):
     for name in ("--block", "--approval", "--approval-sha256", "--schedule", "--skill", "--log-at-approval",
                  "--log-now", "--deployments"):
         s.add_argument(name, required=True)
+    s.add_argument("--block-schedule", help="the dispatch's sealed block schedule, checked against the approval")
     s = sub.add_parser("classify")
     s.add_argument("--transcript", required=True)
     s = sub.add_parser("after-run")
@@ -653,9 +703,10 @@ def _run(args):
                 deployments = json.loads(_read(args.deployments).decode("utf-8"))
             except (OSError, UnicodeDecodeError, ValueError):
                 deployments = None
+            sub = _load_json_file(args.block_schedule, "the block schedule") if args.block_schedule else None
             reasons = check_dispatch(args.block, json.loads(approval_bytes.decode("utf-8")),
                                      load_stage1(schedule_raw), _read(args.log_at_approval), _read(args.log_now),
-                                     deployments)
+                                     deployments, sub)
         for r in reasons:
             print(f"dispatch: {r}")
         print(f"stage 1 dispatch of block {args.block}: " + ("ALLOWED" if not reasons else "REFUSED"))
