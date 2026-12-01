@@ -1246,7 +1246,7 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 | `sandbox_failure` | `sandbox_failure` | never | STOP (decision 7, unchanged) |
 | cut by STOP | `stopped` (an unexpected launcher outcome: exit 20, 21, 2 or other, or a STOP file) | never | STOP (unchanged) |
 
-- **Every cancellation STOPs the stage:** a `cancelled` entry, whatever its cause, is accepted only after the `stop` entry it raised (`schedule._replay`). While a STOP holds, an open block closes only as `stopped` or `cancelled`, never `completed`. `not_started` never takes `sandbox_failure`.
+- **Every cancellation STOPs the stage:** a `cancelled` entry, whatever its cause, is accepted only after the `stop` entry it raised (`schedule._replay`). While a STOP holds, an open block closes only as `stopped` or `cancelled`, never `completed`. `not_started` never takes `sandbox_failure`. **Corrected by A6.7 (findings 3 and 4):** a `cancelled` entry needs the STOP with its own cause; `stopped` is accepted only under a launcher or operator STOP; a `not_started` entry is followed at once by the `stop` with its cause.
 - **The runner** (`stage1_dispatch.after_run`) stops the stage on every outcome but "continue" and closes the block with the STOP's own cause:
   - a usage or rate limit → that resource constraint;
   - an outage-type error → `external_outage`;
@@ -1263,7 +1263,7 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
   - `run_id` (the run whose error is cited; null only for a GitHub outage before any run);
   - `run_error` {`source` cli|github, `error_type`, `http_status` or null, `request_id` or null, `utc`}: the run's own error;
   - `incident` {`provider` anthropic|github, `incident_id`, `component`, `started_utc`, `resolved_utc` or null, `raw_json`}: an official status-page incident, its JSON exactly as fetched;
-  - `window` {`start_utc`, `end_utc`}: the attempt's own interval.
+  - `window` {`start_utc`, `end_utc`}: the attempt's own interval. **Corrected by A6.7 (finding 2):** exactly the block attempt's interval in the block log (`schedule.block_attempt`).
 - **The verifier** (`outage_evidence.verify`, deterministic and offline) makes a block eligible only if all of these hold:
   - the block closed with `external_outage`;
   - the error is an outage-type error of its source: for the CLI, `api_error` or `overloaded_error`, with HTTP 500, 502, 503, 504 or 529 if a status is given; for GitHub, an Actions service failure. Never a rate limit (`rate_limit_error`, 429) and never a generic or unknown error;
@@ -1271,14 +1271,14 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
   - the raw JSON is from that provider's official status page, and is the cited incident;
   - the incident lists the cited component, which is one the run depends on (the Claude API or Claude Code; GitHub Actions);
   - the cited start and end equal the raw `started_at` and `resolved_at`;
-  - the window contains the error and overlaps the incident's interval (an unresolved incident is open-ended).
+  - the window contains the error and overlaps the incident's interval (an unresolved incident is open-ended). **Corrected by A6.7 (findings 1, 2 and 9):** the window equals the attempt's interval, the error lies inside the incident, the raw times are compared to the second, a block that never started has `run_id` null and a GitHub source, and every field is type-checked.
 
-  Beside the verifier (`schedule.evidence_run_problem`, and the resolver), the cited run must be one of the replaced block's runs.
+  Beside the verifier (`schedule.evidence_run_problem`, and the resolver), the cited run must be one of the replaced block's runs. **Corrected by A6.7 (finding 2):** its own record (the resolver, `analyze.py`) and, for a CLI source, its transcript (`merge`) must show the error.
 - **Where it is enforced:**
   - the block log: `replaced` only for a block closed by `external_outage`, at most twice;
   - `schedule.py replace-block`: now requires `--block-log` and `--outage-evidence` (`replace_block_verified`);
   - `schedule.final_block_states` (so the resolver's block events and `analyze.py`): every `replaced` entry verified (`verify_replacements`);
-  - the resolver: `--outage-evidence`; every replacement must verify;
+  - the resolver: `--outage-evidence`; every replacement must verify; **corrected by A6.7:** with `--block-log`, required for a Stage 1 schedule;
   - `analyze.py`: a Stage 1 schedule with a replacement block is refused without the block log and the evidence;
   - the gate (`check_dispatch`): every replacement in the log must verify.
 
@@ -1289,7 +1289,7 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 **A6.3 The cap:** at most 2 replacement blocks per Stage 1 schedule (`MAX_REPLACEMENTS`), one per original, never a replacement of a replacement. It is enforced by `add_block_replacement` (and so `replace-block`), `validate_stage1` (and so every block schedule and the native preflight), the log replay, and the resolver.
 
 **A6.4 The infrastructure rate (the 10% rule):**
-- **The denominator** is fixed: the original scheduled run slots, 28. More than 10% means 3 or more.
+- **The denominator** is fixed: the original scheduled run slots, 28. More than 10% means 3 or more. **Corrected by A6.7 (finding 7):** this is a proposal pending the owner's decision, not an owner decision. The code applies the pre-registered rate (every attempt that started or was cancelled) and reports the fixed-28 rate apart.
 - **The numerator** counts every infrastructure-invalid run attempt, original or replacement, failed replacements included; a successful replacement never erases its original's count.
 - **Resource constraints and interruptions count** (the conservative reading, consistent with D4, which counted usage limits as infrastructure). They are also reported apart, by class and arm (`infrastructure_invalid_by_class`).
 - **Attempts cut by STOP, or kept from starting by it, stay outside**, as §2 and §3 rule 5 fix (see "Conflicts", below).
@@ -1303,7 +1303,7 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 **Conflicts with earlier texts, not resolved here (for the owner and the coordinator):**
 1. `G3-GAP-CHECK.md` §6, decision 4 (protected), `STAGE0-SOLO.md` D4 ("the block is rerun once") and `STAGE0-PLAN.md` D4 ("at most one rerun per slot") still state the old rerun rule, as does §3 rule 2 of this record (a block that is infrastructure-invalid, cut by STOP or kept from starting by it may be replaced once). A6 follows the owner's new decision; those files and §3 were not edited.
 2. §2 and §3 rule 5 keep blocks cut by STOP (the `stopped` launcher outcomes: auth, isolation, refused, unknown exit) outside the infrastructure rate. The conservative reading would count them. This text is pre-registered, so it was kept, and the question is left open.
-3. §4 (v1) defined the rate over every attempt that started or was cancelled, original and replacement. `STAGE0-SOLO.md` D4 also says that "the >10% denominator (including cancelled runs)" is fixed in advance. A6.4 replaces the denominator with the fixed 28, by the coordinator's instruction. With up to 2 replacements it is stricter: 3 of 28 exceeds, where 3 of 31 did not. Whether this needs the owner's explicit word over D4 is left to the owner.
+3. §4 (v1) defined the rate over every attempt that started or was cancelled, original and replacement. `STAGE0-SOLO.md` D4 also says that "the >10% denominator (including cancelled runs)" is fixed in advance. A6.4 replaces the denominator with the fixed 28, by the coordinator's instruction. With up to 2 replacements it is stricter: 3 of 28 exceeds, where 3 of 31 did not. Whether this needs the owner's explicit word over D4 is left to the owner. **Corrected by A6.7:** until the owner decides, D4's denominator applies.
 
 **Tests:** `live/test_stage1_a6.py`, 15 cases. They cover:
 - the shared taxonomy;
@@ -1351,7 +1351,7 @@ They fail at `30b40ef`: the module does not import there (no `outage_evidence.py
 4. **Concurrency:** `cancel-in-progress: false` and `queue: max`. The gate stays authoritative for order (A5.11).
 5. **Blinding:** no agent stdout or stderr, transcript, code, scorer output, scores or token counts in the Actions log; only neutral heartbeat or status lines; no `tee` and no `set -x`.
 6. **Checkpoints** (owner decision): encrypted, public-key checkpoints of the transcript every 1–2 minutes, the runner never holding the decryption key, and a per-run evidence inventory even when nothing survived.
-7. **Deployment provenance:** each deployment tied to its approved workflow run, and an unexpected deployment refused. The final listing is read with `per_page=100`, all pages, verified complete and archived (A5.12), with the analysis-time verifier of every `not_started` entry's deployment.
+7. **Deployment provenance:** each deployment tied to its approved workflow run, and an unexpected deployment refused. The final listing is read with `per_page=100`, all pages, verified complete and archived (A5.12), with the analysis-time verifier of every `not_started` entry's deployment. **Added by A6.7 (finding 5):** the gate compares the deployment's `created_at` with the time of the log's last entry.
 8. **Subscription operating conditions:** no other Claude usage during Stage 1; a cool-down after a resource constraint (recorded in the clearing note); UTC timestamps throughout; token use per run, by arm.
 9. **The operator's actions:**
    - **permitted:** dispatching the next block in order; logging the outcomes the job printed; recording a cool-down or a review in a `stop_cleared` note; archiving the outage evidence;
@@ -1369,3 +1369,141 @@ They fail at `30b40ef`: the module does not import there (no `outage_evidence.py
     - a removed evidence artifact;
     - plus the reproductions of A5.11 and A5.12.
 11. **The admin-trust residual:** the owner is the repository administrator, so no in-repo check can prevent a deliberate rewrite of the log, the evidence or the workflow. This is documented and accepted; the hashes (the log's head SHA-256, the evidence bundles, the final listing) are anchored publicly.
+
+**A6.7 Fixes from the independent review of 977bf6e (2026-12-01)**
+
+An independent breaker reviewed `a0b9564..977bf6e`. The orchestrator re-ran its key reproductions, and each showed the reported behaviour. Every fix below is a new commit, and each has a regression test in `live/test_stage1_a67.py` (23 tests). Each test class fails at `977bf6e`, with one exception, noted under finding 10. Where a case must show what `977bf6e` accepted, its raw incident times are whole seconds, so only the A6.7 rule refuses it.
+
+**Finding 1, blocking: real status-page incidents were all refused.**
+- **The defect:** the cited `started_utc` and `resolved_utc` are whole-second times, and they had to equal the raw `started_at` and `resolved_at` exactly. Real Statuspage times carry milliseconds: 49 of the last 50 Anthropic incidents, and 50 of 50 GitHub incidents, have a non-zero fraction (for example `2026-11-27T10:34:01.796Z` on status.claude.com). The fixtures used `.000Z`, which hid this.
+- **The fix:** the raw times are floored to the whole second (`outage_evidence._status_time`); the cited value stays a whole second.
+- **The fixtures** now give the raw times non-zero milliseconds (`.796Z`, `.312Z`).
+- **Test:** `F1MillisecondsTests`. Fractions of `.000`, `.5`, `.796`, `.999` all floor to the cited second, and a cited second one later is refused.
+
+**Finding 2, blocking: the outage evidence was not bound to the block attempt.**
+- **The defects:**
+  - (a) the window was never compared with the block log: a block run on 2026-12-20 was accepted with a window and an incident of 2026-12-01;
+  - (b) the error had to lie inside the window, not inside the incident;
+  - (c) the cited run's own record was never read: the resolver accepted a replacement whose cited run was a clean, valid, fully correct run;
+  - (d) a null `run_id` was accepted for a block that started;
+  - (e) CLI-sourced evidence was accepted for a block that never started.
+- **The fix:**
+  - **The attempt:** `schedule.block_attempt(log, block)` gives the block attempt as the log records it: its state, its cause, and its interval. A block that started runs from its `started` entry to its closing entry. A block logged `not_started` runs from the entry before (the moment it became due) to its `not_started` entry.
+  - **The verifier** now takes that attempt, `outage_evidence.verify(record, block, attempt)`, and adds four rules:
+    - the window must equal the attempt's interval exactly;
+    - the error must lie inside the incident as well as inside the window;
+    - a block that never started has `run_id` null and a GitHub source;
+    - a block that started names the run whose error is cited.
+
+    The `verify` command now takes `--block-log`, not `--cause`.
+  - **The cited run's own record:**
+    - a CLI-sourced record cites a run recorded with the provider error that `run_status.py` writes when a session ends on one (`stage1_record.run_cause`: infrastructure, `provider_error`; in `analyze.py`, `stage1_infrastructure_cause`);
+    - a GitHub record that names a run cites an infrastructure-invalid run, never a clean or valid one. A run with no record counts, since the runner may have been lost.
+  - **The transcript, where it exists:** a CLI-sourced record must agree with the cited run's transcript, whose `classify_session` is `external_outage` (`stage1_dispatch.evidence_transcript_problem`). `merge` checks this on the per-block stores, and also verifies every replacement against the log; it takes `--outage-evidence`.
+  - **The resolver** takes `--block-log`. It is required for a Stage 1 schedule, and a named log that is missing is refused. A schedule with a replacement block is never resolved without the log. The `--blocks` events must be exactly the log's (`stage1_dispatch.block_events`), and every replacement is verified against the log (`schedule.final_block_states`).
+- **Which caller enforces which binding:**
+
+  | Caller | The attempt in the log (window, state, source, run named) | The cited run is the block's | The cited run's own record | Its transcript |
+  |---|---|---|---|---|
+  | `schedule.py replace-block` (`replace_block_verified`) | yes | yes | no | no |
+  | the gate (`check_dispatch`, `verify_replacements`) | yes | yes | no | no |
+  | `block-events`, `final_block_states` | yes | yes | no | no |
+  | `merge` | yes | yes | no | yes (a CLI source) |
+  | the resolver, with `--block-log` | yes | yes | yes (results record) | no |
+  | `analyze.py` | yes | yes | yes (`run-status.json`) | no |
+  | `outage_evidence.py verify` | yes | no | no | no |
+
+- **What stays for part B:**
+  - building the record from a run's capture (the error type, HTTP status, request ID and time, from the transcript and the CLI's own error);
+  - archiving the incident JSON as fetched;
+  - calling `evidence_transcript_problem` when the record is built, before `replace-block`;
+  - checking the pinned names (status-page components, URLs, the JSON shape, the CLI's error types) against archived pages and the pinned CLI (A6.2, "Not verified").
+- **Test:** `F2BindingTests` (a to e: each of the reviewer's cases, plus a window one minute off at either end) and `F2TranscriptTests` (a clean end, a rate limit, a timeout and a missing transcript are refused at `merge`; so is a replacement without evidence).
+
+**Finding 3, blocking: a closing entry under a STOP was not tied to the STOP's cause.**
+- **The defect:**
+  - `stop operator`, then `cancelled B01 usage_limit`, then `stop_cleared "reviewed"` was accepted, so the cool-down was bypassed;
+  - `stop usage_limit`, then `cancelled B01 external_outage` was accepted, so a limit was relabelled as replaceable;
+  - three paired usage-limit blocks logged `stopped` under the same STOPs gave 0 of 28 and the limit not exceeded, where `cancelled` gave 6 of 28, exceeded. So the 10% rule could be evaded.
+- **The fix:**
+  - a `cancelled` entry needs the STOP in force to have its own cause (the STOP logged after the block started);
+  - `stopped` is accepted only under a launcher or operator STOP (`schedule.LAUNCHER_STOP_CAUSES`: `isolation_failure`, `auth_blocked`, `launcher_refused`, `launcher_error`, `operator`), never under an A6 block cause.
+  - `after_run` already matched this: every decision cancels with its STOP's own cause, or stops under a launcher cause. The test of every runner decision checks this.
+- **Test:** `F3StopCauseTests`; and `test_f2_under_a_stop_an_open_block_closes_only_as_stopped` (in `test_stage1_dispatch.py`), which asserted that the mismatch was allowed, now checks every STOP cause against every closing.
+
+**Finding 4, should-fix: a `not_started` entry never stopped the stage.**
+- **The defect:** `not_started B01 <cause>`, then `started B02`, was accepted with no STOP, for every A6 cause.
+- **The fix:**
+  - the next entry after a `not_started` entry must be the `stop` with the same cause, which is consistent with A5.12 (no `not_started` while a STOP holds);
+  - a log that ends right after the `not_started` entry leaves the block unresolved: the gate refuses the next dispatch until the STOP line is there, `final_block_states` refuses to read the stage, and `next` holds every unstarted block.
+- **Test:** `F4NotStartedStopTests`.
+
+**Finding 5, should-fix: the cool-down was not enforced, and log times could go back.**
+- **The fix:**
+  - the entries' times never go back;
+  - a resource STOP's cool-down ends strictly after the STOP's time;
+  - its `stop_cleared` entry is logged no earlier than the cool-down's end. With times that never go back, no block starts inside the cool-down either.
+- **Part B note (adds to A5.9 and A6.6):** the gate compares the deployment's `created_at` with the time of the log's last entry, and refuses a deployment created before it (for example, during a cool-down).
+- **Test:** `F5TimeTests` (a backdated STOP, a cool-down ending at the STOP, a clearing inside the cool-down, a time that goes back).
+
+**Finding 6, should-fix: an api_retry `timeout` was classed as an external outage.** It is now `unknown_error`, an interruption that is never replaced (`stage1_dispatch.UNKNOWN_ERRORS`). `outage_evidence.OUTAGE_ERROR_TYPES` never listed it. **Test:** `F6TimeoutTests`.
+
+**Finding 7, should-fix: the fixed denominator of 28 is not an owner decision.**
+- **Corrected:** it came from GPT's brainstorm and the coordinator's instruction, not from an owner answer, and A6.4 presented it as settled. **A6.4's fixed denominator of 28 is a proposal, pending the owner's decision.**
+- **What the code applies:** the pre-registered rate (§4 v1; `STAGE0-SOLO.md` D4): infrastructure-invalid attempts over every attempt that started or was cancelled, originals and replacements. `infrastructure_limit_exceeded` and `infrastructure_rate_denominator` use it.
+- **The proposal is reported apart:** `infrastructure_rate_fixed_denominator_pending_owner_decision` gives `status`, `denominator` (28), `infrastructure_invalid_rate` and `infrastructure_limit_exceeded`, and is never applied. The `stage1_record.py` docstring no longer lists it among the owner decisions.
+- **The cap and the rate together:**
+  - one paired-block outage already makes 2 invalid attempts;
+  - two verified paired-block outages with clean replacements exceed the limit under either denominator (4 of 32 pre-registered; 4 of 28 fixed);
+  - a paired and a calibration outage give 3 of 31 (within) or 3 of 28 (exceeded), so the two rules can disagree.
+
+  So the cap of 2 can be used without invalidating the stage only for single-run calibration blocks, or for one paired block.
+- **Test:** `F7RateTests`.
+
+**Finding 8, nit: a sandbox failure cut by STOP was reported as `run_level`.** `infrastructure_invalid_by_class` now takes a sandbox failure first: the attempt's own flag, then the block rule's trigger for its sibling. In a block cancelled for another cause, the run with the sandbox failure is classed by it. **Test:** `F8ClassTests`.
+
+**Finding 9, nit: a malformed field could crash the verifier.**
+- **The defect:** an unhashable `source` raised `TypeError`, and the command exited 1 with a traceback. A float `schema_version` (1.0) and a float `http_status` (529.0) were accepted.
+- **The fix:**
+  - every field the verifier uses is type-checked before use; a boolean, a float or a list is never an integer or a string;
+  - the page URL and the incident ID must be text;
+  - the raw JSON, and the evidence file read by the command, may not repeat a key (`object_pairs_hook`): a repeated key is refused, never read the last-wins way;
+  - the command keeps its contract: 0 eligible, 1 not, 2 unreadable.
+- **Test:** `F9TypeTests`.
+
+**Finding 10, nit: weak tests.**
+- **New tests:** an error before the window's start (but inside the incident), raw times without a time zone, and the `classify` command's help. Its help, and the module's, now name the A6 causes, not "service outage".
+- **Exception to "fails at 977bf6e":** the time-zone refusal and the error-before-window refusal were already enforced at `977bf6e`, only untested. Their tests cannot show a defect there. The first does pass at `977bf6e`; the second fails there only through the verifier's changed signature.
+- **Test:** `F10WeakTestTests`.
+
+**The suggested hardening:**
+- **Implemented:**
+  - duplicate keys are refused (finding 9);
+  - a transcript with a malformed line classifies as `unknown_error` and counts as a CLI error, never as a clean end or an outage (`classify_session`, `terminal_cli_error`; a killed session's truncated last line is still dropped, not counted; `AlsoTests`);
+  - the `--blocks` events are bound to the log in the resolver (finding 2).
+- **Which callers read the block states from the log itself:** `block-events` (which writes `--blocks`), `final_block_states` (and so `analyze.py`), the gate, `merge`, and the resolver with `--block-log`, which refuses `--blocks` events that differ from the log's. The resolver alone still accepts `--blocks` without a log, and only for a schedule that is not a Stage 1 schedule (the synthetic test schedules).
+
+**Test changes elsewhere, where a rule changed:**
+- log fixtures give each entry its own increasing time, follow every `not_started` with its STOP, and clear a resource STOP at its cool-down's end;
+- evidence fixtures are bound to their attempt (`a6_fixtures.for_attempt`);
+- every cited run has the provider error in its record and an outage in its transcript;
+- the resolver tests that used a synthetic replacement now use a real Stage 1 schedule with its log (`test_stage1_record.Stage1RecordTests.replaced_stage`);
+- `test_f2_under_a_stop_an_open_block_closes_only_as_stopped` checks finding 3 in full.
+
+The live suite has 446 tests.
+
+**Removed as implied by the broken-on-purpose pass:** these checks never decided anything that a later check did not also decide:
+- the attempt-state check (only a `cancelled` or `not_started` entry takes `external_outage`);
+- the string checks on the block parameter, the error type, the provider and the component (each one's membership test refuses a non-string);
+- the `== state` condition in `block_attempt` (a block closes once).
+
+**Broken on purpose (`PYTHONDONTWRITEBYTECODE=1`, the whole live suite):** 63 rules in all. The first pass broke 58, one at a time, and caught 39. Of the 19 survivors:
+- 6 were implied and are removed (listed above);
+- 13 got a test: a not_started block's evidence, both ways; a window off at its start, and at its end; a page URL and an incident ID that are not text; a repeated key in the evidence file; a GitHub record citing a clean run, in the resolver and in `analyze.py`; a not_started attempt's start; the two denominators disagreeing; a named block log that is missing; a sandbox failure in a block cancelled for another cause.
+
+Then all 51 applicable rules were caught, and so were the 5 rules added after: the attempt-cause check in its new form, and `merge`'s four checks. That makes 56 of 56.
+
+**Not done, or open:**
+- the earlier mutant lists were only partly re-run: the scratchpad directory that held them was deleted during this round, and only part could be recovered from the session (the A6 list (57 rules) and 126 of the 163 earlier rules were recovered, and A6.8 re-runs them);
+- `CONTRACT` stays "STAGE1-RECORD.md v5", since A6 has not been merged and no record exists;
+- the residual of A6.6 item 11 (the administrator can rewrite the log) is unchanged.
