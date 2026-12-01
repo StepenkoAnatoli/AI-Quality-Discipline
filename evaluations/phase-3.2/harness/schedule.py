@@ -1230,8 +1230,7 @@ def main(argv=None):
         with open(args.schedule, encoding="utf-8") as handle:
             schedule = json.load(handle)
         try:
-            with open(args.outage_evidence, encoding="utf-8") as handle:
-                evidence = json.load(handle)
+            evidence = outage_evidence.load(args.outage_evidence)  # A6.9 (B6): the one reader, no repeated key
             entries = replace_block_verified(schedule, args.block, args.reason, load_block_log(args.block_log),
                                              evidence)
         except (OSError, ValueError) as exc:

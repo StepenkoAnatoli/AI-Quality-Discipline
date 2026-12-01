@@ -50,6 +50,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, HARNESS)
 import cc_adapter  # noqa: E402
 import check_single_use  # noqa: E402
+import outage_evidence  # noqa: E402
 import results_record  # noqa: E402
 import schedule  # noqa: E402
 import stage1_record  # noqa: E402
@@ -661,6 +662,17 @@ def _load_json_file(path, what):
         raise DispatchError(f"{what} is unreadable") from None
 
 
+def _load_evidence(path):
+    """The outage evidence file ({block: record}), read by the one reader that refuses a repeated key, an over-long
+    integer or nesting too deep (outage_evidence.load; A6.9, B6), never the last-wins way."""
+    try:
+        return outage_evidence.load(path)
+    except OSError:
+        raise DispatchError("the outage evidence is unreadable") from None
+    except outage_evidence.EvidenceError as exc:
+        raise DispatchError(f"the outage evidence is unreadable: {exc}") from None
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="command", required=True)
@@ -770,7 +782,7 @@ def _run(args):
         return 0
     if args.command == "block-events":
         sched = load_stage1(_read(args.schedule))
-        evidence = _load_json_file(args.outage_evidence, "the outage evidence") if args.outage_evidence else None
+        evidence = _load_evidence(args.outage_evidence) if args.outage_evidence else None
         events = block_events(schedule.parse_block_log(_read(args.log)), sched, evidence)
         _write_new(args.out, (json.dumps(events, indent=2, sort_keys=True) + "\n").encode("utf-8"))
         print(f"[stage1-dispatch] block events for {len(events)} blocks written")
@@ -787,8 +799,7 @@ def _run(args):
             reasons = check_dispatch(args.block, json.loads(approval_bytes.decode("utf-8")),
                                      load_stage1(schedule_raw), _read(args.log_at_approval), _read(args.log_now),
                                      deployments, sub,
-                                     _load_json_file(args.outage_evidence, "the outage evidence")
-                                     if args.outage_evidence else None)
+                                     _load_evidence(args.outage_evidence) if args.outage_evidence else None)
         for r in reasons:
             print(f"dispatch: {r}")
         print(f"stage 1 dispatch of block {args.block}: " + ("ALLOWED" if not reasons else "REFUSED"))
@@ -801,7 +812,7 @@ def _run(args):
         print(json.dumps(after_run(args.exit, args.capture, args.run_id, args.task, args.group, stop), sort_keys=True))
         return 0
     if args.command == "merge":
-        evidence = _json_bytes(_read(args.outage_evidence), "the outage evidence") if args.outage_evidence else None
+        evidence = _load_evidence(args.outage_evidence) if args.outage_evidence else None
         summary = merge(_read(args.schedule), _read(args.log), args.store, args.out, evidence)
         print(f"[stage1-dispatch] merged {len(summary['blocks'])} block store(s), {summary['captures']} capture(s)")
         return 0

@@ -134,6 +134,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import difficulty  # noqa: E402
+import outage_evidence  # noqa: E402
 import run_status  # noqa: E402
 import schedule as schedule_py  # noqa: E402
 
@@ -159,6 +160,18 @@ def _load(path):
             data = json.load(handle)
     except (OSError, ValueError) as exc:
         raise AnalysisError(f"{path}: unreadable or malformed JSON ({exc})")
+    if not isinstance(data, dict):
+        raise AnalysisError(f"{path}: expected a JSON object")
+    return data
+
+
+def _load_evidence(path):
+    """The outage evidence ({block: record}) through its one reader (outage_evidence.load; A6.9, B6): a repeated
+    key, an over-long integer or nesting too deep is refused, never read the last-wins way."""
+    try:
+        data = outage_evidence.load(path)
+    except (OSError, ValueError) as exc:
+        raise AnalysisError(f"{path}: unreadable outage evidence ({exc})")
     if not isinstance(data, dict):
         raise AnalysisError(f"{path}: expected a JSON object")
     return data
@@ -781,7 +794,7 @@ def main(argv=None):
                 raise AnalysisError("--block-log names no file")
         except (OSError, schedule_py.BlockLogError) as exc:
             raise AnalysisError(f"block log: {exc}")
-        evidence = _load(args.outage_evidence) if args.outage_evidence else None
+        evidence = _load_evidence(args.outage_evidence) if args.outage_evidence else None
         rows, problems = resolve_slots(_load(args.schedule), args.captures, args.scores, block_log, evidence)
         report = analyse(rows, problems)
         feedback = None

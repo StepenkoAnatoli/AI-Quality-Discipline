@@ -38,7 +38,9 @@ Eligible only if ALL hold (deterministic; the same record always gives the same 
     * the error lies inside the window, and inside the incident's interval (an unresolved incident is open-ended),
       at whole-second precision;
     * every field has its type (a boolean, a float or a list is never an integer or a string), and the raw JSON has
-      no duplicate key.
+      no duplicate key. A6.9 (B6): one reader, loads(), reads every evidence file and every raw incident JSON; it
+      refuses a repeated key, an integer of more than MAX_INT_DIGITS digits, NaN or Infinity, and nesting too deep,
+      as EvidenceUnreadable (the command's exit 2), never as a parser error or a traceback.
 
 NOT VERIFIED against the live status pages: the component names, the page URLs and the incident JSON shape
 (Atlassian Statuspage v2: {"page": {"url"}, "incident": {"id", "started_at", "resolved_at", "components": [{"name"}]}})
@@ -75,6 +77,14 @@ class EvidenceError(ValueError):
     """The evidence does not make the block replacement-eligible."""
 
 
+class EvidenceUnreadable(EvidenceError):
+    """The evidence (or its raw incident JSON) cannot be read one way only: not JSON, a repeated key, an integer
+    longer than MAX_INT_DIGITS digits, a non-finite number, or nesting deeper than the parser allows (A6.9, B6)."""
+
+
+MAX_INT_DIGITS = 32  # far beyond any ID, status or count the record holds; a longer one is never read
+
+
 def _utc(value, what):
     if not isinstance(value, str) or not _UTC.fullmatch(value):
         raise EvidenceError(f"{what} is not YYYY-MM-DDTHH:MM:SSZ")
@@ -101,8 +111,53 @@ def _status_time(value, what):
 def _no_duplicates(pairs):
     keys = [k for k, _ in pairs]
     if len(keys) != len(set(keys)):
-        raise EvidenceError("the raw JSON repeats a key (it could be read two ways)")
+        raise EvidenceUnreadable("a key is repeated (it could be read two ways)")
     return dict(pairs)
+
+
+def _parse_int(text):
+    if len(text.lstrip("-")) > MAX_INT_DIGITS:
+        raise EvidenceUnreadable(f"an integer has more than {MAX_INT_DIGITS} digits")
+    return int(text)
+
+
+def _parse_float(text):
+    value = float(text)
+    if value != value or value in (float("inf"), float("-inf")):
+        raise EvidenceUnreadable("a number is not finite")
+    return value
+
+
+def _no_constant(name):
+    raise EvidenceUnreadable(f"{name} is not JSON")
+
+
+def loads(data, what="the outage evidence"):
+    """The one reader of outage evidence, used wherever it is read (A6.9, B6): the evidence file of
+    `outage_evidence.py verify` and `schedule.py replace-block`, the {block: record} file of the gate, `block-events`,
+    `merge`, the resolver and analyze.py, and each record's raw incident JSON. Raises EvidenceUnreadable for text
+    that is not JSON, a repeated key (never read the last-wins way), an over-long integer, NaN or Infinity, or nesting
+    the parser cannot follow; never a ValueError or RecursionError of the parser's own."""
+    if isinstance(data, (bytes, bytearray)):
+        try:
+            data = bytes(data).decode("utf-8")
+        except UnicodeDecodeError:
+            raise EvidenceUnreadable(f"{what} is not UTF-8") from None
+    if not isinstance(data, str):
+        raise EvidenceUnreadable(f"{what} is not text")
+    try:
+        return json.loads(data, object_pairs_hook=_no_duplicates, parse_int=_parse_int, parse_float=_parse_float,
+                          parse_constant=_no_constant)
+    except EvidenceUnreadable as exc:
+        raise EvidenceUnreadable(f"{what}: {exc}") from None
+    except (ValueError, RecursionError):
+        raise EvidenceUnreadable(f"{what} is not JSON (or nests too deeply to read)") from None
+
+
+def load(path, what="the outage evidence"):
+    """loads() of a file's bytes. OSError (no such file) propagates."""
+    with open(path, "rb") as handle:
+        return loads(handle.read(), what)
 
 
 def _int(value):
@@ -157,10 +212,7 @@ def verify(record, block, attempt):
         raise EvidenceError("the incident's component is not one the run depends on")
     if not isinstance(inc["raw_json"], str):
         raise EvidenceError("the incident's raw JSON is not the fetched text")
-    try:
-        raw = json.loads(inc["raw_json"], object_pairs_hook=_no_duplicates)
-    except json.JSONDecodeError:
-        raise EvidenceError("the incident's raw JSON is not JSON") from None
+    raw = loads(inc["raw_json"], "the incident's raw JSON")
     page = raw.get("page") if isinstance(raw, dict) else None
     incident = raw.get("incident") if isinstance(raw, dict) else None
     if not isinstance(page, dict) or not isinstance(page.get("url"), str) \
@@ -210,8 +262,7 @@ def main(argv=None):
     args = p.parse_args(argv)
     import schedule  # here, not at the top: schedule.py imports this module
     try:
-        with open(args.evidence, encoding="utf-8") as handle:
-            record = json.load(handle, object_pairs_hook=_no_duplicates)
+        record = load(args.evidence)
         log = schedule.load_block_log(args.block_log)
         if log is None:
             raise OSError("no block log")
@@ -220,6 +271,9 @@ def main(argv=None):
         return 2
     try:
         verify(record, args.block, schedule.block_attempt(log, args.block))
+    except EvidenceUnreadable as exc:  # the raw incident JSON (B6): unreadable, exit 2, never a traceback
+        print(f"outage evidence: unreadable: {exc}")
+        return 2
     except EvidenceError as exc:
         print(f"outage evidence: NOT ELIGIBLE: {exc}")
         return 1
