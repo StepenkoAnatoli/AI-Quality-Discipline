@@ -370,12 +370,15 @@ def run_cause(run, results, score, review):
             if mode == SCOPE_OUTCOME_MODE:
                 return "unattributed", "record_malformed"
             return "agent", "scope_violation"
-        if SCOPE_REASON in reasons:
-            return "unattributed", "scope_violation_with_other_reasons"
+        # A6.9 (the independent review of 6932857): a provider error or a launcher stop is infrastructure even with
+        # the scope reason beside it (it invalidates the run whatever the agent did), so it cancels its block and
+        # counts in the invalid-attempt burden; before, the scope reason made it unattributed and left it outside.
         if any(PROVIDER_MARK in x for x in reasons):
             return "infrastructure", "provider_error"
         if any(LAUNCHER_MARK in x for x in reasons):
             return "infrastructure", "launcher_stopped"
+        if SCOPE_REASON in reasons:
+            return "unattributed", "scope_violation_with_other_reasons"
         return "infrastructure", "run_invalid"
     if results.get("arm_matches") is not True or (run["group"] == "control" and results.get("loaded") is not False):
         return "infrastructure", "arm_mismatch"

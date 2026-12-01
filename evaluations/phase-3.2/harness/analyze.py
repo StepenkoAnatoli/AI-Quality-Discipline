@@ -391,9 +391,10 @@ def _read_status(path, run_id):
 def stage1_infrastructure_cause(status):
     """The cause stage1_record.run_cause classes as infrastructure, as far as run-status.json shows it, or None.
 
-    None (no run-status.json) is `no_record`. An invalid run is infrastructure unless the scope reason is among its
-    reasons (an agent failure, or unattributed with other reasons, there): `provider_error`, `launcher_stopped` or
-    `run_invalid`. A valid run is not, here: the resolver's other infrastructure causes (`sandbox_failure` from the
+    None (no run-status.json) is `no_record`. An invalid run with a provider error or a launcher stop is
+    `provider_error` or `launcher_stopped`, the scope reason beside it or not (A6.9); otherwise it is infrastructure
+    (`run_invalid`) unless the scope reason is among its reasons (an agent failure, or unattributed with other
+    reasons, there). A valid run is not, here: the resolver's other infrastructure causes (`sandbox_failure` from the
     placeholders, `arm_mismatch` from the results record) and the block log's are not in run-status.json."""
     if status is None:
         return "no_record"
@@ -402,12 +403,12 @@ def stage1_infrastructure_cause(status):
     reasons = status.get("invalid_reasons")
     if not isinstance(reasons, list) or not all(isinstance(x, str) for x in reasons):
         return None  # record_malformed there: unattributed, never infrastructure
-    if run_status.SCOPE_REASON in reasons:
-        return None
-    if any(PROVIDER_MARK in x for x in reasons):
+    if any(PROVIDER_MARK in x for x in reasons):  # A6.9: with or without the scope reason beside it
         return "provider_error"
     if any(LAUNCHER_MARK in x for x in reasons):
         return "launcher_stopped"
+    if run_status.SCOPE_REASON in reasons:
+        return None
     return "run_invalid"
 
 

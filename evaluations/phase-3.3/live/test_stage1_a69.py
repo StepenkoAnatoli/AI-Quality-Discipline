@@ -254,5 +254,36 @@ class B7StopCutClassTests(Base):
                                     "operator": len(self.blocks[last])})
 
 
+class ScopeWithProviderErrorTests(Base):
+    """The breaker's note, confirmed: an invalid run with both the scope reason and a provider error (or a launcher
+    stop) was unattributed, so it neither cancelled its block nor counted in the burden. It is infrastructure."""
+
+    def test_an_infrastructure_mark_beside_the_scope_reason_is_infrastructure(self):
+        import analyze
+        mode = s1.SCOPE_OUTCOME_MODE
+        b = self.paired[0]
+        for mark, cause in ((fx.PROVIDER_REASON, "provider_error"), ("launcher stopped at step 'x'",
+                                                                       "launcher_stopped")):
+            with self.subTest(cause=cause):
+                mixed = tr.invalid(s1.SCOPE_REASON, mark)
+                mixed["results"].update(validity_mode=mode, scope_violation=True)
+                attempts = self.attempts(special={self.control(b)["run_id"]: mixed})
+                self.assertIsNone(s1.mode_contradiction(attempts[self.control(b)["run_id"]]["results"]))
+                runs = [dict(r, block="b1") for r in self.blocks[b]]
+                rec = s1.resolve({"runs": runs}, {r["run_id"]: attempts[r["run_id"]] for r in runs},
+                                 {"b1": tr.done()})
+                control = next(x for x in rec["slots"] if x["group"] == "control")
+                self.assertEqual((control["disposition"], control["cause"]), ("infrastructure", cause))
+                self.assertEqual(rec["blocks"]["b1"], "infrastructure_invalid")  # its block is cancelled (D4)
+                self.assertEqual(rec["summary"]["infrastructure_invalid_attempts"], 2)  # and both count
+                status = {"valid": False, "invalid_reasons": [s1.SCOPE_REASON, mark]}
+                self.assertEqual(analyze.stage1_infrastructure_cause(status), cause)  # analyze.py's block rule agrees
+        other = tr.invalid(s1.SCOPE_REASON, "no export analysed")  # any other mix stays unattributed
+        other["results"].update(run_id="x", task="H4", group="control")
+        self.assertEqual(s1.run_cause({"run_id": "x", "task": "H4", "group": "control"},
+                                      tr.stamp_v2(other)["results"], None, None),
+                         ("unattributed", "scope_violation_with_other_reasons"))
+
+
 if __name__ == "__main__":
     unittest.main()
