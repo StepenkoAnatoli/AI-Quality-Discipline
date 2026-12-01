@@ -592,12 +592,6 @@ def resolve(schedule, attempts, block_events, sandbox_reviews=None, outage_evide
     for run_id, entry in sorted(attempts.items()):
         check_timeout(run_id, entry.get("results") if isinstance(entry, dict) else None)
     replacement = _replacements(blocks)
-    block_out, attempt_out = {}, {}
-    for block, members in blocks.items():
-        recs, status = _resolve_block(members, attempts, block_events.get(block))
-        block_out[block] = status
-        for r in recs:
-            attempt_out[r["run_id"]] = r
     if len(replacement) > MAX_REPLACEMENTS:
         raise ContractError(f"{len(replacement)} replacement blocks: at most {MAX_REPLACEMENTS} per stage (A6)")
     evidence = outage_evidence_by_block if isinstance(outage_evidence_by_block, dict) else {}
@@ -606,8 +600,15 @@ def resolve(schedule, attempts, block_events, sandbox_reviews=None, outage_evide
                             "the replaced block's attempt there (A6.7)")
     if block_log is not None and _log_events(block_log, schedule, evidence) != block_events:
         # A6.7: the --blocks file is the log's, never a separate claim (a cause relabelled there would move a block
-        # in or out of the infrastructure rate, or make it look replaceable).
+        # in or out of the infrastructure rate, or make it look replaceable). The log, its replacement verdicts
+        # (A6.8) and their evidence are read first, before any block is resolved.
         raise ContractError("the block events are not the block log's (stage1_dispatch.py block-events)")
+    block_out, attempt_out = {}, {}
+    for block, members in blocks.items():
+        recs, status = _resolve_block(members, attempts, block_events.get(block))
+        block_out[block] = status
+        for r in recs:
+            attempt_out[r["run_id"]] = r
     for original in replacement:
         # A6 ("Adopt consensus"): eligibility is derived, never supplied. _log_events verified the evidence against
         # the block attempt in the log (an external outage, its window, its cited run one of the block's).
