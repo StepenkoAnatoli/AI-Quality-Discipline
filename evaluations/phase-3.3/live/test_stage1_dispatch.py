@@ -31,9 +31,12 @@ import stage1_record as s1  # noqa: E402
 import task_pack  # noqa: E402
 import test_check_approval_commit as tcac  # noqa: E402  (its git helpers; its tests are not re-run from here)
 import test_stage1_schedule as ts  # noqa: E402  (its fixtures)
+import a6_fixtures  # noqa: E402
 
 MODEL = ts.MODEL
 UTC = "2026-12-01T10:00:00Z"
+# A6: every cancellation comes with a stage STOP, and a resource STOP is cleared with a cool-down note.
+COOL = "cool-down until 2026-12-01T11:00:00Z; reviewed in git"
 with open(os.path.join(ROOT, d.SKILL_PATH), "rb") as _h:
     SKILL_BYTES = _h.read()
 MOCK = os.path.join(LIVE, "..", "dryrun", "mock_claude.py")
@@ -255,8 +258,9 @@ class BlockLogTests(Base):
         seq = sealed_sequence(self.sched)
         first_r = seq[16]
         steps = self.in_order({
-            self.paired: [("started", self.paired, None, None), ("cancelled", self.paired, "usage_limit", None)],
-            self.calib: [("not_started", self.calib, "service_outage", None)],
+            self.paired: [("started", self.paired, None, None), ("stop", None, "external_outage", None),
+                          ("cancelled", self.paired, "external_outage", None), ("stop_cleared", None, None, "review in git")],
+            self.calib: [("not_started", self.calib, "external_outage", None)],
             last: [("started", last, None, None), ("stop", None, "sandbox_failure", None),
                    ("cancelled", last, "sandbox_failure", None), ("stop_cleared", None, None, "review in git")],
             stopped: [("started", stopped, None, None), ("stop", None, "operator", None),
@@ -266,9 +270,15 @@ class BlockLogTests(Base):
         data = write_log(self.path("log"), self.sched, steps)
         log = schedule.parse_block_log(data)
         self.assertEqual((log["stop"], log["open"], len(log["entries"])), ("operator", None, len(steps) + 1))
-        events = d.block_events(log, self.sched)
-        self.assertEqual(events[self.paired], {"state": "cancelled", "cause": "usage_limit"})
-        self.assertEqual(events[self.calib], {"state": "not_started", "cause": "service_outage"})
+        evidence = {self.paired: a6_fixtures.evidence(self.paired, run_id=self.blocks[self.paired][0]["run_id"]),
+                    self.calib: a6_fixtures.evidence(self.calib, run_id=None, source="github", provider="github",
+                                                     error_type="actions_service_unavailable", http_status=503,
+                                                     component="Actions")}
+        with self.assertRaisesRegex(d.DispatchError, "not replacement-eligible"):
+            d.block_events(log, self.sched)  # A6: no replacement without its verified evidence
+        events = d.block_events(log, self.sched, evidence)
+        self.assertEqual(events[self.paired], {"state": "cancelled", "cause": "external_outage"})
+        self.assertEqual(events[self.calib], {"state": "not_started", "cause": "external_outage"})
         self.assertEqual(events[last], {"state": "cancelled", "cause": "sandbox_failure"})
         self.assertEqual(events[stopped], {"state": "cancelled", "cause": "stop"})
         self.assertEqual(events[self.paired + "-R"], {"state": "completed"})
@@ -292,18 +302,18 @@ class BlockLogTests(Base):
             "cancelled without a start": [("cancelled", p, "usage_limit", None)],
             "completed twice": ran(p) + [("completed", p, None, None)],
             "stopped without a STOP": [("started", p, None, None), ("stopped", p, "stop", None)],
-            "not started after it started": [("started", p, None, None), ("not_started", p, "service_outage", None)],
+            "not started after it started": [("started", p, None, None), ("not_started", p, "external_outage", None)],
             "not started by STOP without a STOP": [("not_started", p, "stop", None)],
             "a completed block replaced (no rerun for wrong code)": ran(p) + [("replaced", p, None, "x")],
             "an open block replaced": [("started", p, None, None), ("replaced", p, None, "x")],
-            "a block replaced twice": [("not_started", p, "service_outage", None), ("replaced", p, None, "x"),
+            "a block replaced twice": [("not_started", p, "external_outage", None), ("replaced", p, None, "x"),
                                        ("replaced", p, None, "y")],
-            "a replacement replaced": [("not_started", p, "service_outage", None), ("replaced", p, None, "x"),
-                                       ("not_started", p + "-R", "service_outage", None),
+            "a replacement replaced": [("not_started", p, "external_outage", None), ("replaced", p, None, "x"),
+                                       ("not_started", p + "-R", "external_outage", None),
                                        ("replaced", p + "-R", None, "y")],
-            "a replacement started before `replaced`": [("not_started", p, "service_outage", None),
+            "a replacement started before `replaced`": [("not_started", p, "external_outage", None),
                                                         ("started", p + "-R", None, None)],
-            "a replacement not started before `replaced`": [("not_started", p + "-R", "service_outage", None)],
+            "a replacement not started before `replaced`": [("not_started", p + "-R", "external_outage", None)],
             "a STOP set twice": [("stop", None, "operator", None), ("stop", None, "operator", None)],
             "a STOP cleared that never held": [("stop_cleared", None, None, "review")],
             "a STOP cleared while a block is open": [("started", p, None, None), ("stop", None, "operator", None),
@@ -367,7 +377,7 @@ class BlockLogTests(Base):
         for event, cause in (("replaced", None), ("stop_cleared", None)):
             with self.subTest(note_required=event):
                 with self.assertRaises(schedule.BlockLogError):
-                    steps = [("not_started", p, "service_outage", None)] if event == "replaced" else \
+                    steps = [("not_started", p, "external_outage", None)] if event == "replaced" else \
                         [("stop", None, "operator", None)]
                     data = write_log(self.path(f"n-{event}"), self.sched, steps)
                     schedule.parse_block_log(data + schedule.block_log_line(
@@ -402,11 +412,11 @@ class BlockLogTests(Base):
         with self.assertRaisesRegex(schedule.BlockLogError, "seed differs"):
             schedule.check_block_log_against(log, other)
         stray = schedule.parse_block_log(write_log(self.path("b"), self.sched, [("not_started", "B17",
-                                                                                 "service_outage", None)]))
+                                                                                 "external_outage", None)]))
         with self.assertRaisesRegex(schedule.BlockLogError, "does not have"):
             schedule.check_block_log_against(stray, self.sched)
         repl = schedule.parse_block_log(write_log(self.path("c"), self.sched, [
-            ("not_started", self.paired, "service_outage", None), ("replaced", self.paired, None, "x")]))
+            ("not_started", self.paired, "external_outage", None), ("replaced", self.paired, None, "x")]))
         with self.assertRaisesRegex(schedule.BlockLogError, "no replacement block"):
             schedule.check_block_log_against(repl, self.sched)
         with self.assertRaisesRegex(schedule.BlockLogError, "Stage 1 schedule only"):
@@ -454,7 +464,7 @@ class BlockLogTests(Base):
         out = self.path("events.json")
         self.assertEqual(run("block-events", "--log", log, "--schedule", sched_path, "--out", out).returncode, 1)
         self.assertEqual(run("log", "--log", log, "--event", "not_started", "--block", self.order[-1], "--cause",
-                             "service_outage").returncode, 0)
+                             "external_outage").returncode, 0)
         proc = run("block-events", "--log", log, "--schedule", sched_path, "--out", out)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         with open(out, encoding="utf-8") as h:
@@ -507,6 +517,7 @@ class NextAndGateTests(Base):
         self.finish(first)
         write_log(self.log_path, self.sched, self.before(self.paired) + [("started", self.paired, None, None)])
         self.assertEqual(self.next_run(), (0, second["run_id"]))  # the block is open: its second run is next
+        d.append_log(self.log_path, "stop", None, "usage_limit", utc=UTC)
         d.append_log(self.log_path, "cancelled", self.paired, "usage_limit", utc=UTC)
         self.assertEqual(self.next_run(), (3, ""))  # the scoring gate opens: no run will ever start in this block
         os.remove(self.log_path)
@@ -552,6 +563,7 @@ class NextAndGateTests(Base):
         write_log(self.log_path, self.sched, self.before(self.paired) + [("started", self.paired, None, None)])
         with self.assertRaisesRegex(task_pack.PackError, "runs remain"):
             task_pack.runs_finished(self.schedule_path, self.captures, task)  # still open
+        d.append_log(self.log_path, "stop", None, "usage_limit", utc=UTC)
         d.append_log(self.log_path, "cancelled", self.paired, "usage_limit", utc=UTC)
         task_pack.runs_finished(self.schedule_path, self.captures, task)  # the finished run can be scored
         with open(self.log_path, "ab") as h:
@@ -563,7 +575,7 @@ class NextAndGateTests(Base):
         os.makedirs(self.captures)
         os.remove(self.log_path)
         write_log(self.log_path, self.sched, self.before(self.paired) + [("not_started", self.paired,
-                                                                              "service_outage", None)])
+                                                                              "external_outage", None)])
         with self.assertRaisesRegex(task_pack.PackError, "no run of this task has finished"):
             task_pack.runs_finished(self.schedule_path, self.captures, task)
 
@@ -588,8 +600,9 @@ class PerBlockStoreBase(Base):
             self.stores[block] = ts.Stage1Store(self.tmp, f"store-{block}", sub, self.scores, skip=never)
         # The final log, in the sealed order; each dispatch's own log (STORE/sealed/block-log.jsonl) is the final log
         # as it stood when that dispatch closed its block, as the job writes it (A5.3, A5.11).
-        special = {self.paired: [("started", self.paired, None, None), ("cancelled", self.paired, "usage_limit", None)],
-                   self.calib: [("not_started", self.calib, "service_outage", None)],
+        special = {self.paired: [("started", self.paired, None, None), ("stop", None, "external_outage", None),
+                          ("cancelled", self.paired, "external_outage", None), ("stop_cleared", None, None, "review in git")],
+                   self.calib: [("not_started", self.calib, "external_outage", None)],
                    self.paired + "-R": [("replaced", self.paired, None, "usage limit")] + ran(self.paired + "-R")}
         path = self.path("block-log.jsonl")
         d.append_log(path, "opened", note=f"seed={self.sched['seed']}", utc=UTC)
@@ -604,6 +617,8 @@ class PerBlockStoreBase(Base):
         with open(path, "rb") as h:
             self.log_bytes = h.read()
         self.log = schedule.parse_block_log(self.log_bytes)
+        # A6: the replacement of the paired block is eligible only with its verified outage evidence.
+        self.evidence = {self.paired: a6_fixtures.evidence(self.paired, run_id=self.blocks[self.paired][0]["run_id"])}
 
     def give_log(self, store, block, data=None):
         with open(os.path.join(store.root, "sealed", schedule.BLOCK_LOG_NAME), "wb") as h:
@@ -633,7 +648,8 @@ class PerBlockStoreTests(PerBlockStoreBase):
                                  sorted(r["run_id"] for r in self.sched["runs"] if r["block"] == block))
 
     def test_the_resolver_reads_the_per_block_stores_and_the_block_log(self):
-        rec = s1.resolve(self.sched, self.attempts(), d.block_events(self.log, self.sched))
+        rec = s1.resolve(self.sched, self.attempts(), d.block_events(self.log, self.sched, self.evidence),
+                         outage_evidence_by_block=self.evidence)
         self.assertEqual(len(rec["slots"]), 28)
         self.assertEqual(rec["blocks"][self.paired], "infrastructure_invalid")
         self.assertEqual(rec["blocks"][self.calib], "infrastructure_invalid")
@@ -665,8 +681,10 @@ class PerBlockStoreTests(PerBlockStoreBase):
         self.assertEqual(len(summary["blocks"]), len(self.stores))
         with open(os.path.join(out, "sealed", "schedule.json"), "rb") as h:
             self.assertEqual(h.read(), final)
-        rec = s1.resolve(self.sched, self.attempts(), d.block_events(self.log, self.sched))
-        rows, problems = analyze.resolve_slots(self.sched, os.path.join(out, "captures"), self.scores, self.log)
+        rec = s1.resolve(self.sched, self.attempts(), d.block_events(self.log, self.sched, self.evidence),
+                         outage_evidence_by_block=self.evidence)
+        rows, problems = analyze.resolve_slots(self.sched, os.path.join(out, "captures"), self.scores, self.log,
+                                               self.evidence)
         self.assertEqual(sorted(r["run_id"] for r in rows),
                          sorted(x["resolving_attempt"] for x in rec["slots"] if x["counted"]))
         self.assertEqual(len(rows) + len(problems), 28)
@@ -728,11 +746,11 @@ class AnalyzeAgreesTests(Base):
         for b in self.order:
             event, cause = outcomes.get(b, ("completed", None))
             steps.append(("started", b, None, None))
-            if event == "stopped":
-                steps.append(("stop", None, "operator", None))
+            if event in ("stopped", "cancelled"):  # A6: every cancellation comes with its STOP, logged first
+                steps.append(("stop", None, "operator" if event == "stopped" else cause, None))
             steps.append((event, b, cause, None))
-            if event == "stopped":
-                steps.append(("stop_cleared", None, None, "reviewed"))
+            if event in ("stopped", "cancelled"):
+                steps.append(("stop_cleared", None, None, COOL))
         return schedule.parse_block_log(write_log(self.path(f"log-{len(os.listdir(self.tmp))}"), self.sched, steps))
 
     def agree(self, log):
@@ -771,7 +789,7 @@ class AnalyzeAgreesTests(Base):
         self.agree(log)
 
     def test_a_recorded_run_in_a_block_logged_not_started_is_refused_by_both(self):
-        steps = self.in_order({self.paired: [("not_started", self.paired, "service_outage", None)]})
+        steps = self.in_order({self.paired: [("not_started", self.paired, "external_outage", None)]})
         log = schedule.parse_block_log(write_log(self.path("ns"), self.sched, steps))
         with self.assertRaisesRegex(analyze.AnalysisError, "not started"):
             analyze.resolve_slots(self.sched, self.captures, self.scores, log)
@@ -784,7 +802,7 @@ class AnalyzeAgreesTests(Base):
         write_log(log_path, self.sched, [(e, b, c, n) for b in self.order
                                          for e, b, c, n in (ran(b) if b != self.paired else
                                                             [("started", b, None, None),
-                                                             ("cancelled", b, "usage_limit", None)])])
+                                                             ("stop", None, "usage_limit", None), ("cancelled", b, "usage_limit", None), ("stop_cleared", None, None, COOL)])])
         out = self.path("report.json")
         cmd = [sys.executable, os.path.join(HARNESS, "analyze.py"), "--schedule", self.store.schedule_path,
                "--captures", self.captures, "--scores", self.scores, "--out", out, "--allow-incomplete"]
@@ -1005,9 +1023,10 @@ class DispatchGateTests(Base):
         self.log0 = write_log(self.path("log0"), self.sched, [])
         self.first, self.second = self.order[0], self.order[1]
 
-    def gate(self, block, log_now, deployments, log_at_approval=None, approval=None, sched=None):
+    def gate(self, block, log_now, deployments, log_at_approval=None, approval=None, sched=None, evidence=None):
         return d.check_dispatch(block, approval or self.approval, sched or self.sched,
-                                self.log0 if log_at_approval is None else log_at_approval, log_now, deployments)
+                                self.log0 if log_at_approval is None else log_at_approval, log_now, deployments,
+                                outage_evidence=evidence)
 
     def env(self, block):
         return "aqd-stage1-" + block
@@ -1042,9 +1061,9 @@ class DispatchGateTests(Base):
         log = write_log(self.path("l2"), self.sched, ran(self.first))
         self.assertEqual(self.gate(self.second, log, both), [])
         log = write_log(self.path("l3"), self.sched, [("started", self.first, None, None),
-                                                      ("cancelled", self.first, "usage_limit", None)])
+                                                      ("stop", None, "usage_limit", None), ("cancelled", self.first, "usage_limit", None), ("stop_cleared", None, None, COOL)])
         self.assertEqual(self.gate(self.second, log, both), [])
-        log = write_log(self.path("l4"), self.sched, [("not_started", self.first, "service_outage", None)])
+        log = write_log(self.path("l4"), self.sched, [("not_started", self.first, "external_outage", None)])
         # A dispatch refused (or dead) before its first run is honestly logged not_started (the review of 835fc62,
         # 4): its deployment exists and nothing ran; the next block may go.
         self.assertEqual(self.gate(self.second, log, both), [])
@@ -1064,21 +1083,24 @@ class DispatchGateTests(Base):
         approval = filled(d.build_approval(self.sched, pins(), fake_delivery()))
         repl = self.first + "-R"
         deps = [deployment(self.env(b), i) for i, b in enumerate(self.order, start=1)] + [deployment(self.env(repl), 99)]
-        steps = [("started", self.first, None, None), ("cancelled", self.first, "usage_limit", None)]
+        steps = [("started", self.first, None, None), ("stop", None, "external_outage", None),
+                 ("cancelled", self.first, "external_outage", None), ("stop_cleared", None, None, "review in git")]
         for b in self.order[1:]:
             steps += ran(b)  # a replacement comes after every original block (A3.2)
+        evidence = {self.first: a6_fixtures.evidence(self.first, run_id=self.blocks[self.first][0]["run_id"])}
         log = write_log(self.path("l1"), self.sched, steps)
-        self.assertTrue(self.gate(repl, log, deps, approval=approval))
-        log = write_log(self.path("l2"), self.sched, steps + [("replaced", self.first, None, "usage limit")])
-        self.assertEqual(self.gate(repl, log, deps, approval=approval), [])
-        self.assertTrue(self.gate(self.first, log, deps, approval=approval))  # the original never runs again
+        self.assertTrue(self.gate(repl, log, deps, approval=approval, evidence=evidence))
+        log = write_log(self.path("l2"), self.sched, steps + [("replaced", self.first, None, "verified outage")])
+        self.assertEqual(self.gate(repl, log, deps, approval=approval, evidence=evidence), [])
+        self.assertTrue(self.gate(repl, log, deps, approval=approval))  # A6: no evidence, no replacement
+        self.assertTrue(self.gate(self.first, log, deps, approval=approval, evidence=evidence))  # never again
 
     def test_the_log_and_the_listing_must_add_up(self):
         own = [deployment(self.env(self.first))]
         ahead = write_log(self.path("l0"), self.sched, ran(self.first))
         reasons = self.gate(self.first, self.log0, own, log_at_approval=ahead)  # main's log lost lines
         self.assertTrue(any("not a prefix" in r for r in reasons))
-        stray = write_log(self.path("l5"), self.sched, [("not_started", "B17", "service_outage", None)])
+        stray = write_log(self.path("l5"), self.sched, [("not_started", "B17", "external_outage", None)])
         self.assertTrue(self.gate(self.first, stray, own))  # main's log names a block the schedule does not have
         crowded = [deployment("aqd-cc-live-pilot", i) for i in range(2, 101)] + own
         self.assertTrue(self.gate(self.first, self.log0, crowded))  # a full page: refused rather than paged
@@ -1191,8 +1213,8 @@ class UsageLimitTests(Base):
             "rate limited retries": ({"result": error, "api_retries": ["rate_limit"] * 3}, "rate_limit"),
             "rate limit text": ({"result": error, "result_text": "API Error: 429 rate limit exceeded"},
                                 "rate_limit"),
-            "overloaded": ({"result": error, "api_retries": ["overloaded", "overloaded"]}, "service_outage"),
-            "server errors": ({"result": error, "api_retries": ["server_error"]}, "service_outage"),
+            "overloaded": ({"result": error, "api_retries": ["overloaded", "overloaded"]}, "external_outage"),
+            "server errors": ({"result": error, "api_retries": ["server_error"]}, "external_outage"),
             "an unknown error": ({"result": error}, None),
             "an unknown retry": ({"result": error, "api_retries": ["mystery"]}, None),
             "a recovered retry": ({"api_retries": ["rate_limit"]}, None),
@@ -1240,9 +1262,9 @@ class UsageLimitTests(Base):
         with open(os.path.join(cap, "driver", "transcript.ndjson"), "w") as h:
             h.write(json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True,
                                 "result": "You've hit your usage limit"}) + "\n")
-        self.assertEqual(self.decide(1, cap, run),
-                         {"action": "cancel", "block_event": "cancelled", "block_cause": "usage_limit",
-                          "stop_cause": None})
+        self.assertEqual(self.decide(1, cap, run),  # A6: a resource constraint STOPs the stage (a pause)
+                         {"action": "stop", "block_event": "cancelled", "block_cause": "usage_limit",
+                          "stop_cause": "usage_limit"})
         for code, event, cause in ((22, "cancelled", "sandbox_failure"), (21, "stopped", "isolation_failure"),
                                    (20, "stopped", "auth_blocked"), (2, "stopped", "launcher_refused"),
                                    (9, "stopped", "launcher_error")):
@@ -1287,7 +1309,7 @@ class UsageLimitTests(Base):
         proc = subprocess.run(cli + ["classify", "--transcript", self.mock_transcript(api_retries=["overloaded"],
                                                                                       result=["x", True])],
                               capture_output=True, text=True)
-        self.assertEqual(proc.stdout.strip(), "service_outage")
+        self.assertEqual(proc.stdout.strip(), "external_outage")
 
 
 
@@ -1309,7 +1331,7 @@ class ReviewOf835fc62Tests(Base):
         with self.assertRaisesRegex(d.DispatchError, "needs the stage STOP logged before it"):
             write_log(self.path("a"), self.sched, [("started", b1, None, None),
                                                    ("cancelled", b1, "sandbox_failure", None)])
-        with self.assertRaisesRegex(d.DispatchError, "needs the stage STOP logged before it"):
+        with self.assertRaises(d.DispatchError):  # since A6 not a not_started cause at all
             write_log(self.path("b"), self.sched, [("not_started", b1, "sandbox_failure", None)])
         # The runner's order: the STOP, then the block entry. Dropping the last line leaves the block open, and
         # dropping both leaves it open too: the next block is refused either way.
@@ -1367,7 +1389,7 @@ class ReviewOf835fc62Tests(Base):
                 with self.assertRaisesRegex(d.DispatchError, message):
                     d.block_events(log, self.sched)
 
-    def test_4_a_dispatch_refused_before_its_first_run_has_an_honest_path(self):
+    def test_4_a_dispatch_refused_before_its_first_run_has_an_honest_path_and_is_never_replaced(self):
         b1 = self.order[0]
         # B01's dispatch was refused by its own gate: its deployment exists, nothing ran. Logged honestly.
         steps = [("not_started", b1, "operator_cancel", None)]
@@ -1378,18 +1400,13 @@ class ReviewOf835fc62Tests(Base):
                                                   self.deps(*self.order[:i + 1])), [])
             steps += ran(b)
             log = write_log(self.path(f"l-{b}"), self.sched, steps)
-        # Every original closed: `replaced`, then the new schedule and approval, then B01-R.
-        steps += [("replaced", b1, None, "the dispatch was refused before its first run")]
-        sched = copy.deepcopy(self.sched)
-        schedule.add_block_replacement(sched, b1, "the dispatch was refused before its first run")
-        log = write_log(self.path("l-final"), sched, steps)
-        approval = filled(d.build_approval(sched, pins(), fake_delivery()))
-        self.assertEqual(d.check_dispatch(b1 + "-R", approval, sched, self.log0, log,
-                                          self.deps(*self.order, b1 + "-R")), [])
-        # The approval commit's older copy of the log may lack the later `replaced` (exact=False there).
-        before = write_log(self.path("l-before"), sched, steps[:-1])
-        self.assertEqual(d.check_dispatch(b1 + "-R", approval, sched, before, log,
-                                          self.deps(*self.order, b1 + "-R")), [])
+        # Corrected by A6 (owner decision "Adopt consensus"): a refused dispatch is an interruption, never replaced.
+        # `replaced` is refused in the log, and replace-block refuses it whatever evidence is offered.
+        with self.assertRaisesRegex(d.DispatchError, "only a block closed by an external_outage is replaced"):
+            write_log(self.path("l-final"), self.sched, steps + [("replaced", b1, None, "refused before its run")])
+        with self.assertRaisesRegex(ValueError, "not replacement-eligible"):
+            schedule.replace_block_verified(copy.deepcopy(self.sched), b1, "refused", schedule.parse_block_log(log),
+                                            a6_fixtures.evidence(b1))
 
     def test_5_the_sealed_block_order_is_enforced(self):
         last, first = self.order[-1], self.order[0]
@@ -1405,19 +1422,22 @@ class ReviewOf835fc62Tests(Base):
         approval = filled(d.build_approval(sched, pins(), fake_delivery()))
         steps = []
         for blk in self.order:
-            steps += [("not_started", blk, "service_outage", None)] if blk in (a, b) else ran(blk)
+            steps += [("not_started", blk, "external_outage", None)] if blk in (a, b) else ran(blk)
         steps += [("replaced", b, None, "x"), ("replaced", a, None, "y")]
         log = write_log(self.path("l"), sched, steps)
         originals = [x for x in self.order if x not in (a, b)]
+        ev = {a: a6_fixtures.github_evidence(a), b: a6_fixtures.github_evidence(b)}  # A6: verified GitHub outages
         # replace-block ran for b first, so b-R is first in the schedule; the sealed order follows the originals
         # (a before b), so a-R goes first (A5.11): the order of replace-block calls chooses nothing.
-        reasons = d.check_dispatch(b + "-R", approval, sched, self.log0, log, self.deps(*originals, b + "-R"))
+        reasons = d.check_dispatch(b + "-R", approval, sched, self.log0, log, self.deps(*originals, b + "-R"),
+                                   outage_evidence=ev)
         self.assertTrue(any("earlier in the sealed schedule order" in r for r in reasons))
-        self.assertEqual(d.check_dispatch(a + "-R", approval, sched, self.log0, log, self.deps(*self.order, a + "-R")),
+        self.assertEqual(d.check_dispatch(a + "-R", approval, sched, self.log0, log, self.deps(*self.order, a + "-R"),
+                                          outage_evidence=ev),
                          [])  # a and b are logged not_started: their refused dispatches' deployments are the evidence
         deps = self.deps(*self.order, a + "-R")
         partial = write_log(self.path("p"), sched, steps[:2])  # most originals not closed yet
-        self.assertTrue(d.check_dispatch(a + "-R", approval, sched, self.log0, partial, deps))
+        self.assertTrue(d.check_dispatch(a + "-R", approval, sched, self.log0, partial, deps, outage_evidence=ev))
 
     def test_6_the_log_must_end_with_a_newline(self):
         with self.assertRaisesRegex(schedule.BlockLogError, "newline"):
@@ -1469,8 +1489,10 @@ class ReviewOf835fc62Tests(Base):
 
     def test_9_a_missing_or_malformed_run_record_stops_the_block(self):
         cap = self.path("cap")
-        # As amended by A5.11 (finding 2): under the STOP it raises, the block closes as stopped.
-        broken = {"action": "stop", "block_event": "stopped", "block_cause": "stop", "stop_cause": "launcher_error"}
+        # As amended by A6: a missing or corrupt record is an interruption (missing_record) that STOPs the stage, and
+        # the block is cancelled under that STOP (never replaceable).
+        broken = {"action": "stop", "block_event": "cancelled", "block_cause": "missing_record",
+                  "stop_cause": "missing_record"}
         self.assertEqual(d.after_run(0, self.path("nope"), "r-0000000001", "E5", "control", False), broken)
         os.makedirs(cap)
         self.assertEqual(d.after_run(1, cap, "r-0000000001", "E5", "control", False), broken)
@@ -1485,11 +1507,12 @@ class ReviewOf835fc62Tests(Base):
         with open(os.path.join(cap, "project-final", ".env"), "w") as h:
             h.write("X=1\n")
         self.assertEqual(d.after_run(0, cap, "r-0000000001", "E5", "control", False)["block_cause"], "sandbox_failure")
-        # What the runner then logs is valid; the resolver reads the block as cut by STOP.
+        # What the runner then logs is valid, an interruption that is never replaceable.
         b1 = self.order[0]
         log = schedule.parse_block_log(write_log(self.path("l"), self.sched, [
-            ("started", b1, None, None), ("stop", None, "launcher_error", None), ("stopped", b1, "stop", None)]))
-        self.assertEqual(log["state"][b1], ("stopped", "stop"))
+            ("started", b1, None, None), ("stop", None, "missing_record", None),
+            ("cancelled", b1, "missing_record", None)]))
+        self.assertEqual(log["state"][b1], ("cancelled", "missing_record"))
 
 
 
@@ -1526,7 +1549,7 @@ class GptRound1Of02c8ac8Tests(PerBlockStoreBase):
         b1, b2, b5 = self.order[0], self.order[1], self.order[4]
         for name, steps in (("not_started out of order", [("not_started", b5, "operator_cancel", None)]),
                             ("started out of order", [("started", b5, None, None)]),
-                            ("a block skipped", ran(b1) + [("not_started", b5, "service_outage", None)])):
+                            ("a block skipped", ran(b1) + [("not_started", b5, "external_outage", None)])):
             with self.subTest(case=name):
                 log = schedule.parse_block_log(write_log(self.path(name), self.plain, steps))
                 with self.assertRaisesRegex(schedule.BlockLogError, "out of the sealed order"):
@@ -1557,28 +1580,31 @@ class GptRound1Of02c8ac8Tests(PerBlockStoreBase):
     # finding 2: a STOP cannot be passed by completing the open block
     def test_f2_under_a_stop_an_open_block_closes_only_as_stopped(self):
         b1 = self.order[0]
-        for closing in (("completed", b1, None, None), ("cancelled", b1, "usage_limit", None),
-                        ("cancelled", b1, "operator_cancel", None)):
+        # As amended by A6: every cancellation comes with a STOP, so under a STOP the open block closes as stopped
+        # or cancelled (any cause), and only `completed` is refused.
+        for closing in (("completed", b1, None, None),):
             with self.subTest(closing=closing):
                 with self.assertRaisesRegex(d.DispatchError, "while a STOP is in force"):
                     write_log(self.path(f"s-{closing[0]}-{closing[2]}"), self.plain, [
                         ("started", b1, None, None), ("stop", None, "operator", None), closing,
-                        ("stop_cleared", None, None, "review")])
-        for closing in (("stopped", b1, "stop", None), ("cancelled", b1, "sandbox_failure", None)):
+                        ("stop_cleared", None, None, COOL)])
+        for closing in (("stopped", b1, "stop", None), ("cancelled", b1, "sandbox_failure", None),
+                        ("cancelled", b1, "usage_limit", None), ("cancelled", b1, "operator_cancel", None)):
             with self.subTest(allowed=closing):
-                write_log(self.path(f"ok-{closing[0]}"), self.plain, [
+                write_log(self.path(f"ok-{closing[0]}-{closing[2]}"), self.plain, [
                     ("started", b1, None, None), ("stop", None, "operator", None), closing,
-                    ("stop_cleared", None, None, "review")])
-        # The runner never logs a STOP and then completed: every decision with a stage STOP closes as stopped or as
-        # a sandbox_failure cancellation (and those without one never use those).
+                    ("stop_cleared", None, None, COOL)])
+        # The runner never logs a STOP and then completed: since A6 every decision but "continue" stops the stage and
+        # closes the block as stopped, or as cancelled with the STOP's own cause.
         cap = self.path("cap")
         os.makedirs(cap)
         for code in (0, 1, 2, 9, 20, 21, 22):
             out = d.after_run(code, cap, "r-0000000001", "E5", "control", code == 9)
             with self.subTest(exit=code):
-                self.assertEqual(out["stop_cause"] is not None,
-                                 (out["block_event"], out["block_cause"]) in (("stopped", "stop"),
-                                                                              ("cancelled", "sandbox_failure")))
+                self.assertEqual(out["stop_cause"] is not None, out["action"] == "stop")
+                if out["action"] == "stop":
+                    self.assertTrue((out["block_event"], out["block_cause"]) == ("stopped", "stop")
+                                    or (out["block_event"], out["block_cause"]) == ("cancelled", out["stop_cause"]))
 
     # finding 3: each per-block store's own block log
     def test_f3_merge_and_the_resolver_verify_each_dispatch_log(self):
@@ -1588,7 +1614,7 @@ class GptRound1Of02c8ac8Tests(PerBlockStoreBase):
         seq = sealed_sequence(self.sched)
         before = self.snapshots[seq[seq.index(target) - 1]]
         lied = write_log(self.path("lied"), self.sched, self.before(target)
-                         + [("started", target, None, None), ("cancelled", target, "usage_limit", None)])
+                         + [("started", target, None, None), ("stop", None, "usage_limit", None), ("cancelled", target, "usage_limit", None), ("stop_cleared", None, None, COOL)])
         cases = {
             "a missing dispatch log": None,
             "a malformed dispatch log": self.snapshots[target][:-1] + b"X",
@@ -1671,7 +1697,7 @@ class GptRound2OfA0b9564Tests(PerBlockStoreBase):
     def test_f1_no_not_started_while_a_stop_holds(self):
         b1, b2, b3 = self.order[:3]
         cut = [("started", b1, None, None), ("stop", None, "operator", None), ("stopped", b1, "stop", None)]
-        for cause in ("operator_cancel", "sandbox_failure", "service_outage"):
+        for cause in ("operator_cancel", "runner_loss", "external_outage"):
             with self.subTest(cause=cause):
                 with self.assertRaisesRegex(d.DispatchError, "while a STOP"):
                     write_log(self.path(f"ns-{cause}"), self.plain, cut + [("not_started", b2, cause, None)])
@@ -1713,7 +1739,8 @@ class GptRound2OfA0b9564Tests(PerBlockStoreBase):
         # The final log records `replaced` early (right after the cancellation), and a later original block's store
         # was cut from the first version, which has no replacement: its own log, a prefix of the final log, replaces
         # a block its schedule does not hold. The dispatch's gate would have refused this; the store check does too.
-        special = {self.paired: [("started", self.paired, None, None), ("cancelled", self.paired, "usage_limit", None),
+        special = {self.paired: [("started", self.paired, None, None), ("stop", None, "external_outage", None),
+                          ("cancelled", self.paired, "external_outage", None), ("stop_cleared", None, None, "review in git"),
                                  ("replaced", self.paired, None, "usage limit")]}
         seq = sealed_sequence(self.sched)
         nxt = seq[seq.index(self.paired) + 1]
@@ -1724,7 +1751,7 @@ class GptRound2OfA0b9564Tests(PerBlockStoreBase):
         snapshot = None
         for b in seq:
             for event, block, cause, note in special.get(b, ran(b)) if b != self.calib else \
-                    [("not_started", self.calib, "service_outage", None)]:
+                    [("not_started", self.calib, "external_outage", None)]:
                 d.append_log(path, event, block, cause, note, utc=UTC)
             if b == (nxt or self.paired):
                 with open(path, "rb") as h:
@@ -1772,15 +1799,15 @@ class GptRound2OfA0b9564Tests(PerBlockStoreBase):
                 self.assertIsNone(d.classify_session(os.path.join(store.cap(run), "driver", "transcript.ndjson")))
                 out = d.after_run(code, store.cap(run), run["run_id"], run["task"], run["group"], False)
                 self.assertEqual((out["action"], out["block_event"], out["block_cause"], out["stop_cause"]),
-                                 ("cancel", "cancelled", "operator_cancel", None))
+                                 ("stop", "cancelled", "unknown_error", "unknown_error"))
                 # Integration: logged as the runner logs it, `next` hands out no second run, so it is never spent.
                 sealed = os.path.join(store.root, "sealed")
                 log_path = os.path.join(sealed, schedule.BLOCK_LOG_NAME)
                 if os.path.exists(log_path):
                     os.remove(log_path)
                 write_log(log_path, self.plain, self.before(sub["block"], self.plain) + [
-                    ("started", sub["block"], None, None), (out["block_event"], sub["block"], out["block_cause"],
-                                                            None)])
+                    ("started", sub["block"], None, None), ("stop", None, out["stop_cause"], None),
+                    (out["block_event"], sub["block"], out["block_cause"], None)])
                 proc = subprocess.run([sys.executable, os.path.join(HARNESS, "schedule.py"), "next", "--schedule",
                                        store.schedule_path, "--captures", os.path.join(store.root, "captures")],
                                       capture_output=True, text=True)

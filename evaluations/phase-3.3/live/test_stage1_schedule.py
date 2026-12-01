@@ -24,6 +24,8 @@ sys.path.insert(0, LIVE)
 sys.path.insert(0, HARNESS)
 import analyze  # noqa: E402
 import schedule  # noqa: E402
+import a6_fixtures  # noqa: E402
+import stage1_dispatch  # noqa: E402
 import stage1_inputs as si  # noqa: E402
 import stage1_record as s1  # noqa: E402
 import test_stage1_inputs as base  # noqa: E402  (its fixtures; its test classes are not re-run from here)
@@ -55,6 +57,36 @@ def forged_schedules():
     return [schedule._stage1_schedule(SEED, MODEL, other, dict(ref, sha256="ab" * 32)),
             schedule._stage1_schedule(SEED, MODEL, moved, ref),
             schedule._stage1_schedule(SEED, MODEL, CALIBRATION, dict(ref, sha256="ab" * 32))]
+
+
+def outage_log(path, sched, cut, cause="external_outage", lost=None, replaced=(), tail=()):
+    """A6: a block log in the sealed order where `cut` was cancelled by `cause` under its STOP, `lost` (if any) was
+    kept from starting by an external outage, the blocks in `replaced` were then replaced, and every other block
+    completed; `tail` steps follow. Returns the bytes."""
+    utc = "2026-12-01T10:00:00Z"
+    stage1_dispatch.append_log(path, "opened", note=f"seed={sched['seed']}", utc=utc)
+    blocks = blocks_of(sched)
+    originals = [b for b, ms in blocks.items() if "replaces_block" not in ms[0]]
+    repls = sorted((b for b, ms in blocks.items() if "replaces_block" in ms[0]),
+                   key=lambda b: originals.index(blocks[b][0]["replaces_block"]))
+    note = "cool-down until 2026-12-01T11:00:00Z; reviewed"
+    for b in originals + repls:
+        if b == repls[0] if repls else False:
+            for orig in replaced:
+                stage1_dispatch.append_log(path, "replaced", orig, None, "verified external outage", utc=utc)
+        if b == cut:
+            steps = [("started", b, None, None), ("stop", None, cause, None), ("cancelled", b, cause, None),
+                     ("stop_cleared", None, None, note)]
+        elif b == lost:
+            steps = [("not_started", b, "external_outage", None)]
+        else:
+            steps = [("started", b, None, None), ("completed", b, None, None)]
+        for event, block, c, n in steps:
+            stage1_dispatch.append_log(path, event, block, c, n, utc=utc)
+    for event, block, c, n in tail:
+        stage1_dispatch.append_log(path, event, block, c, n, utc=utc)
+    with open(path, "rb") as h:
+        return h.read()
 
 
 def blocks_of(sched):
@@ -349,6 +381,8 @@ class Stage1ReplacementTests(unittest.TestCase):
         calib = next(b for b, ms in blocks.items() if ms[0]["kind"] == "calibration")
         added = schedule.add_block_replacement(s, paired, "usage limit during the treatment run")
         self.assertEqual(schedule.validate(s), [])
+        with self.assertRaisesRegex(ValueError, "already has its one replacement"):
+            schedule.add_block_replacement(s, paired, "again")
         self.assertEqual([r["order"] for r in added], [29, 30])
         for new, old in zip(added, blocks[paired]):
             self.assertEqual({k: new[k] for k in ("task", "tier", "kind", "repetition", "group", "env", "model")},
@@ -359,8 +393,10 @@ class Stage1ReplacementTests(unittest.TestCase):
         self.assertEqual([(r["group"], r["kind"]) for r in added], [("control", "calibration")])
         self.assertEqual(schedule.validate(s), [])
         self.assertEqual(schedule.replaced_blocks(s), {paired, calib})
-        with self.assertRaisesRegex(ValueError, "already has its one replacement"):
-            schedule.add_block_replacement(s, paired, "again")
+        # A6 ("2 per stage"): a third replacement block is refused, by the tool and by validate().
+        third = next(b for b, ms in blocks.items() if b not in (paired, calib))
+        with self.assertRaisesRegex(ValueError, "already has 2 replacement blocks"):
+            schedule.add_block_replacement(s, third, "a third")
         with self.assertRaisesRegex(ValueError, "never itself replaced"):
             schedule.add_block_replacement(s, paired + "-R", "chain")
         with self.assertRaisesRegex(ValueError, "unknown block"):
@@ -486,7 +522,18 @@ class Stage1CommandLineTests(unittest.TestCase):
         # cancelled by a usage limit, so it never started.
         for r in ordered[:ordered.index(members[0]) + 1]:
             finished(r)
-        code, out, _ = self.cli("replace-block", "--schedule", path, "--block", block, "--reason", "usage limit")
+        # A6: replace-block takes the block log and the outage evidence, and derives eligibility from them.
+        log_path, ev_path = os.path.join(self.tmp, "log.jsonl"), os.path.join(self.tmp, "evidence.json")
+        outage_log(log_path, s, block)
+        with open(ev_path, "w") as h:
+            json.dump(a6_fixtures.evidence(block, run_id=members[0]["run_id"]), h)
+        args = ["replace-block", "--schedule", path, "--block", block, "--reason", "verified outage"]
+        with self.assertRaises(SystemExit):
+            self.cli(*args)  # without the log and the evidence
+        bad_log = os.path.join(self.tmp, "usage-log.jsonl")
+        outage_log(bad_log, s, block, cause="usage_limit")
+        self.assertEqual(self.cli(*args, "--block-log", bad_log, "--outage-evidence", ev_path)[0], 1)
+        code, out, _ = self.cli(*args, "--block-log", log_path, "--outage-evidence", ev_path)
         self.assertEqual(code, 0)
         with open(path, encoding="utf-8") as h:
             s = json.load(h)
@@ -494,7 +541,8 @@ class Stage1CommandLineTests(unittest.TestCase):
         new_ids = out.split()
         self.assertEqual(new_ids, [r["run_id"] for r in s["runs"] if r.get("replaces_block") == block])
         self.assertEqual(len(new_ids), 2)
-        self.assertEqual(self.cli("replace-block", "--schedule", path, "--block", block, "--reason", "again")[0], 1)
+        self.assertEqual(self.cli("replace-block", "--schedule", path, "--block", block, "--reason", "again",
+                                  "--block-log", log_path, "--outage-evidence", ev_path)[0], 1)
         self.assertEqual(self.cli("rerun", "--schedule", path, "--run-id", members[1]["run_id"], "--reason", "x")[0], 1)
         # `next` never starts the cancelled run of the replaced block: it goes on with the next original block.
         code, out, _ = self.cli("next", "--schedule", path, "--captures", caps)
@@ -578,12 +626,23 @@ class Stage1EndToEndTests(unittest.TestCase):
         never = [self.cut_runs[1]["run_id"]] + [r["run_id"] for r in self.lost_runs]
         self.store = Stage1Store(self.tmp, "stage1", self.sched, self.scores, skip=never)
         self.events = {b: {"state": "completed"} for b in blocks_of(self.sched)}
-        self.events[self.cut] = {"state": "cancelled", "cause": "usage_limit"}
-        self.events[self.lost] = {"state": "not_started", "cause": "service_outage"}
+        # A6: only a verified external outage is replaceable: the cut block by the run's own error and a matching
+        # status-page incident, the lost block by a GitHub Actions incident before its dispatch reached a run.
+        self.events[self.cut] = {"state": "cancelled", "cause": "external_outage"}
+        self.events[self.lost] = {"state": "not_started", "cause": "external_outage"}
+        self.evidence = {self.cut: a6_fixtures.evidence(self.cut, run_id=self.cut_runs[0]["run_id"]),
+                         self.lost: a6_fixtures.github_evidence(self.lost)}
+        self.log = schedule.parse_block_log(outage_log(os.path.join(self.tmp, "block-log.jsonl"), self.sched,
+                                                       self.cut, lost=self.lost, replaced=(self.cut, self.lost)))
 
     def record(self, events=None):
         attempts = si.build([(self.store.results(), self.store.root)], self.scores)
-        return s1.resolve(self.sched, attempts, events or self.events)
+        return s1.resolve(self.sched, attempts, events or self.events, outage_evidence_by_block=self.evidence)
+
+    def analyze(self, sched=None):
+        """analyze.py on the store, with the block log and the outage evidence (A6)."""
+        return analyze.resolve_slots(sched or self.sched, os.path.join(self.store.root, "captures"), self.scores,
+                                     self.log, self.evidence)
 
     def test_the_resolver_reads_the_produced_schedule_unchanged(self):
         # One hard calibration control run (not the one never started) is wrong code.
@@ -617,7 +676,7 @@ class Stage1EndToEndTests(unittest.TestCase):
 
         # analyze.py reads the same schedule: the replaced slots resolve from their replacements, the set-aside
         # originals never count, calibration slots need no treatment twin, and the counted runs are the resolver's.
-        rows, problems = analyze.resolve_slots(self.sched, os.path.join(self.store.root, "captures"), self.scores)
+        rows, problems = self.analyze()
         self.assertEqual((len(rows), problems), (28, []))
         self.assertEqual(sorted(r["run_id"] for r in rows),
                          sorted(x["resolving_attempt"] for x in slots if x["counted"]))
@@ -642,7 +701,7 @@ class Stage1EndToEndTests(unittest.TestCase):
 
     def assert_analyze_agrees(self, rec):
         """analyze.py's counted slots and calibration feedback equal the resolver's counted slots and stop rule."""
-        rows, problems = analyze.resolve_slots(self.sched, os.path.join(self.store.root, "captures"), self.scores)
+        rows, problems = self.analyze()
         self.assertEqual(sorted(r["run_id"] for r in rows),
                          sorted(x["resolving_attempt"] for x in rec["slots"] if x["counted"]))
         self.assertEqual(len(rows) + len(problems), len(rec["slots"]))
@@ -750,9 +809,13 @@ class Stage1EndToEndTests(unittest.TestCase):
         events = os.path.join(self.tmp, "blocks.json")
         base.write(events, self.events)
         out = os.path.join(self.tmp, "record.json")
-        proc = subprocess.run([sys.executable, "-I", s1.__file__, "--schedule", self.store.schedule_path,
-                               "--attempts", attempts, "--blocks", events, "--out", out],
-                              capture_output=True, text=True)
+        cmd = [sys.executable, "-I", s1.__file__, "--schedule", self.store.schedule_path, "--attempts", attempts,
+               "--blocks", events, "--out", out]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 2)  # A6: the replacements need their outage evidence
+        evidence = os.path.join(self.tmp, "evidence.json")
+        base.write(evidence, self.evidence)
+        proc = subprocess.run(cmd + ["--outage-evidence", evidence], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         with open(out, encoding="utf-8") as h:
             self.assertEqual(len(json.load(h)["slots"]), 28)

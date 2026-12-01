@@ -17,10 +17,11 @@ No model, no network, no credential: everything here reads files and prints; not
         Append one entry to a block log (schedule.parse_block_log rules; the file is created by `opened`).
     stage1_dispatch.py log-check --log F [--schedule F] [--prefix F ...]
         Check a block log, against a schedule, and that each older copy (--prefix) is a byte prefix of it.
-    stage1_dispatch.py block-events --log F --schedule F --out NEW_FILE
+    stage1_dispatch.py block-events --log F --schedule F --out NEW_FILE [--outage-evidence F]
         The --blocks input of stage1_record.py, from the final block log.
     stage1_dispatch.py check-dispatch --block B --approval F --approval-sha256 H --schedule F --skill F
                                       --log-at-approval F --log-now F --deployments F [--block-schedule F]
+                                      [--outage-evidence F]
         The stage-wide gate of one dispatch: approval, block log, single use and no concurrent or earlier open block.
     stage1_dispatch.py classify --transcript F
         A usage limit, rate limit or service outage that ended a session, from its stream-json transcript.
@@ -315,12 +316,12 @@ def check_prefix(older, newer):
         raise DispatchError("an earlier copy of the block log is not a prefix of the later one (it was edited)")
 
 
-def block_events(log, sched):
+def block_events(log, sched, outage_evidence=None):
     """The --blocks input of stage1_record.py from the final block log: {block: {"state", "cause"?}} for every block
     of the schedule, from schedule.final_block_states (which analyze.py also reads). A block cut by STOP is the
     resolver's `cancelled` with cause `stop`."""
     try:
-        states = schedule.final_block_states(log, sched)
+        states = schedule.final_block_states(log, sched, outage_evidence)
     except schedule.BlockLogError as exc:
         raise DispatchError(str(exc)) from None
     events = {}
@@ -348,7 +349,8 @@ def check_block_schedule(sub, block, approval):
     return reasons
 
 
-def check_dispatch(block, approval, sched, log_at_approval, log_now, deployments, block_schedule=None):
+def check_dispatch(block, approval, sched, log_at_approval, log_now, deployments, block_schedule=None,
+                   outage_evidence=None):
     """Reasons to refuse one block's dispatch (empty when it may start). `approval` passed check_approval; the logs
     are bytes (the copy in the approval commit, and main's at dispatch); `deployments` is GitHub's "List deployments"
     for the whole repository (no environment filter). Refused:
@@ -367,7 +369,9 @@ def check_dispatch(block, approval, sched, log_at_approval, log_now, deployments
         dispatch refused or dead before its first run, so it needs that deployment as evidence; a block never
         dispatched cannot be closed to bring a later one forward (GPT review round 1 of 02c8ac8, finding 1);
       * with `block_schedule`: a dispatch's sealed block schedule that is not this block's cut of the approved
-        schedule (check_block_schedule)."""
+        schedule (check_block_schedule);
+      * a log whose replacements are not all eligible: each must be an external outage whose outage evidence
+        verifies (A6; outage_evidence: {block: record})."""
     blocks = approval.get("blocks") if isinstance(approval, dict) else None
     if not isinstance(blocks, dict) or block not in blocks:
         return ["the block is not in the approval"]
@@ -383,6 +387,9 @@ def check_dispatch(block, approval, sched, log_at_approval, log_now, deployments
         check_prefix(log_at_approval, log_now)
         schedule.check_block_log_against(before, sched, exact=False)
         schedule.check_block_log_against(log, sched)
+        # A6: every replacement in the log (and so in the approved schedule) must be eligible: closed by an external
+        # outage whose evidence (outage_evidence: {block: record}, committed with the log) verifies.
+        schedule.verify_replacements(log, outage_evidence, sched)
     except (schedule.BlockLogError, DispatchError) as exc:
         return [f"block log: {exc}"]
     reasons = []
@@ -442,12 +449,13 @@ def _retry_cause(error):
     if error in RATE_ERRORS:
         return "rate_limit"
     if error in OUTAGE_ERRORS:
-        return "service_outage"
+        return "external_outage"
     return None
 
 
 def classify_session(transcript):
-    """usage_limit, rate_limit or service_outage when the transcript shows the session ENDED on one; otherwise None
+    """usage_limit, rate_limit or external_outage (an outage-type error; whether it is a VERIFIED outage is
+    outage_evidence.verify's question, A6) when the transcript shows the session ENDED on one; otherwise None
     (a clean end, a recovered retry, or an error this does not recognise)."""
     if not os.path.isfile(transcript):
         return None
@@ -464,8 +472,13 @@ def classify_session(transcript):
     if re.search(r"rate.?limit", text, re.I):
         return "rate_limit"
     if re.search(r"overloaded|service unavailable|internal server error", text, re.I):
-        return "service_outage"
+        return "external_outage"
     return _retry_cause(trailing[-1]) if trailing else None
+
+
+def _stop_cancel(cause):
+    """Stop the stage with `cause`, then cancel the block with the same cause (A6)."""
+    return {"action": "stop", "block_event": "cancelled", "block_cause": cause, "stop_cause": cause}
 
 
 def terminal_cli_error(transcript):
@@ -480,22 +493,22 @@ def terminal_cli_error(transcript):
 
 
 def after_run(exit_code, capture, run_id, task, group, stop_file_present):
-    """The block runner's decision after one launcher exit (launch-run-cc.sh codes):
-      * continue: exit 0 or 1 (an invalid run is recorded; the resolver applies the block rule), nothing else found;
-      * cancel the block (D4, no stage STOP): the session ended on a usage limit, rate limit or service outage (that
-        cause); or the run is one the resolver classes as run-level infrastructure (stage1_record.run_cause), or the
-        CLI ended it on an error it did not recognise (cause operator_cancel: the harness cancels the rest);
-      * stop: the stage STOP is written to the block log, and holds every later dispatch until a stop_cleared entry:
-        a non-empty placeholder (owner decision 7; the block is cancelled as sandbox_failure), exit 22 (the Bash
-        sandbox could not start; cancelled as sandbox_failure), exit 21 (isolation failure), exit 20 (auth or
-        billing blocked), exit 2 (the launcher refused), any other exit, or a STOP file the harness wrote; and exit 0
-        or 1 with no capture, or a missing, unreadable or malformed run-status.json (the block is stopped: under the
-        STOP it raises, an open block closes only as stopped; GPT review round 1 of 02c8ac8, finding 2)."""
+    """The block runner's decision after one launcher exit (launch-run-cc.sh codes). Since A6 (owner decisions of
+    2026-12-01: "Any interruption STOPs the stage") every decision but "continue" stops the stage: the STOP is logged
+    first, then the block's closing entry, and the STOP holds every later dispatch until a stop_cleared entry.
+      * continue: exit 0 or 1, and the resolver would not class the run as infrastructure (stage1_record.run_cause),
+        and the CLI did not end the session on an error;
+      * cancelled, with the same STOP cause: a usage or rate limit (a resource constraint: never replaceable; its
+        STOP is cleared only after a recorded cool-down), an outage-type error (external_outage: replaceable only if
+        its outage evidence verifies), a non-empty placeholder or exit 22 (sandbox_failure, decision 7), a missing,
+        unreadable or malformed run record (missing_record), and any run the resolver classes as run-level
+        infrastructure or any session the CLI ended on an error it did not recognise (unknown_error);
+      * stopped: exit 21 (isolation failure), exit 20 (auth or billing blocked), exit 2 (the launcher refused), any
+        other exit, or a STOP file the harness wrote."""
     if exit_code in (0, 1):
-        # The launcher writes run-status.json on every exit path, so a missing, unreadable or malformed one is a
-        # launcher failure: the stage stops, and the block is stopped (set aside, never counted; the review of 835fc62,
-        # 9, as amended by GPT round 1 of 02c8ac8, finding 2: after a STOP the block closes only as stopped).
-        broken = {"action": "stop", "block_event": "stopped", "block_cause": "stop", "stop_cause": "launcher_error"}
+        # The launcher writes run-status.json on every exit path, so a missing, unreadable or malformed one is an
+        # interruption (A6: missing_record): the block is cancelled under the STOP it raises, never replaceable.
+        broken = _stop_cancel("missing_record")
         try:
             record = results_record.record_run(capture, run_id, task, group)
         except (OSError, ValueError, TypeError, AttributeError):  # a record results_record.py cannot read
@@ -503,8 +516,7 @@ def after_run(exit_code, capture, run_id, task, group, stop_file_present):
         placeholders = record.get("placeholders_not_empty")
         if placeholders != [] and (placeholders is not None or record.get("recorded") is True):
             # Decision 7 first, recorded or not: a written placeholder, or a malformed list, is a sandbox failure.
-            return {"action": "stop", "block_event": "cancelled", "block_cause": "sandbox_failure",
-                    "stop_cause": "sandbox_failure"}
+            return _stop_cancel("sandbox_failure")
         # A missing, unreadable or non-object run-status.json reads as {} here; `valid` must be a real boolean, which
         # record_run does not check (it reads `valid is True`).
         status = results_record._load(os.path.join(capture, "run-status.json")) or {}
@@ -515,21 +527,19 @@ def after_run(exit_code, capture, run_id, task, group, stop_file_present):
         transcript = os.path.join(capture, "driver", "transcript.ndjson")
         cause = classify_session(transcript)
         if cause is not None:
-            return {"action": "cancel", "block_event": "cancelled", "block_cause": cause, "stop_cause": None}
+            return _stop_cancel(cause)  # A6: a resource constraint or an outage stops the stage too
         # Anything the resolver will class as run-level infrastructure (stage1_record.run_cause, the resolver's own
         # function, on the same results entry: provider_error, launcher_stopped, run_invalid, arm_mismatch,
         # no_record), and any session the CLI ended on an error it did not recognise as a limit, cancels the block
         # now: that block attempt is infrastructure-invalid whatever its other run does, so the other run is never
         # spent (GPT review round 2 of a0b9564, finding 3). The run keeps its own cause in the record
-        # (outcome_before_block_rule); the block's cause is the harness's cancellation.
+        # (outcome_before_block_rule). A6: an unknown or unverified error is an interruption, unknown_error.
         run_class, _ = stage1_record.run_cause({"run_id": run_id, "task": task, "group": group}, record, None, None)
         if run_class == "infrastructure" or terminal_cli_error(transcript):
-            return {"action": "cancel", "block_event": "cancelled", "block_cause": "operator_cancel",
-                    "stop_cause": None}
+            return _stop_cancel("unknown_error")
         return {"action": "continue", "block_event": None, "block_cause": None, "stop_cause": None}
     if exit_code == 22:
-        return {"action": "stop", "block_event": "cancelled", "block_cause": "sandbox_failure",
-                "stop_cause": "sandbox_failure"}
+        return _stop_cancel("sandbox_failure")
     stop_cause = {21: "isolation_failure", 20: "auth_blocked", 2: "launcher_refused"}.get(exit_code, "launcher_error")
     return {"action": "stop", "block_event": "stopped", "block_cause": "stop", "stop_cause": stop_cause}
 
@@ -644,11 +654,13 @@ def main(argv=None):
     s = sub.add_parser("block-events")
     for name in ("--log", "--schedule", "--out"):
         s.add_argument(name, required=True)
+    s.add_argument("--outage-evidence", help="outage evidence records keyed by replaced block (A6)")
     s = sub.add_parser("check-dispatch")
     for name in ("--block", "--approval", "--approval-sha256", "--schedule", "--skill", "--log-at-approval",
                  "--log-now", "--deployments"):
         s.add_argument(name, required=True)
     s.add_argument("--block-schedule", help="the dispatch's sealed block schedule, checked against the approval")
+    s.add_argument("--outage-evidence", help="outage evidence records keyed by replaced block (A6)")
     s = sub.add_parser("classify")
     s.add_argument("--transcript", required=True)
     s = sub.add_parser("after-run")
@@ -720,7 +732,8 @@ def _run(args):
         return 0
     if args.command == "block-events":
         sched = load_stage1(_read(args.schedule))
-        events = block_events(schedule.parse_block_log(_read(args.log)), sched)
+        evidence = _load_json_file(args.outage_evidence, "the outage evidence") if args.outage_evidence else None
+        events = block_events(schedule.parse_block_log(_read(args.log)), sched, evidence)
         _write_new(args.out, (json.dumps(events, indent=2, sort_keys=True) + "\n").encode("utf-8"))
         print(f"[stage1-dispatch] block events for {len(events)} blocks written")
         return 0
@@ -735,7 +748,9 @@ def _run(args):
             sub = _load_json_file(args.block_schedule, "the block schedule") if args.block_schedule else None
             reasons = check_dispatch(args.block, json.loads(approval_bytes.decode("utf-8")),
                                      load_stage1(schedule_raw), _read(args.log_at_approval), _read(args.log_now),
-                                     deployments, sub)
+                                     deployments, sub,
+                                     _load_json_file(args.outage_evidence, "the outage evidence")
+                                     if args.outage_evidence else None)
         for r in reasons:
             print(f"dispatch: {r}")
         print(f"stage 1 dispatch of block {args.block}: " + ("ALLOWED" if not reasons else "REFUSED"))

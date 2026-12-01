@@ -62,6 +62,15 @@ The fixes from the GPT review of 6440345..8a6c92a (STAGE1-RECORD.md §7 A1.7): t
 fields are checked (finding 5); stop_file is carried (finding 6). From the GPT review of PR #21 (§7 A1.8): only the
 17 placeholder names are accepted in a run's or a review's list (finding 4).
 
+Amendment A6 (2026-12-01, contract v5; STAGE1-RECORD.md §12), owner decisions: a replacement is accepted only for a
+block cancelled or kept from starting by an `external_outage` whose outage evidence verifies (outage_evidence.verify,
+--outage-evidence); at most 2 replacement blocks. The block causes are classed external_outage, resource_constraint
+(usage_limit, rate_limit), interruption (operator_cancel, timeout, runner_loss, unknown_error, missing_record) and
+sandbox_failure, and reported by class and arm. The infrastructure rate has a fixed denominator, the original
+scheduled run slots (28), and counts every infrastructure-invalid attempt, replacements included. The stop rule
+reports observed_successes, missing_slots, min_possible, max_possible and a decision (stop, continue or undecided),
+never imputing a missing slot.
+
 The output holds treatment results, so under STAGE0-SOLO.md §2.5 it is produced only at analysis time; task
 authors see only the control-only calibration feedback. Exit 0 when written, 2 when refused (an input breaks the
 contract; no partial record is written).
@@ -69,16 +78,28 @@ contract; no partial record is written).
 import argparse
 import datetime
 import json
+import os
 import re
 import sys
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "phase-3.2", "harness"))
+import outage_evidence  # noqa: E402  (A6: replacement eligibility, stdlib only)
+
 SCHEMA = "aqd-phase-3.3-stage1-record-v2"
-CONTRACT = "STAGE1-RECORD.md v4"  # amendment A3 (H3): block coherence; schedule.py's Stage 1 kind is the input
+CONTRACT = "STAGE1-RECORD.md v5"  # amendment A6: replacement policy, fixed-denominator rate, stop rule by bounds
 GROUPS = ("control", "treatment")
 KINDS = ("paired", "calibration")
 TIERS = ("easy", "medium", "hard")
 # Block-level causes (the launcher's block log, H4). Each cancels the whole block attempt.
-BLOCK_INFRA_CAUSES = frozenset({"usage_limit", "rate_limit", "service_outage", "sandbox_failure", "operator_cancel"})
+BLOCK_INFRA_CAUSES = frozenset({"external_outage", "usage_limit", "rate_limit", "sandbox_failure", "operator_cancel",
+                                "timeout", "runner_loss", "unknown_error", "missing_record"})
+# Amendment A6 (owner decisions of 2026-12-01): the class of each block cause, reported apart. Only an external outage
+# is ever replaceable, and only when its outage evidence verifies (outage_evidence.verify).
+CAUSE_CLASS = {"external_outage": "external_outage", "usage_limit": "resource_constraint",
+               "rate_limit": "resource_constraint", "sandbox_failure": "sandbox_failure",
+               "operator_cancel": "interruption", "timeout": "interruption", "runner_loss": "interruption",
+               "unknown_error": "interruption", "missing_record": "interruption"}
+MAX_REPLACEMENTS = 2  # owner decision 2026-12-01 ("2 per stage"); schedule.MAX_REPLACEMENTS (a test pins it)
 BLOCK_STATES = ("completed", "cancelled", "not_started")
 SCOPE_REASON = "immutable files changed or missing"  # run_status.py; the agent's own doing
 # run_status.SCOPE_OUTCOME_MODE (H2; a test pins the equality): a scope violation alone is a valid, scored run.
@@ -522,7 +543,7 @@ def _sandbox_stop(attempt_out, reviews):
     return {"required": bool(open_), "reason": STOP_REASON if open_ else None, "run_ids": open_, "cases": cases}
 
 
-def resolve(schedule, attempts, block_events, sandbox_reviews=None):
+def resolve(schedule, attempts, block_events, sandbox_reviews=None, outage_evidence_by_block=None):
     blocks = _schedule_runs(schedule)
     if not isinstance(attempts, dict) or not isinstance(block_events, dict):
         raise ContractError("attempts and block events must be objects keyed by run_id and block")
@@ -539,10 +560,26 @@ def resolve(schedule, attempts, block_events, sandbox_reviews=None):
         block_out[block] = status
         for r in recs:
             attempt_out[r["run_id"]] = r
+    if len(replacement) > MAX_REPLACEMENTS:
+        raise ContractError(f"{len(replacement)} replacement blocks: at most {MAX_REPLACEMENTS} per stage (A6)")
+    evidence = outage_evidence_by_block if isinstance(outage_evidence_by_block, dict) else {}
     for original in replacement:
         if block_out[original] not in ("infrastructure_invalid", "stopped", "not_run"):
             raise ContractError(f"block {original} was replaced but was not infrastructure-invalid or stopped "
                                 f"(no rerun for wrong code or agent failure)")
+        # A6 ("Adopt consensus"): eligibility is derived, never supplied. Only a block cancelled (or kept from
+        # starting) by an external outage whose evidence verifies is replaceable: not a usage or rate limit, an
+        # interruption, a sandbox failure, a STOP cut, or an outage without two matching sources.
+        event = block_events.get(original) or {}
+        try:
+            outage_evidence.verify(evidence.get(original), original, event.get("cause")
+                                   if event.get("state") in ("cancelled", "not_started") else event.get("state"))
+        except outage_evidence.EvidenceError as exc:
+            raise ContractError(f"block {original} was replaced but is not replacement-eligible: {exc}")
+        cited = evidence[original].get("run_id")
+        if cited is not None and cited not in [m["run_id"] for m in blocks[original]]:
+            raise ContractError(f"block {original} was replaced but is not replacement-eligible: the evidence cites a "
+                                "run that is not the block's")
 
     slots = []
     for block, members in blocks.items():
@@ -574,7 +611,9 @@ def resolve(schedule, attempts, block_events, sandbox_reviews=None):
             # H6: every recorded attempt names the encrypted bundle and the schedule of its dispatch.
             "retention_complete": all(attempt_out[r]["bundle_sha256"] is not None for r in recorded),
             "slots": slots, "attempts": list(attempt_out.values()),
-            "blocks": block_out, "summary": summarize(slots, attempt_out)}
+            "blocks": block_out,
+            "summary": summarize(slots, attempt_out, block_events,
+                                 sum("replaces_block" not in m for ms in blocks.values() for m in ms))}
 
 
 def _unexpected(final):
@@ -589,10 +628,28 @@ def _unexpected(final):
             "runs_not_recorded": len(final) - len(known), "by_name": dict(sorted(names.items()))}
 
 
-def summarize(slots, attempts):
+def _infra_class(attempt, block_events):
+    """The A6 class of an infrastructure-invalid attempt: its block's cause class when the block was cancelled or kept
+    from starting, otherwise run_level (a run-level cause that invalidated a block that completed)."""
+    event = block_events.get(attempt["block"]) if isinstance(block_events, dict) else None
+    if isinstance(event, dict) and event.get("state") in ("cancelled", "not_started"):
+        return CAUSE_CLASS.get(event.get("cause"), "run_level")
+    return "sandbox_failure" if attempt["sandbox_failure"] else "run_level"
+
+
+def summarize(slots, attempts, block_events=None, original_slots=None):
     started = [a for a in attempts.values() if a["class"] not in ("not_run", "stopped")]
     infra = [a for a in started if a["class"] == "infrastructure"]
-    rate = len(infra) / len(started) if started else None
+    # Amendment A6 (the 10% rule): a FIXED denominator, the original scheduled run slots (28 in Stage 1), and every
+    # infrastructure-invalid run attempt in the numerator, original or replacement, including resource constraints
+    # and interruptions; a successful replacement never erases its original's count. More than 10% of 28 is 3 or
+    # more. Attempts cut by STOP or kept from starting by it stay outside, as §2 and §3 rule 5 fix.
+    denominator = original_slots if original_slots else len(slots)
+    rate = len(infra) / denominator if denominator else None
+    by_class = {}
+    for a in infra:
+        c = _infra_class(a, block_events)
+        by_class.setdefault(c, {"control": 0, "treatment": 0})[a["group"]] += 1
     per_arm = {}
     for g in GROUPS:
         s = [x for x in slots if x["group"] == g]
@@ -624,16 +681,30 @@ def summarize(slots, attempts):
     need = STOP_RULE["stop_if_successes_at_least"]
     return {
         "attempts_started_or_cancelled": len(started), "infrastructure_invalid_attempts": len(infra),
+        "infrastructure_rate_denominator": denominator,
         "infrastructure_invalid_rate": rate, "infrastructure_limit_exceeded": rate is not None and rate > INFRA_LIMIT,
+        # A6: the infrastructure-invalid attempts by class and arm (resource constraints reported apart, by arm).
+        "infrastructure_invalid_by_class": {c: by_class[c] for c in sorted(by_class)},
         "not_run_after_stop": sum(a["class"] == "not_run" for a in attempts.values()),
         "cut_by_stop": sum(a["class"] == "stopped" for a in attempts.values()),
         "sandbox_failures": sum(a["sandbox_failure"] for a in attempts.values()),
         "per_arm": per_arm,
-        "hard_control_stop_rule": {
-            "rule": STOP_RULE, "slots": len(hard), "successes": succ, "not_counted": open_,
-            # 0/1 bounds over the slots that did not count: the rule is decided only when both bounds agree.
-            "stop_if_all_open_fail": succ >= need, "stop_if_all_open_succeed": succ + open_ >= need,
-            "decided": (succ >= need) == (succ + open_ >= need) and len(hard) == STOP_RULE["hard_control_runs"]}}
+        "hard_control_stop_rule": stop_rule_bounds(len(hard), succ, open_)}
+
+
+def stop_rule_bounds(slots, successes, missing):
+    """The hard-control stop rule by bounds (owner decision 2026-12-01, "Bounds"): never imputed. The missing slots
+    (not counted, for any reason) could each have been a success or not, so the outcome lies in [min_possible,
+    max_possible]. The rule is decided when both ends fall on the same side of the unchanged threshold (>= 7 of 8),
+    and undecided, the stage inconclusive, only when they straddle it."""
+    need = STOP_RULE["stop_if_successes_at_least"]
+    low, high = successes, successes + missing
+    full = slots == STOP_RULE["hard_control_runs"]
+    decided = full and (low >= need) == (high >= need)
+    return {"rule": STOP_RULE, "slots": slots, "successes": successes, "not_counted": missing,
+            "observed_successes": successes, "missing_slots": missing, "min_possible": low, "max_possible": high,
+            "stop_if_all_open_fail": low >= need, "stop_if_all_open_succeed": high >= need,
+            "decided": decided, "decision": ("stop" if low >= need else "continue") if decided else "undecided"}
 
 
 def main(argv=None):
@@ -643,10 +714,12 @@ def main(argv=None):
     p.add_argument("--blocks", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--sandbox-reviews", help="recorded reviews of sandbox failures, keyed by run_id (decision 7)")
+    p.add_argument("--outage-evidence", help="outage evidence records keyed by replaced block (A6); a replacement "
+                                             "without verified evidence is refused")
     args = p.parse_args(argv)
     try:
         loaded = []
-        for path in (args.schedule, args.attempts, args.blocks, args.sandbox_reviews):
+        for path in (args.schedule, args.attempts, args.blocks, args.sandbox_reviews, args.outage_evidence):
             if path is None:
                 loaded.append(None)
                 continue
