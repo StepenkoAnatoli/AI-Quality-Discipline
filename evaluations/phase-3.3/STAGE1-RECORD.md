@@ -695,12 +695,16 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 **A4.6 Transport: the order of decoding.**
 - **Secrets** (decision 5: one GitHub environment per block): `AQD_TASK_PACK_B64` and `AQD_HIDDEN_PACK_B64`, environment-scoped, so every block's environment uses the same names. The environment of block `Bnn` (or `Bnn-R`) is `aqd-stage1-Bnn` (`block_environment`). H4 makes the environments and may rename them; only this function changes.
 - **Before the runs:** `verify` reads both secrets from the environment and verifies them in memory. Then `deliver-task` verifies the task pack against the approval and writes the task root.
-- **After the runs:** `deliver-hidden` verifies both packs against the approval, then refuses unless:
-  - `schedule.py next` reports no run left (exit 3, as `score-all.sh` requires). Each block's dispatch has its own sealed schedule (H4), so this means both runs of a paired block;
-  - every named agent user exists and is locked (`sudo -n passwd -S`: status `L`, for that user), and `pgrep -u` finds no process (exit 1; an error refuses);
-  - the evaluator directory is empty, 0700 and the operator's, under an operator-only parent.
+- **After the runs** (as corrected by A4.9): `deliver-hidden` verifies both packs against the approval, then:
+  1. **The schedule.** It refuses unless the sealed schedule passes `schedule.validate`, holds at least one run of the task, every run of every block holding the task has its `run-status.json` (a replaced block is set aside, as `schedule.py next` sets it aside), and `schedule.py next` reports no run left (exit 3, as `score-all.sh` requires). The sealed schedule must therefore both validate, as the native preflight already requires, and be finished. H4 decides which runs a dispatch's schedule holds.
+  2. **The lockdown, done by the tool itself.** For every named agent user it runs `sudo -n usermod -L -e 1` (locked and expired) and `sudo -n pkill -KILL -u`, then waits up to 5 s for `pgrep -u` to find nothing. It refuses if an account does not exist (`getent passwd`), or if `usermod` or `pkill` fails.
+  3. **The check.** For each user, `sudo -n getent shadow` must name that user, with a password starting with `!` and an expiry field set to a day not after today. `pgrep -u` must exit 1; an error refuses.
+     - **Why the expiry:** `setup-host.sh` already leaves every agent account locked (`useradd --system` sets `!`, and it runs `passwd -l`), so `passwd -S` reports `L` from setup onward. Only this lockdown sets an expiry. Checked with the real `useradd -R --system`, `passwd -l` and `usermod -L -e 1` in a scratch chroot: `aqd-a:!:20788::::::` after setup, and `aqd-a:!:20788:::::1:` after the lockdown. `passwd -S` reports `L` in both.
+     - **What the expiry does and does not do:** on this host (root, sudo), `sudo -n -u` still ran a command as an expired account. The expiry is the evidence that the lockdown ran, and it should block PAM account checks for the agent account (su, login, cron); that blocking was not verified here. What guarantees that no agent code runs when the hidden tests appear is the finished schedule, since only the operator's launcher starts agent processes, together with the kill and the `pgrep` check.
+  4. **The evaluator directory** must be empty, 0700 and the operator's, under an operator-only parent.
 
-  Only then does it write the hidden tests and the inventory, with no link followed and nothing beyond the verified files. This mirrors the Phase 3.2 decode step (`phase3-ab-run.yml` on `main`), with the lock checked by the tool itself rather than by the workflow alone. The probe of the lock can be replaced only through the library call, which the tests and the rehearsal use. The command line always runs the real commands.
+  Only then does it write the hidden tests and the inventory, with no link followed and nothing beyond the verified files. This mirrors the Phase 3.2 decode step (`phase3-ab-run.yml` on `main`), with the lockdown done and checked by the tool itself. The account commands can be replaced only through the library call, which the tests and the rehearsal use with a simulated host (`h5_fixtures.FakeHost`). The command line always runs the real commands.
+  - **Phase 3.2 is unchanged:** `score-all.sh` still runs its own `usermod -L` before scoring.
 - **The owner's script:** `task_pack.py secret-commands --repo OWNER/NAME --schedule SCHEDULE --packs DIR --approval FILE` verifies every block's packs against the approval, then prints a shell script with one pair of `gh secret set NAME --repo … --env aqd-stage1-Bnn < DIR/<ID>.<kind>.b64` lines per block. Nothing is executed, no value is printed, and the repository name is an argument, never a file in the repository. The owner reviews and runs it on their own machine, after H4's environments exist.
 
 **A4.7 Approval pins.** The Stage 1 approval (H4) gets one top-level section, `task_delivery`:
@@ -735,7 +739,12 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
   - a task root that exists, or a parent that is not operator-only;
   - a write through a link, or an unsafe path;
   - a written tree that differs from the pack;
-  - the hidden pack before every run has finished, with an agent account missing, unlocked or running a process, with no agent users named, or into an evaluator directory that is not empty, not operator-only or not a directory.
+  - the hidden pack:
+    - before every run of the task's block, and of the sealed schedule, has finished;
+    - with a schedule that does not validate or holds no run of the task;
+    - with an agent account missing, not locked and expired after the lockdown, or still running a process;
+    - with no agent users named;
+    - into an evaluator directory that is not empty, not operator-only or not a directory (as amended by A4.9).
 - **The owner's script:** a repository name that is not `OWNER/NAME`; a block holding two tasks; a malformed block ID; any pack failing verification.
 - **The build:** a link in the package; `TASK.md` in the project; files under `tasks/` outside the project; prompts other than `S.md` and `D.md`; files in `oracle/hidden/` outside `hidden_tests/`; a pack above 48 KB.
 
@@ -768,11 +777,11 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
   - `setup-host.sh`'s own task loop with `AQD_TASK_ROOT`: `TASK.md` is immutable, and the run approval's prompt and workspace hashes equal the pins;
   - `deliver-hidden` refused while a run remains;
   - two simulated runs: control returns the reference, treatment a mutant;
-  - `deliver-hidden` refused before the lock, by the real commands on this host and by the gate with a probe answering "not locked" or "process left";
+  - `deliver-hidden` refused before the lockdown: by the real commands on this host for an account that does not exist; and, on a simulated host, for accounts as setup leaves them, a refused `sudo`, a `usermod` that changes nothing, and a process that survives (as amended by A4.9);
   - a simulated lock, then the hidden pack;
   - `score-all.sh`'s own per-run evaluator checks and `score_run.py` command, as written, against the task root and the evaluator. Control scores 3 of 3 and treatment fails a check, both as VALID evaluations.
 - **What is simulated or not exercised:**
-  - the runs (no agent, no model) and the lock (`usermod -L`);
+  - the runs (no agent, no model) and the lockdown (`usermod -L -e 1`, `pkill`), which runs on a simulated host;
   - Docker: a `docker` stand-in runs each test as a local process in the scoring tree, so the isolation is not exercised here. `tests/test_sandbox.py` and `score-all.sh`'s self-test do that on a Docker host;
   - GitHub environments, secrets and the workflow (H4).
 
@@ -807,3 +816,43 @@ The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new 
 - **Not verified here:**
   - whether `gh secret set --env` needs the environment to exist first (the command is only printed);
   - the inventories built in the pinned container (score time re-checks their IDs there).
+
+**A4.9 Fixes from the independent review of `d0d9738` (2026-12-01).** No Stage 1 run exists, so no outcome is known. Each fix has a regression test that fails on `d0d9738`.
+
+1. **The hidden pack's schedule gate accepted an empty schedule, or one without the task.**
+   - **The defect:** `schedule.py next` exits 3 for `{"runs": []}`, and never sees the task. The command-line test passed only because the agent user did not exist on the test host.
+   - **The fix:** `runs_finished` (A4.6, step 1), before any account is touched.
+   - **Tests:**
+     - an empty, a non-list and a hand-made one-run schedule are refused, and no account command runs;
+     - a valid schedule without the task is refused;
+     - one unfinished run in the task's block is refused, and so is one in another block;
+     - a replaced block of the task is set aside;
+     - the command-line case now uses a finished `schedule.py stage1` schedule.
+2. **The "locked" check was true from setup onward.** `passwd -S` reports `L` as soon as `setup-host.sh` has run, so the check proved nothing about the post-run lockdown. The tests and rehearsal refused only because `aqd-a` does not exist on a test host.
+   - **The fix:** the tool does the lockdown itself and checks a state that setup never creates: an expired account (A4.6, steps 2 and 3, including what the expiry does not do).
+   - **Tests:** they use `FakeHost`, which models real `getent`, `usermod`, `pkill` and `pgrep` output. Its starting shadow entry is the one the real tools gave in the chroot. Refused:
+     - accounts as setup leaves them, idle and reporting `L`: `d0d9738` delivered the hidden pack here;
+     - a refused `sudo`; a `usermod` that changes nothing; a surviving process; a missing account;
+     - shadow entries that are unlocked, expire later, name another account or are truncated.
+
+     The rehearsal now shows "the account exists but is not locked down → refused", not "the account is missing".
+   - **The same weakness, recorded, not fixed:** the Phase 3.2 A/B workflow's decode step (`phase3-ab-run.yml` on `main`) checks `passwd -S` = `L`, which `setup-host.sh` already makes true. Its lockdown step did run `usermod -L` and `pkill` just before. Retiring that workflow is tracked in `FREEZE-RECORD.md`, "Before the freeze", item 8.
+3. **The public digest table's own SHA-256 was pinned nowhere.** `load_digests` trusted the table's own `manifest_sha256`.
+   - **The fix:** `DIGESTS_V2_SHA256` = `382f4cde74d504eae16541f5117ba55b03da6248dc924e5fe7317406a6d89a51`, checked by `load_digests`.
+   - **Tests:** the committed file hashes to the pin, and a copy with one digest changed is refused by `load_digests` and by `verify`, with no private file.
+   - **What it costs:** the tests and the rehearsal run the real `task_pack.main` in a subprocess with that one pin replaced by the synthetic table's hash (`h5_fixtures.cli`).
+4. **A member name too long for USTAR crashed with `ValueError`, exit 2, instead of a refusal.**
+   - **The fix:** reading and building both raise `PackError`, exit 1.
+   - **Tests:** a 200-character name, one component longer than USTAR can hold, in GNU and PAX form; and the build.
+
+**Tests now:** `live/test_task_pack.py` has 44 cases; the live suite has 333.
+- **Failing on `d0d9738`:** the new and changed cases fail or error there. The finding-2 case fails on its assertion: the hidden pack was delivered.
+- **Broken on purpose:** 28 of the rules added here were broken one at a time.
+  - **First pass:** 25 were caught. Each of the 3 survivors got a test: an unfinished run in another block (`schedule.py next`), the single-component long name, and the replaced block.
+  - **Then:** all 28 were caught.
+  - **Not broken on purpose:** the wait for killed processes to disappear, which no offline test can observe.
+  - **The 79 mutants of A4, rerun on the fixed code:**
+    - 72 still apply, and all are caught;
+    - 6 targeted the replaced `passwd -S` gate, and their rules are now in the 28 above;
+    - 1 targeted the canonical-form check, which was restructured. Re-targeted at the new code, it is caught.
+- **The 28 real packages:** rebuilt, byte-identical to before, so every hash and size in this section stands. Verified 28 of 28 against the private manifest v2, and `check-digests` passes. The deliver-and-score pass was repeated with the lockdown on the simulated host: 28 of 28, with the reference fully correct and the pristine project failing at least one hidden check in every task.
