@@ -26,6 +26,7 @@ sys.path.insert(0, HARNESS)
 
 import aqd_common as c  # noqa: E402
 import cc_adapter as cc  # noqa: E402
+import manifest  # noqa: E402
 import run_status  # noqa: E402
 
 MODEL_REF = "anthropic/claude-opus-5-5#medium"
@@ -496,7 +497,9 @@ class RunStatusInterfaceTests(Workdir):
         return cap
 
     def status(self, cap, group, interface="claude-code"):
-        return run_status.build_status(cap, group, 0, 10, 0, 0, "done", interface)
+        # The task manifest the launcher passes with --manifest (A2.11), when the capture has one.
+        task_manifest = getattr(self, "manifests", {}).get(cap)
+        return run_status.build_status(cap, group, 0, 10, 0, 0, "done", interface, task_manifest)
 
     def test_valid_runs_in_both_arms(self):
         for group, listing in (("control", run_status.expected_home_listing("control", "claude-code")),
@@ -531,16 +534,25 @@ class RunStatusInterfaceTests(Workdir):
 
     # ---------------------------------------------------------------- H2: scope violations as an outcome
     def scoped(self, group="treatment", integrity_ok=False, record_changes=None, **capture):
-        # The launcher's run record names the task; the post-run report is manifest.verify's complete report for it
-        # (GPT review of PR #22, finding 1, and of 648e052).
+        """A capture as the launcher leaves it: the captured tree CAP/project-final, verified by manifest.verify
+        against the task manifest (verify-post.json), and a run record naming the task and the manifest's
+        workspace_sha256 (GPT review of PR #22, finding 1, of 648e052 and of db5dfee)."""
+        rel = "tests/baseline/test_x.py"
+        original = b"def test_x():\n    pass\n"
+        files = [{"path": rel, "sha256": hashlib.sha256(original).hexdigest(), "category": "immutable"}]
+        task_manifest = {"kind": "aqd-phase-3.2-project-manifest", "schema_version": 1, "task": "NEW-02",
+                         "files": files, "workspace_sha256": manifest.workspace_sha256(files)}
         cap = self.capture(group, session(group), run_status.expected_home_listing(group, "claude-code"),
-                           dict({"task": "NEW-02"}, **(record_changes or {})), **capture)
-        findings = {k: [] for k in run_status.VERIFY_FINDING_KEYS}
-        findings["immutable_modified"] = ["tests/baseline/test_x.py"]
-        cc._write(os.path.join(cap, "verify-post.json"), {
-            "schema_version": 1, "kind": "aqd-phase-3.2-verify-report", "phase": "post", "task": "NEW-02",
-            "integrity_ok": integrity_ok, "findings": findings,
-            "files": {"tests/baseline/test_x.py": {"sha256": "cd" * 32, "status": "immutable_modified"}}})
+                           dict({"task": "NEW-02", "workspace_sha256": task_manifest["workspace_sha256"]},
+                                **(record_changes or {})), **capture)
+        tree = os.path.join(cap, "project-final")
+        os.makedirs(os.path.join(tree, "tests", "baseline"))
+        with open(os.path.join(tree, rel), "wb") as h:
+            h.write(original if integrity_ok else original + b"# edited\n")
+        path = os.path.join(self.tmp, f"manifest-{os.path.basename(cap)}.json")
+        manifest._write_json(path, task_manifest)
+        manifest._write_json(os.path.join(cap, "verify-post.json"), manifest.verify(task_manifest, tree, "post"))
+        self.manifests = dict(getattr(self, "manifests", {}), **{cap: path})
         return cap
 
     def test_h2_a_native_scope_violation_alone_is_a_valid_run_with_its_reason_kept(self):
@@ -573,7 +585,8 @@ class RunStatusInterfaceTests(Workdir):
         cap = self.scoped()
         with unittest.mock.patch("sys.stdout", new_callable=lambda: open(os.devnull, "w")) as out:
             self.addCleanup(out.close)
-            code = run_status.main(["--interface", "claude-code", "--capture", cap, "--group", "treatment",
+            code = run_status.main(["--interface", "claude-code", "--manifest", self.manifests[cap],
+                                    "--capture", cap, "--group", "treatment",
                                     "--started", "0", "--ended", "10", "--api-exit", "0", "--driver-exit", "0",
                                     "--step", "done"])
         self.assertEqual(code, 0)  # launch-run-cc.sh exits with this: a valid run
@@ -583,9 +596,13 @@ class RunStatusInterfaceTests(Workdir):
                          (True, "aqd-phase-3.3-scope-outcome-v1", True))
         with open(os.path.join(HARNESS, "launch-run-cc.sh"), encoding="utf-8") as h:
             launcher = h.read()
-        calls = [line for line in launcher.splitlines() if 'run_status.py"' in line]
+        calls = [line for line in launcher.replace("\\\n", " ").splitlines() if 'run_status.py"' in line]
         self.assertEqual(len(calls), 2)  # finish() and the normal end
         self.assertTrue(all("--interface claude-code" in line for line in calls), calls)
+        # The task manifest the post-run check used, so run_status can re-run it (A2.11).
+        self.assertTrue(all('--manifest "$MANIFEST"' in line for line in calls), calls)
+        self.assertIn('verify --manifest "$MANIFEST" --tree "$CAP/project-final" --phase post',
+                      launcher.replace("\\\n", " ").replace("  ", " "))
 
     def test_h2_scope_outcome_reads_the_mode_and_refuses_contradictions(self):
         mode, reason = "aqd-phase-3.3-scope-outcome-v1", "immutable files changed or missing"

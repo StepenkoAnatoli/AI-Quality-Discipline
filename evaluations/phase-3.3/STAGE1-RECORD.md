@@ -338,7 +338,8 @@ Anything else is refused and no results record is written. This catches corrupti
     - `files` an object mapping each path to exactly `{sha256, status}`: a 64-hex digest and one of `manifest.verify`'s statuses. It may be empty, because links and special files are never listed there;
     - `integrity_ok` false;
     - `findings` holding exactly `VERIFY_FINDING_KEYS`, each a sorted list of distinct strings, with at least one `immutable_modified` or `immutable_missing` entry;
-    - `files` and `findings` agreeing as `manifest.verify` derives them (A2.10).
+    - `files` and `findings` agreeing as `manifest.verify` derives them (A2.10);
+    - and, deciding, the report being exactly what `manifest.verify` writes when re-run on this run's captured tree, `CAP/project-final`, against the task manifest the launcher used (A2.11).
     The added reason names the first problem found.
 - **Why the interface selects the mode:** Phase 3.3 runs only on the native CLI (`DESIGN.md` §5, amendment of 2026-11-30), and every Phase 3.2 record is OpenCode. A separate switch would allow combinations that no analysis covers.
 - **One reader:** `run_status.scope_outcome` reads the mode and checks the fields against it. `results_record.py` and `analyze.py` use it. A run-status.json that contradicts its mode is refused: no results record or report is written.
@@ -462,11 +463,39 @@ Under the mode, a valid run with `scope_violation` true resolves in one of three
   - `test_files_and_findings_must_agree_as_manifest_verify_writes_them` covers the reviewer's reproducer, a finding for a file absent from `files`, a changed file missing from its finding, statuses swapped between categories, a finding moved to another category, every overlap the rules forbid, an `immutable_modified` path that is neither a file nor a link, and an unsorted or duplicated list. Each case must be refused for this reason and not by a later rule. All failed on c1f6212. The genuine report still passes.
   - `test_a_genuine_report_with_a_symlinked_immutable_file_is_consistent` checks the exception on a real `manifest.verify` report. That run stays invalid through the symlink rule of A2.6.
 
-**2. Provenance: a documented limit, with no code change.**
-- **What the reader checks:** that verify-post.json is internally consistent output of `manifest.verify` for the run's task.
-- **What it cannot check:** that the report came from this run. A complete, consistent report from another run of the same task cannot be told apart, because `manifest.verify` writes no run ID. Adding one would change the Phase 3.2 report format, which H2 must keep identical.
-- **Where the trust boundary is:** verify-post.json is written by the harness into the run's capture, outside the agent's sandbox, and sealed inside the encrypted evidence bundle. Substituting it takes operator-level tampering, and at that level any capture file could be forged. The boundary is the same as for the rest of the capture.
-- **What would close it:** binding a run ID into the verify report, which needs a new report version.
+**2. Provenance.** This part claimed that the reader could not prove the report came from this run. That was an overstatement, and A2.11 replaces it. Re-running `manifest.verify` on the captured tree proves the report describes this run's captured workspace, with no change to the report format.
+
+**A2.11 The post-run report is re-run, not only read (the GPT review of db5dfee, 2026-12-01).** No Stage 1 run exists, so no outcome is known. The regression tests failed on db5dfee.
+
+**The defects:**
+- `post_report_problem` still accepted reports `manifest.verify` could never write. The reviewer's example: the modified immutable file marked `unchanged`, `immutable_modified` emptied, and a ghost path under `immutable_missing`. Missing-path membership and the status against the manifest's category and hash were not checked.
+- A2.10 overstated the provenance limit.
+
+**The fix** (`run_status.reverify_problem`, H2 mode only), replacing piecemeal checks with the root one:
+- `launch-run-cc.sh` already writes verify-post.json with `manifest.py verify --manifest "$MANIFEST" --tree "$CAP/project-final" --phase post`. It now also passes `--manifest "$MANIFEST"` to both `run_status.py` calls. The run record carries no manifest path, so that is how run_status learns it.
+- **The manifest is bound to the run.** It must be a project manifest for the run record's task. Its `workspace_sha256` must be the hash of its own files, and equal the run record's `workspace_sha256`.
+- **`manifest.verify` is re-run** on `CAP/project-final` for the post phase. verify-post.json must equal the re-run byte for byte, as `manifest.py` writes a report: sorted keys, indent 2, UTF-8, a final newline.
+- **Determinism:** `verify` reads only the tree and the manifest, sorts every list, and writes no timestamp.
+- **Any of these keeps the run invalid**, with a reason starting "scope violation not confirmed by re-running manifest.verify": no manifest given; a manifest that is unreadable, of another kind, for another task, or bound to another workspace; a missing captured tree; a verify error; or any difference.
+- **The structural checks of A2.8–A2.10 are kept, not removed.** They run first and are cheap, and their reasons say what is wrong. The re-run is the check that decides.
+- **Phase 3.2 records are unchanged.**
+
+**Tests** (`test_harness.py`, `ScopeFindingsGateTests`, `test_the_report_must_be_manifest_verify_rerun_on_the_captured_tree`):
+- **Reports that pass every structural check but are refused by the re-run:**
+  - the reviewer's ghost-path reproducer;
+  - a changed file reported unchanged, with the findings adjusted to match;
+  - a consistent report from another run of the same task, whose tree differs.
+- **The same content written in another format.**
+- **Manifest cases,** each refused for its own reason: no manifest; a missing manifest; a manifest that is not JSON, not a project manifest, for another task, or bound to another workspace; files that do not match the stated `workspace_sha256`; the right files with a wrong stated `workspace_sha256`; malformed files; and files on which `manifest.verify` raises (no category).
+- **Tree cases:** the captured tree missing; the tree changed after verify-post.json was written.
+- **The genuine run:** a real `manifest.verify` on a real captured tree is still valid.
+- **On db5dfee:** those test cases error there, because `build_status` gained a parameter. Calling the old signature on the same captures shows the defect itself: the ghost-path report, the changed-file report, another run's report and a missing tree all made the run valid.
+- **`test_cc_adapter.py`:** the launcher test now requires `--manifest "$MANIFEST"` in both `run_status.py` calls, and the post-run verify on `$CAP/project-final`.
+
+**What remains: the residual trust boundary.**
+- **What is proven:** the report describes the tree in `CAP/project-final`, against the task manifest the run record names.
+- **What is not proven:** that this tree is what the agent left. The launcher copies the agent's project there (`tar` from `$PROJECT`) after the session and the process kill, outside the agent's sandbox. The capture is then sealed in the encrypted evidence bundle.
+- **So** a different tree needs operator-level tampering with the capture, before the bundle is sealed. That is the same boundary as every other capture file, including the code that is scored.
 
 **Tests,** each failing on `edda9dd`:
 - `live/test_results_record.py`, 2 cases: the valid form, read from its mode; a contradicting run-status.json, refused;

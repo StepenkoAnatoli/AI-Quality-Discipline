@@ -60,6 +60,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import aqd_common as c  # noqa: E402
+import manifest as manifest_mod  # noqa: E402  (verify-post.json is re-run with its own writer, not a copy)
 
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 INTERFACES = {"opencode": re.compile(r"^opencode [0-9]+\.[0-9]+\.[0-9]+$"),
@@ -138,7 +139,8 @@ def check_run_record(record, group, export_model_ref, interface="opencode"):
     return reasons
 
 
-def build_status(capture, group, started, ended, api_exit, driver_exit, step, interface="opencode"):
+def build_status(capture, group, started, ended, api_exit, driver_exit, step, interface="opencode",
+                 manifest_path=None):
     reasons = []
     driver = _load(os.path.join(capture, "driver", "driver-result.json")) or {}
     export_checks = _load(os.path.join(capture, "export-checks.json"))
@@ -197,7 +199,14 @@ def build_status(capture, group, started, ended, api_exit, driver_exit, step, in
             reasons.append(f"scope violation with symlink or special workspace entries {linked}: never a valid, "
                            "scored run (score_run.py would follow a symlinked directory)")
         else:
-            reasons, outcome_reasons = [], [SCOPE_REASON]  # an outcome of a valid run, not an exclusion (H2)
+            unconfirmed = reverify_problem(capture, manifest_path, run_record)
+            if unconfirmed:
+                # The report must be manifest.verify's own output for this run's captured tree (GPT review of
+                # db5dfee): a well-formed report is not enough.
+                reasons.append(f"scope violation not confirmed by re-running manifest.verify ({unconfirmed}): never a "
+                               "valid, scored run")
+            else:
+                reasons, outcome_reasons = [], [SCOPE_REASON]  # an outcome of a valid run, not an exclusion (H2)
     status = {
         "schema_version": 1,
         "valid": not reasons,
@@ -316,6 +325,56 @@ def _files_findings_disagreement(files, findings):
     return None
 
 
+def reverify_problem(capture, manifest_path, run_record):
+    """Why verify-post.json is not shown to be manifest.verify's post-run report on this run's captured tree, or None.
+
+    launch-run-cc.sh runs `manifest.py verify --manifest "$MANIFEST" --tree "$CAP/project-final" --phase post --out
+    "$CAP/verify-post.json"` and passes the same $MANIFEST to run_status.py (--manifest). Here, in the H2 mode only:
+      * the task manifest must be a project manifest for the run record's task, whose workspace_sha256 is the run
+        record's and is the hash of its own files (manifest.workspace_sha256), so it is the manifest the run used;
+      * manifest.verify is re-run on CAP/project-final for the post phase. It reads only the tree and the manifest and
+        writes no timestamp, so the result is deterministic;
+      * verify-post.json must equal the re-run byte for byte, as manifest.py writes a report (_write_json: sorted keys,
+        indent 2, UTF-8, a final newline).
+    A missing or unreadable manifest or tree, a verify error or any difference is a problem (GPT review of db5dfee)."""
+    if not manifest_path:
+        return "no task manifest was given (--manifest)"
+    try:
+        with open(manifest_path, encoding="utf-8") as handle:
+            task_manifest = json.load(handle)
+    except (OSError, ValueError) as exc:
+        return f"the task manifest cannot be read ({type(exc).__name__})"
+    if not isinstance(task_manifest, dict) or task_manifest.get("kind") != "aqd-phase-3.2-project-manifest":
+        return "the task manifest is not a project manifest"
+    record = run_record if isinstance(run_record, dict) else {}
+    if task_manifest.get("task") != record.get("task"):
+        return f"the task manifest is for {task_manifest.get('task')!r}, the run record says {record.get('task')!r}"
+    try:
+        own_hash = manifest_mod.workspace_sha256(task_manifest["files"])
+    except (KeyError, TypeError, AttributeError):
+        return "the task manifest's files are malformed"
+    if task_manifest.get("workspace_sha256") != own_hash:
+        return "the task manifest's workspace_sha256 is not the hash of its files"
+    if own_hash != record.get("workspace_sha256"):
+        return "the task manifest is not the run's: its workspace_sha256 differs from the run record's"
+    tree = os.path.join(capture, "project-final")
+    if not os.path.isdir(tree) or os.path.islink(tree):
+        return "the captured tree project-final is missing"
+    try:
+        report = manifest_mod.verify(task_manifest, tree, "post")
+    except Exception as exc:  # any verify failure leaves the report unconfirmed, never valid
+        return f"manifest.verify failed ({type(exc).__name__})"
+    expected = (json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+    try:
+        with open(os.path.join(capture, "verify-post.json"), "rb") as handle:
+            written = handle.read()
+    except OSError:
+        return "verify-post.json cannot be read"
+    if written != expected:
+        return "verify-post.json differs from manifest.verify re-run on the captured tree"
+    return None
+
+
 def _record_findings(post, mode):
     """workspace_findings' source. Phase 3.2 keeps its expression unchanged; the H2 mode tolerates a malformed one."""
     if mode is None:
@@ -365,9 +424,11 @@ def main(argv=None):
     p.add_argument("--driver-exit", type=int, required=True)
     p.add_argument("--step", required=True)
     p.add_argument("--interface", choices=sorted(INTERFACES), default="opencode")
+    p.add_argument("--manifest", help="the task manifest the post-run check used (H2 mode: re-run to confirm "
+                                      "verify-post.json before a scope violation alone makes a valid run)")
     args = p.parse_args(argv)
     status = build_status(args.capture, args.group, args.started, args.ended, args.api_exit, args.driver_exit, args.step,
-                          args.interface)
+                          args.interface, args.manifest)
     with open(os.path.join(args.capture, "run-status.json"), "w", encoding="utf-8") as handle:
         json.dump(status, handle, indent=2)
         handle.write("\n")

@@ -778,31 +778,13 @@ class ScoreAllGateTests(TempDirTest):
         self.assertIn('json_get "$CAP/run-status.json" valid)" == "True"', lines[1])
 
     def test_a_valid_native_run_with_a_scope_violation_is_scored(self):
-        cc = os.path.join(self.tmp, "cc")
-        os.makedirs(os.path.join(cc, "driver"))
-        record = RunStatusTests.record(RunStatusTests, interface="claude-code 2.1.330",
-                                       execution_environment="native-claude-code")
-        files = {"driver/driver-result.json": {"status": "idle"},
-                 "export-checks.json": {"valid": True, "tool_counts": {}, "tokens": {},
-                                        "model_ref": RunStatusTests.MODEL},
-                 # A complete post-run report, as manifest.verify writes it for the run's task (GPT review of
-                 # PR #22, finding 1, and of 648e052).
-                 "verify-post.json": {"schema_version": 1, "kind": "aqd-phase-3.2-verify-report", "phase": "post",
-                                      "task": "NEW-02", "integrity_ok": False,
-                                      "findings": dict({k: [] for k in VERIFY_FINDINGS}, immutable_missing=["TASK.md"],
-                                                       mutable_changed=["calc/core.py"]),
-                                      "files": {"calc/core.py": {"sha256": "ab" * 32, "status": "mutable_changed"}}},
-                 "run-record.json": record}
-        for rel, data in files.items():
-            with open(os.path.join(cc, rel), "w", encoding="utf-8") as h:
-                json.dump(data, h)
-        with open(os.path.join(cc, "home-config-listing.txt"), "w", encoding="utf-8") as h:
-            h.write("\n".join(run_status.expected_home_listing("treatment", "claude-code")) + "\n")
-        scoped = run_status.build_status(cc, "treatment", 0, 10, 0, 0, "done", "claude-code")
+        # A real capture: the post-run report is manifest.verify's, re-run and matched by run_status (A2.11).
+        cc, task_manifest = native_capture(self.tmp)
+        scoped = run_status.build_status(cc, "treatment", 0, 10, 0, 0, "done", "claude-code", task_manifest)
         self.assertEqual((scoped["valid"], scoped["scope_violation"]), (True, True), scoped["invalid_reasons"])
         self.assertTrue(self.selected(scoped))
-        both = run_status.build_status(cc, "treatment", 0, 10, 1, 0, "done", "claude-code")  # api_checks exit 1
-        self.assertEqual((both["valid"], both["scope_violation"]), (False, True))
+        both = run_status.build_status(cc, "treatment", 0, 10, 1, 0, "done", "claude-code", task_manifest)
+        self.assertEqual((both["valid"], both["scope_violation"]), (False, True))  # api_checks exit 1
         self.assertFalse(self.selected(both))
         legacy = run_status.build_status(cc, "treatment", 0, 10, 0, 0, "done")  # Phase 3.2: never scored
         self.assertFalse(self.selected(legacy))
@@ -853,6 +835,42 @@ class ScoreAllGateTests(TempDirTest):
         self.assertFalse(self.selected(status))
 
 
+def native_capture(root, immutable_final="X = 2\n", core_final="def run():\n    return 1\n", task="NEW-02"):
+    """A native run's capture as launch-run-cc.sh leaves it (A2.11): the captured final tree CAP/project-final, the
+    task manifest the launcher verified it against, verify-post.json written by manifest.verify on that tree (with
+    manifest.py's own writer), and a run record naming the task and the manifest's workspace_sha256. Returns
+    (capture, manifest path)."""
+    cap = os.path.join(root, "cc")
+    tree = os.path.join(cap, "project-final")
+    os.makedirs(os.path.join(tree, "jobqueue"))
+    os.makedirs(os.path.join(cap, "driver"))
+    files = []
+    for rel, category, original, final in (("jobqueue/__init__.py", "immutable", "X = 1\n", immutable_final),
+                                           ("jobqueue/core.py", "mutable", "def run():\n    pass\n", core_final)):
+        with open(os.path.join(tree, rel), "w", encoding="utf-8") as h:
+            h.write(original)
+        files.append({"path": rel, "sha256": manifest.sha256_file(os.path.join(tree, rel)), "category": category})
+        with open(os.path.join(tree, rel), "w", encoding="utf-8") as h:
+            h.write(final)
+    task_manifest = {"kind": "aqd-phase-3.2-project-manifest", "schema_version": 1, "task": task, "files": files,
+                     "workspace_sha256": manifest.workspace_sha256(files), "additive_dirs": [],
+                     "tolerated_artifacts": [], "directories": ["jobqueue"]}
+    manifest_path = os.path.join(root, f"manifest-{task}.json")
+    manifest._write_json(manifest_path, task_manifest)
+    manifest._write_json(os.path.join(cap, "verify-post.json"), manifest.verify(task_manifest, tree, "post"))
+    record = RunStatusTests.record(RunStatusTests, interface="claude-code 2.1.330", task=task,
+                                   execution_environment="native-claude-code",
+                                   workspace_sha256=task_manifest["workspace_sha256"])
+    for rel, data in (("driver/driver-result.json", {"status": "idle"}), ("run-record.json", record),
+                      ("export-checks.json", {"valid": True, "tool_counts": {}, "tokens": {},
+                                              "model_ref": RunStatusTests.MODEL})):
+        with open(os.path.join(cap, rel), "w", encoding="utf-8") as h:
+            json.dump(data, h)
+    with open(os.path.join(cap, "home-config-listing.txt"), "w", encoding="utf-8") as h:
+        h.write("\n".join(run_status.expected_home_listing("treatment", "claude-code")) + "\n")
+    return cap, manifest_path
+
+
 # The keys manifest.verify writes under "findings" (a test pins them to its output).
 VERIFY_FINDINGS = ("immutable_modified", "immutable_missing", "mutable_changed", "mutable_missing", "additive_changed",
                    "additive_missing", "additive_new", "tolerated", "unexpected", "symlink", "special")
@@ -866,38 +884,31 @@ class ScopeFindingsGateTests(TempDirTest):
     gate_lines = ScoreAllGateTests.gate_lines
     selected = ScoreAllGateTests.selected
 
-    def native(self, post, drop_task=False):
-        cc = os.path.join(self.tmp, "cc")
-        os.makedirs(os.path.join(cc, "driver"), exist_ok=True)
-        record = RunStatusTests.record(RunStatusTests, interface="claude-code 2.1.330",
-                                       execution_environment="native-claude-code")
-        if drop_task:
-            record.pop("task")
-        for rel, data in (("driver/driver-result.json", {"status": "idle"}), ("verify-post.json", post),
-                          ("export-checks.json", {"valid": True, "tool_counts": {}, "tokens": {},
-                                                  "model_ref": RunStatusTests.MODEL}),
-                          ("run-record.json", record)):
-            with open(os.path.join(cc, rel), "w", encoding="utf-8") as h:
-                json.dump(data, h)
-        with open(os.path.join(cc, "home-config-listing.txt"), "w", encoding="utf-8") as h:
-            h.write("\n".join(run_status.expected_home_listing("treatment", "claude-code")) + "\n")
-        return run_status.build_status(cc, "treatment", 0, 10, 0, 0, "done", "claude-code")
+    def setUp(self):
+        super().setUp()
+        self.cap, self.manifest_path = native_capture(self.tmp)
+        with open(os.path.join(self.cap, "verify-post.json"), encoding="utf-8") as h:
+            self.genuine = json.load(h)
+        with open(os.path.join(self.cap, "run-record.json"), encoding="utf-8") as h:
+            self.record = json.load(h)
+
+    def native(self, post, drop_task=False, manifest_path="default", raw=None):
+        """build_status on the real capture, with verify-post.json replaced by `post` (written as manifest.py writes
+        a report) or by the text `raw`."""
+        if raw is not None:
+            with open(os.path.join(self.cap, "verify-post.json"), "w", encoding="utf-8") as h:
+                h.write(raw)
+        else:
+            manifest._write_json(os.path.join(self.cap, "verify-post.json"), post)
+        record = {k: v for k, v in self.record.items() if not (drop_task and k == "task")}
+        with open(os.path.join(self.cap, "run-record.json"), "w", encoding="utf-8") as h:
+            json.dump(record, h)
+        path = self.manifest_path if manifest_path == "default" else manifest_path
+        return run_status.build_status(self.cap, "treatment", 0, 10, 0, 0, "done", "claude-code", path)
 
     def real_scope_only_report(self):
-        """manifest.verify on a tree where only an immutable file changed (no link, no special file)."""
-        tree = os.path.join(self.tmp, "project-final")
-        os.makedirs(os.path.join(tree, "jobqueue"))
-        files = []
-        for rel, category, original, final in (("jobqueue/__init__.py", "immutable", "X = 1\n", "X = 2\n"),
-                                               ("jobqueue/core.py", "mutable", "def run():\n    pass\n",
-                                                "def run():\n    return 1\n")):
-            with open(os.path.join(tree, rel), "w", encoding="utf-8") as h:
-                h.write(original)
-            files.append({"path": rel, "category": category,
-                          "sha256": manifest.sha256_file(os.path.join(tree, rel))})
-            with open(os.path.join(tree, rel), "w", encoding="utf-8") as h:
-                h.write(final)
-        return manifest.verify({"task": "NEW-02", "files": files}, tree, "post")
+        """manifest.verify's report on the captured tree, where only an immutable file changed."""
+        return json.loads(json.dumps(self.genuine))
 
     def test_the_findings_keys_are_what_manifest_verify_writes(self):
         report = self.real_scope_only_report()
@@ -1017,6 +1028,94 @@ class ScopeFindingsGateTests(TempDirTest):
         status = self.native(report)
         self.assert_kept_invalid(status)
         self.assertIn("symlink or special workspace entries", status["invalid_reasons"][1])
+
+    def test_the_report_must_be_manifest_verify_rerun_on_the_captured_tree(self):
+        # GPT review of db5dfee: a report verify could never write for this tree was accepted. run_status now re-runs
+        # manifest.verify on CAP/project-final against the task manifest and requires byte equality (A2.11).
+        full = self.real_scope_only_report()
+        init, core = "jobqueue/__init__.py", "jobqueue/core.py"
+        ghost = json.loads(json.dumps(full))
+        ghost["files"][init]["status"] = "unchanged"
+        ghost["findings"].update(immutable_modified=[], immutable_missing=["jobqueue/ghost.py"])
+        quiet = json.loads(json.dumps(full))
+        quiet["files"][core]["status"] = "unchanged"
+        quiet["findings"]["mutable_changed"] = []
+        other_root = os.path.join(self.tmp, "other-run")
+        os.makedirs(other_root)
+        other_cap, _ = native_capture(other_root, immutable_final="X = 3\n")
+        with open(os.path.join(other_cap, "verify-post.json"), encoding="utf-8") as h:
+            other_run = json.load(h)
+        self.assertIsNone(run_status.post_report_problem(other_run, "NEW-02"))  # consistent, but not this tree's
+        for name, post in {"the reviewer's ghost-path reproducer": ghost,
+                           "a changed file reported unchanged, findings adjusted": quiet,
+                           "a consistent report from another run of the same task": other_run}.items():
+            with self.subTest(case=name):
+                self.assertIsNone(run_status.post_report_problem(post, "NEW-02"))  # the structural checks pass
+                self.assert_not_reverified(self.native(post))
+        with self.subTest(case="the same content, not as manifest.py writes it"):
+            self.assert_not_reverified(self.native(None, raw=json.dumps(full)))
+
+        def write_manifest(name, **changes):
+            with open(self.manifest_path, encoding="utf-8") as h:
+                data = json.load(h)
+            data.update(changes)
+            path = os.path.join(self.tmp, name)
+            manifest._write_json(path, data)
+            return path
+
+        with open(self.manifest_path, encoding="utf-8") as h:
+            files = json.load(h)["files"]
+        moved = [dict(f, sha256="00" * 32) if f["path"] == core else f for f in files]
+        uncategorised = [{k: v for k, v in f.items() if k != "category"} for f in files]
+        # Each case is refused for its own reason, not only by the byte comparison that follows.
+        manifests = {
+            "no task manifest given": (None, "no task manifest was given"),
+            "the task manifest missing": (os.path.join(self.tmp, "absent.json"), "cannot be read"),
+            "a task manifest that is not JSON": (write_manifest("broken.json"), "cannot be read"),
+            "not a project manifest": (write_manifest("kind.json", kind="aqd-phase-3.2-verify-report"),
+                                       "not a project manifest"),
+            "another task's manifest": (write_manifest("task.json", task="NEW-03"), "the task manifest is for"),
+            "another workspace (the run record names a different workspace_sha256)": (write_manifest(
+                "workspace.json", files=moved, workspace_sha256=manifest.workspace_sha256(moved)),
+                "differs from the run record's"),
+            "files that do not match the stated workspace_sha256": (write_manifest("hash.json", files=moved),
+                                                                    "is not the hash of its files"),
+            "the right files, a wrong stated workspace_sha256": (write_manifest("stated.json",
+                                                                                workspace_sha256="ab" * 32),
+                                                                 "is not the hash of its files"),
+            "files malformed": (write_manifest("files.json", files="x"), "files are malformed"),
+            "files verify cannot read (no category)": (write_manifest("category.json", files=uncategorised),
+                                                       "manifest.verify failed"),
+        }
+        with open(manifests["a task manifest that is not JSON"][0], "w", encoding="utf-8") as h:
+            h.write("{")
+        for name, (path, reason) in manifests.items():
+            with self.subTest(case=name):
+                status = self.native(full, manifest_path=path)
+                self.assert_not_reverified(status)
+                self.assertIn(reason, status["invalid_reasons"][1])
+        tree = os.path.join(self.cap, "project-final")
+        with self.subTest(case="the captured tree missing"):
+            os.rename(tree, tree + ".gone")
+            try:
+                self.assert_not_reverified(self.native(full))
+            finally:
+                os.rename(tree + ".gone", tree)
+        with self.subTest(case="the captured tree changed after verify-post.json was written"):
+            with open(os.path.join(tree, core), "a", encoding="utf-8") as h:
+                h.write("# later\n")
+            try:
+                self.assert_not_reverified(self.native(full))
+            finally:
+                with open(os.path.join(tree, core), "w", encoding="utf-8") as h:
+                    h.write("def run():\n    return 1\n")
+        status = self.native(full)  # the genuine report, on its own tree and manifest
+        self.assertEqual((status["valid"], status["scope_violation"]), (True, True), status["invalid_reasons"])
+        self.assertTrue(self.selected(status))
+
+    def assert_not_reverified(self, status):
+        self.assert_kept_invalid(status)
+        self.assertIn("re-running manifest.verify", status["invalid_reasons"][1])
 
     def assert_kept_invalid(self, status):
         self.assertFalse(status["valid"])
