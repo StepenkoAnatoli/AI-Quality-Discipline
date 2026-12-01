@@ -1,0 +1,375 @@
+"""Tests for amendment A6 (STAGE1-RECORD.md section 12): the owner decisions of 2026-12-01 on Stage 1 replacement and
+interruption policy. The cause taxonomy, replacement eligibility derived from outage evidence (never supplied), the
+cap of 2 replacement blocks, the fixed-denominator infrastructure rate, and the stop rule by bounds. Offline: no
+model, no network; the status-page incidents are synthetic (a6_fixtures.py)."""
+import copy
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+LIVE = os.path.dirname(os.path.abspath(__file__))
+HARNESS = os.path.abspath(os.path.join(LIVE, "..", "..", "phase-3.2", "harness"))
+sys.path.insert(0, LIVE)
+sys.path.insert(0, HARNESS)
+import a6_fixtures as fx  # noqa: E402
+import analyze  # noqa: E402
+import outage_evidence as oe  # noqa: E402
+import schedule  # noqa: E402
+import stage1_dispatch as d  # noqa: E402
+import stage1_record as s1  # noqa: E402
+import test_stage1_dispatch as td  # noqa: E402  (its fixtures; its tests are not re-run from here)
+import test_stage1_record as tr  # noqa: E402
+import test_stage1_schedule as ts  # noqa: E402
+
+COOL = td.COOL
+UTC = td.UTC
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.sched = ts.stage1()
+        self.blocks = ts.blocks_of(self.sched)
+        self.order = list(self.blocks)
+
+    def path(self, name):
+        return os.path.join(self.tmp, name)
+
+    def log(self, steps, sched=None, name=None):
+        return td.write_log(self.path(name or f"log-{len(os.listdir(self.tmp))}"), sched or self.sched, steps)
+
+    def cut(self, block, cause, note=COOL):
+        return [("started", block, None, None), ("stop", None, cause, None), ("cancelled", block, cause, None),
+                ("stop_cleared", None, None, note)]
+
+
+class TaxonomyTests(Base):
+    def test_the_causes_and_their_classes_are_shared(self):
+        self.assertEqual(set(schedule.BLOCK_CANCEL_CAUSES), set(s1.BLOCK_INFRA_CAUSES))
+        self.assertEqual(set(s1.CAUSE_CLASS), set(s1.BLOCK_INFRA_CAUSES))
+        self.assertEqual({c for c, k in s1.CAUSE_CLASS.items() if k == "resource_constraint"},
+                         set(schedule.RESOURCE_CAUSES))
+        self.assertEqual({c for c, k in s1.CAUSE_CLASS.items() if k == "interruption"},
+                         set(schedule.INTERRUPTION_CAUSES))
+        self.assertEqual({c for c, k in s1.CAUSE_CLASS.items() if k == "external_outage"}, {schedule.OUTAGE_CAUSE})
+        self.assertEqual((s1.MAX_REPLACEMENTS, schedule.MAX_REPLACEMENTS), (2, 2))
+        self.assertNotIn("service_outage", s1.BLOCK_INFRA_CAUSES)
+
+    def test_every_cancellation_stops_the_stage(self):
+        b1 = self.order[0]
+        for cause in schedule.BLOCK_CANCEL_CAUSES:
+            with self.subTest(cause=cause):
+                with self.assertRaisesRegex(d.DispatchError, "needs the stage STOP logged before it"):
+                    self.log([("started", b1, None, None), ("cancelled", b1, cause, None)])
+                self.log([("started", b1, None, None), ("stop", None, cause, None), ("cancelled", b1, cause, None)])
+
+    def test_a_resource_stop_is_cleared_only_after_a_recorded_cool_down(self):
+        b1 = self.order[0]
+        for cause in schedule.RESOURCE_CAUSES:
+            for note in ("reviewed", "cool-down until 2026-12-01T09:00:00Z", "cool-down until 2026-02-30T10:00:00Z",
+                         "cool-down 2026-12-01T11:00:00Z"):
+                with self.subTest(cause=cause, note=note):
+                    with self.assertRaisesRegex(d.DispatchError, "cool-down"):
+                        self.log(self.cut(b1, cause, note))
+            self.log(self.cut(b1, cause, "cool-down until 2026-12-01T10:00:00Z (the STOP's own time)"))
+        self.log(self.cut(b1, "unknown_error", "reviewed in git"))  # other STOPs need no cool-down
+
+    def test_the_runner_stops_the_stage_on_every_cause(self):
+        sub = schedule.make_block_schedule(self.sched, self.order[1])
+        store = ts.Stage1Store(self.tmp, "s", sub, self.path("scores"), skip=["x"])
+        run = sub["runs"][0]
+        store.native(run)
+        cap = store.cap(run)
+        transcript = os.path.join(cap, "driver", "transcript.ndjson")
+
+        def ended(result, retries=()):
+            with open(transcript, "w") as h:
+                for e in [{"type": "system", "subtype": "init"}, {"type": "assistant", "message": {"content": []}}] \
+                        + [{"type": "system", "subtype": "api_retry", "error": r} for r in retries] + [result]:
+                    h.write(json.dumps(e) + "\n")
+            return d.after_run(1, cap, run["run_id"], run["task"], run["group"], False)
+        error = {"type": "result", "subtype": "error_during_execution", "is_error": True}
+        for name, out, cause in (
+                ("usage limit", ended(dict(error, result="You've hit your usage limit")), "usage_limit"),
+                ("rate limit", ended(error, ["rate_limit"]), "rate_limit"),
+                ("outage-type error", ended(error, ["overloaded"]), "external_outage"),
+                ("unknown error", ended(dict(error, result="something else")), "unknown_error")):
+            with self.subTest(case=name):
+                self.assertEqual(out, {"action": "stop", "block_event": "cancelled", "block_cause": cause,
+                                       "stop_cause": cause})
+        os.remove(os.path.join(cap, "run-status.json"))
+        self.assertEqual(d.after_run(0, cap, run["run_id"], run["task"], run["group"], False)["block_cause"],
+                         "missing_record")
+
+
+class EvidenceTests(Base):
+    def test_a_valid_record_is_eligible_and_each_rule_refuses(self):
+        b = self.order[0]
+        self.assertTrue(oe.eligible(fx.evidence(b), b, "external_outage"))
+        self.assertTrue(oe.eligible(fx.github_evidence(b), b, "external_outage"))
+        self.assertTrue(oe.eligible(fx.evidence(b, resolved=None), b, "external_outage"))  # an ongoing incident
+        self.assertTrue(oe.eligible(fx.evidence(b, http_status=None), b, "external_outage"))
+
+        def edit(record, path, value):
+            r = copy.deepcopy(record)
+            target = r
+            for k in path[:-1]:
+                target = target[k]
+            target[path[-1]] = value
+            return r
+        good = fx.evidence(b)
+        cases = {
+            "a usage limit": (good, "usage_limit"),
+            "a rate limit": (good, "rate_limit"),
+            "an interruption": (good, "operator_cancel"),
+            "a STOP cut": (good, "stop"),
+            "a rate-limit error type": (edit(good, ("run_error", "error_type"), "rate_limit_error"), None),
+            "HTTP 429": (edit(good, ("run_error", "http_status"), 429), None),
+            "a generic error": (edit(good, ("run_error", "error_type"), "error"), None),
+            "an unknown source": (edit(good, ("run_error", "source"), "runner"), None),
+            "a CLI error without its run": (edit(good, ("run_id",), None), None),
+            "a malformed run id": (edit(good, ("run_id",), "r-1"), None),
+            "a boolean HTTP status": (edit(good, ("run_error", "http_status"), True), None),
+            "a blank request id": (edit(good, ("run_error", "request_id"), " "), None),
+            "a malformed error time": (edit(good, ("run_error", "utc"), "2026-12-01 10:05:00"), None),
+            "another provider": (fx.evidence(b, provider="github", component="Actions"), None),
+            "an irrelevant component": (fx.evidence(b, component="claude.ai"), None),
+            "another status page": (edit(good, ("incident", "raw_json"),
+                                         fx.raw_incident(page="https://status.example.com")), None),
+            "another incident": (edit(good, ("incident", "incident_id"), "inc-other"), None),
+            "a component the incident does not list": (edit(good, ("incident", "raw_json"),
+                                                            fx.raw_incident(component="Claude Code")), None),
+            "another start": (edit(good, ("incident", "started_utc"), "2026-12-01T09:00:00Z"), None),
+            "another end": (edit(good, ("incident", "resolved_utc"), "2026-12-01T13:00:00Z"), None),
+            "an end the raw incident lacks": (edit(good, ("incident", "resolved_utc"), None), None),
+            "raw JSON that is not JSON": (edit(good, ("incident", "raw_json"), "{"), None),
+            "raw JSON that is not text": (edit(good, ("incident", "raw_json"), {}), None),
+            "an error outside the window": (fx.evidence(b, error_at="2026-12-01T11:00:00Z"), None),
+            "a window before the incident": (fx.evidence(b, window=("2026-12-01T08:00:00Z", "2026-12-01T09:00:00Z"),
+                                                         error_at="2026-12-01T08:30:00Z"), None),
+            "a window after the incident": (fx.evidence(b, window=("2026-12-01T12:30:00Z", "2026-12-01T13:00:00Z"),
+                                                        error_at="2026-12-01T12:45:00Z"), None),
+            "a replacement block": (fx.evidence(b + "-R"), None),
+            "another block": (fx.evidence(self.order[1]), None),
+            "an extra key": (dict(good, note="x"), None),
+            "another schema": (dict(good, schema_version=2), None),
+            "a boolean schema": (dict(good, schema_version=True), None),
+            "not a record": ([], None),
+        }
+        for name, (record, cause) in cases.items():
+            with self.subTest(case=name):
+                block = b + "-R" if name == "a replacement block" else b
+                self.assertFalse(oe.eligible(record, block, cause or "external_outage"))
+        self.assertFalse(oe.eligible(fx.evidence(b, run_id=None, source="cli"), b, "external_outage"))
+
+    def test_the_command_line(self):
+        path = self.path("e.json")
+        with open(path, "w") as h:
+            json.dump(fx.evidence("B01"), h)
+        self.assertEqual(oe.main(["verify", "--evidence", path, "--block", "B01", "--cause", "external_outage"]), 0)
+        self.assertEqual(oe.main(["verify", "--evidence", path, "--block", "B01", "--cause", "usage_limit"]), 1)
+        self.assertEqual(oe.main(["verify", "--evidence", self.path("none"), "--block", "B01",
+                                  "--cause", "external_outage"]), 2)
+
+
+class EligibilityTests(Base):
+    def test_only_an_external_outage_is_ever_replaced_in_the_log(self):
+        b1 = self.order[0]
+        rest = [e for b in self.order[1:] for e in td.ran(b)]
+        for name, closing in (
+                ("a usage limit, after its cool-down", self.cut(b1, "usage_limit")),
+                ("a rate limit", self.cut(b1, "rate_limit")),
+                ("an operator cancel", self.cut(b1, "operator_cancel")),
+                ("a timeout", self.cut(b1, "timeout")),
+                ("runner loss", self.cut(b1, "runner_loss")),
+                ("an unknown error", self.cut(b1, "unknown_error")),
+                ("a missing record", self.cut(b1, "missing_record")),
+                ("a sandbox failure", self.cut(b1, "sandbox_failure")),
+                ("a STOP cut", [("started", b1, None, None), ("stop", None, "operator", None),
+                                ("stopped", b1, "stop", None), ("stop_cleared", None, None, "reviewed")]),
+                ("a refused dispatch", [("not_started", b1, "operator_cancel", None)]),
+                ("a completed block", td.ran(b1))):
+            with self.subTest(case=name):
+                with self.assertRaisesRegex(d.DispatchError, "only a block closed by an external_outage is replaced"):
+                    self.log(closing + rest + [("replaced", b1, None, "x")])
+        self.log(self.cut(b1, "external_outage") + rest + [("replaced", b1, None, "verified outage")])
+
+    def test_eligibility_is_verified_wherever_a_replacement_is_read(self):
+        b1 = self.order[0]
+        sched = copy.deepcopy(self.sched)
+        ev = {b1: fx.evidence(b1, run_id=self.blocks[b1][0]["run_id"])}
+        log_steps = self.cut(b1, "external_outage") + [e for b in self.order[1:] for e in td.ran(b)]
+        log = schedule.parse_block_log(self.log(log_steps, name="before"))
+        # replace-block: derived from the log and the evidence, never supplied.
+        for bad, why in ((None, "keys"), (fx.evidence(b1, error_type="rate_limit_error"), "outage-type"),
+                         (fx.evidence(b1, run_id=self.blocks[self.order[1]][0]["run_id"]), "not block")):
+            with self.subTest(replace_block=why):
+                with self.assertRaisesRegex(ValueError, "not replacement-eligible"):
+                    schedule.replace_block_verified(copy.deepcopy(sched), b1, "x", log, bad)
+        usage = schedule.parse_block_log(self.log(self.cut(b1, "usage_limit"), name="usage"))
+        with self.assertRaisesRegex(ValueError, "not replacement-eligible"):
+            schedule.replace_block_verified(copy.deepcopy(sched), b1, "x", usage, ev[b1])
+        with self.assertRaisesRegex(ValueError, "not this schedule's"):
+            schedule.replace_block_verified(copy.deepcopy(sched), b1, "x", dict(log, seed="ab"), ev[b1])
+        with self.assertRaisesRegex(ValueError, "completed in the block log: not replaceable"):
+            schedule.replace_block_verified(copy.deepcopy(sched), self.order[1], "x", log, ev[b1])
+        schedule.replace_block_verified(sched, b1, "verified outage", log, ev[b1])
+        final = schedule.parse_block_log(self.log(log_steps + [("replaced", b1, None, "verified outage")]
+                                                  + td.ran(b1 + "-R"), sched=sched, name="final"))
+        # The final states (analyze.py and the resolver's block events), and the gate.
+        for evidence, ok in ((None, False), ({b1: fx.evidence(b1, run_id="r-0000000000")}, False), (ev, True)):
+            with self.subTest(final_states=ok):
+                if ok:
+                    schedule.final_block_states(final, sched, evidence)
+                else:
+                    with self.assertRaisesRegex(schedule.BlockLogError, "not replacement-eligible"):
+                        schedule.final_block_states(final, sched, evidence)
+        # The resolver: no evidence, or evidence citing another block's run, is refused.
+        runs = [r for r in sched["runs"]]
+        events = {b: {"state": "completed"} for b in ts.blocks_of(sched)}
+        events[b1] = {"state": "cancelled", "cause": "external_outage"}
+        with self.assertRaisesRegex(s1.ContractError, "not replacement-eligible"):
+            s1.resolve(sched, {}, events)
+        with self.assertRaisesRegex(s1.ContractError, "not the block's"):
+            s1.resolve(sched, {}, events, outage_evidence_by_block={
+                b1: fx.evidence(b1, run_id=self.blocks[self.order[1]][0]["run_id"])})
+        s1.resolve(sched, {}, events, outage_evidence_by_block=ev)
+        self.assertEqual(len(runs), 28 + len(self.blocks[b1]))
+        # analyze.py: a schedule with a replacement block is never read without the log and the evidence.
+        captures, scores = self.path("caps"), self.path("sc")
+        os.makedirs(captures)
+        os.makedirs(scores)
+        with self.assertRaisesRegex(analyze.AnalysisError, "needs the block log and the outage evidence"):
+            analyze.resolve_slots(sched, captures, scores)
+        with self.assertRaisesRegex(analyze.AnalysisError, "not replacement-eligible"):
+            analyze.resolve_slots(sched, captures, scores, final)
+        analyze.resolve_slots(sched, captures, scores, final, ev)
+
+    def test_clearing_a_stop_never_makes_a_block_eligible(self):
+        b1 = self.order[0]
+        steps = self.cut(b1, "usage_limit") + [e for b in self.order[1:] for e in td.ran(b)]
+        with self.assertRaisesRegex(d.DispatchError, "only a block closed by an external_outage"):
+            self.log(steps + [("stop", None, "operator", None), ("stop_cleared", None, None, "all clear"),
+                              ("replaced", b1, None, "cleared")])
+
+
+class CapTests(Base):
+    def three(self):
+        s = copy.deepcopy(self.sched)
+        targets = self.order[:3]
+        for b in targets[:2]:
+            schedule.add_block_replacement(s, b, "x")
+        third = [dict(r, block=targets[2] + "-R", replaces_block=targets[2], replacement_reason="x",
+                      run_id="r-" + r["run_id"][2:][::-1], blind_id="b-" + r["blind_id"][2:][::-1],
+                      order=len(s["runs"]) + i + 1)
+                 for i, r in enumerate(self.blocks[targets[2]])]
+        s["runs"].extend(third)
+        return s, targets
+
+    def test_at_most_two_replacement_blocks(self):
+        s, targets = self.three()
+        self.assertTrue(any("at most 2" in p for p in schedule.validate(s)))
+        with self.assertRaisesRegex(ValueError, "already has 2 replacement blocks"):
+            two = copy.deepcopy(self.sched)
+            for b in targets:
+                schedule.add_block_replacement(two, b, "x")
+        steps = []
+        for b in targets:
+            steps += self.cut(b, "external_outage")
+        steps += [e for b in self.order[3:] for e in td.ran(b)]
+        with self.assertRaisesRegex(d.DispatchError, "already has its 2 replacements"):
+            self.log(steps + [("replaced", b, None, "x") for b in targets])
+        events = {b: {"state": "completed"} for b in ts.blocks_of(s)}
+        events.update({b: {"state": "cancelled", "cause": "external_outage"} for b in targets})
+        ev = {b: fx.evidence(b, run_id=self.blocks[b][0]["run_id"]) for b in targets}
+        with self.assertRaisesRegex(s1.ContractError, "at most 2"):
+            s1.resolve({"runs": s["runs"]}, {}, events, outage_evidence_by_block=ev)
+
+
+class RateTests(unittest.TestCase):
+    """The 10% rule with a fixed denominator: the original scheduled run slots (28)."""
+
+    def schedule(self, replaced=()):
+        runs = []
+        for i in range(1, 15):
+            runs += tr.pair(f"b{i}", rep=i)
+        for b in replaced:
+            runs += tr.pair(b + "r", rep=int(b[1:]), replaces=b, prefix=b + "r")
+        return runs
+
+    def resolve(self, runs, events, evidence=None, attempts=None):
+        attempts = attempts if attempts is not None else {r["run_id"]: tr.ok(True) for r in runs}
+        return tr.Stage1RecordTests.resolve(self, runs, attempts, events, evidence=evidence)
+
+    def test_three_infrastructure_attempts_of_28_exceed_the_limit(self):
+        runs = self.schedule()
+        base = {f"b{i}": tr.done() for i in range(1, 15)}
+        attempts = {r["run_id"]: tr.ok(True) for r in runs}
+        attempts["b1-t"] = tr.invalid("session ended with a provider/API error (x)")  # 2 infrastructure attempts
+        s = self.resolve(runs, base, attempts=attempts)["summary"]
+        self.assertEqual((s["infrastructure_invalid_attempts"], s["infrastructure_rate_denominator"]), (2, 28))
+        self.assertFalse(s["infrastructure_limit_exceeded"])  # 2/28 = 7%
+        events = dict(base, b2={"state": "cancelled", "cause": "usage_limit"})  # + 2: a resource constraint counts
+        s = self.resolve(runs, events, attempts=copy.deepcopy(attempts))["summary"]
+        self.assertEqual(s["infrastructure_invalid_attempts"], 4)
+        self.assertTrue(s["infrastructure_limit_exceeded"])
+        self.assertEqual(s["infrastructure_invalid_by_class"]["resource_constraint"], {"control": 1, "treatment": 1})
+        self.assertEqual(s["infrastructure_invalid_by_class"]["run_level"], {"control": 1, "treatment": 1})
+
+    def test_a_successful_replacement_never_erases_the_original_count(self):
+        runs = self.schedule(replaced=("b1",))
+        events = {f"b{i}": tr.done() for i in range(1, 15)}
+        events.update(b1={"state": "cancelled", "cause": "external_outage"}, b1r=tr.done())
+        ev = {"b1": fx.github_evidence("b1")}
+        s = self.resolve(runs, events, evidence=ev)["summary"]
+        self.assertEqual((s["infrastructure_invalid_attempts"], s["infrastructure_rate_denominator"]), (2, 28))
+        events["b1r"] = {"state": "cancelled", "cause": "rate_limit"}  # the failed replacement counts too
+        s = self.resolve(runs, events, evidence=ev)["summary"]
+        self.assertEqual(s["infrastructure_invalid_attempts"], 4)
+        self.assertTrue(s["infrastructure_limit_exceeded"])
+        self.assertEqual(sorted(s["infrastructure_invalid_by_class"]), ["external_outage", "resource_constraint"])
+
+    def test_an_interruption_counts_and_a_stop_cut_stays_outside(self):
+        runs = self.schedule()
+        events = {f"b{i}": tr.done() for i in range(1, 15)}
+        events.update(b1={"state": "cancelled", "cause": "runner_loss"}, b2={"state": "cancelled", "cause": "stop"})
+        s = self.resolve(runs, events)["summary"]
+        self.assertEqual((s["infrastructure_invalid_attempts"], s["cut_by_stop"]), (2, 2))
+        self.assertEqual(s["infrastructure_invalid_by_class"], {"interruption": {"control": 1, "treatment": 1}})
+
+
+class StopRuleBoundsTests(unittest.TestCase):
+    def test_every_split_of_0_to_8_missing_slots(self):
+        for missing in range(0, 9):
+            for successes in range(0, 9 - missing):
+                with self.subTest(missing=missing, successes=successes):
+                    r = s1.stop_rule_bounds(8, successes, missing)
+                    self.assertEqual((r["observed_successes"], r["missing_slots"], r["min_possible"],
+                                      r["max_possible"]), (successes, missing, successes, successes + missing))
+                    expected = "stop" if successes >= 7 else "continue" if successes + missing < 7 else "undecided"
+                    self.assertEqual(r["decision"], expected)
+                    self.assertEqual(r["decided"], expected != "undecided")
+        self.assertEqual(s1.stop_rule_bounds(7, 7, 0)["decision"], "undecided")  # not the 8 slots: never decided
+
+    def test_the_resolver_reports_the_bounds(self):
+        runs = []
+        for i in range(1, 9):
+            runs += [tr.run(f"c{i}-c", f"c{i}", "control", task="H4", tier="hard", kind="calibration", rep=i)]
+        attempts = {f"c{i}-c": tr.ok(True) for i in range(1, 9)}
+        attempts["c8-c"] = tr.ok(False)
+        events = {f"c{i}": tr.done() for i in range(1, 9)}
+        events["c7"] = {"state": "cancelled", "cause": "usage_limit"}  # one missing slot
+        stop = tr.Stage1RecordTests.resolve(self, runs, attempts, events)["summary"]["hard_control_stop_rule"]
+        self.assertEqual((stop["observed_successes"], stop["missing_slots"], stop["min_possible"],
+                          stop["max_possible"], stop["decision"]), (6, 1, 6, 7, "undecided"))
+        attempts["c8-c"] = tr.ok(True)
+        stop = tr.Stage1RecordTests.resolve(self, runs, attempts, events)["summary"]["hard_control_stop_rule"]
+        self.assertEqual((stop["min_possible"], stop["decision"]), (7, "stop"))
+
+
+if __name__ == "__main__":
+    unittest.main()
