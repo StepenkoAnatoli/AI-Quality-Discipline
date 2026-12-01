@@ -20,7 +20,11 @@
 6. **Plan ratings:** rebuild them so their note names manifest version 2 (`6d3b5ce5…`), not the superseded `ded5e645…`, and re-pin.
 7. **Review finding 4** (`G3-GAP-CHECK.md` §3): the semantic review of each check against its obligation. Close it explicitly, or record why it stays open.
 8. **The Phase 3.2 A/B workflow** (`G3-GAP-CHECK.md` §0 and §5 step 1): the owner deleted its repository secret `ANTHROPIC_API_KEY` on 2026-11-30. Retire `phase3-ab-run.yml` on `main`, or record why it stays. This is an operational risk, not a scientific input, and is tracked here so it is not lost.
-9. **The owner's approval of the freeze**, quoted in the freeze commit.
+9. **Harness hardening follow-ups** from the H2 reviews (`STAGE1-RECORD.md` §8), none of them blocking:
+   - `score_run.build_tree` should check that each mutable file resolves inside the agent's tree. This needs a new scorer version and manifest;
+   - `run_status.reverify_problem` should check the manifest's `schema_version`;
+   - the launcher should pin the manifest file's SHA-256 at the first verify and re-check it when re-verifying.
+10. **The owner's approval of the freeze**, quoted in the freeze commit.
 
 **After the freeze,** the only permitted change is the one `DESIGN.md` §9 itself names: an evaluator defect is fixed in a new oracle or scorer version, both scores are kept, and the change is recorded as a dated amendment with the owner's approval. Nothing else in the record changes.
 
@@ -66,7 +70,7 @@ All of these were checked against the files by an independent review that day. H
 | Outcomes | primary `fully_correct`; secondary `hidden_pass_fraction` |
 | Thresholds (§7) | in the plan: MID 0.2; harm 0.1; confidence 0.95; `min_discriminating_share` 0.45. Still to be added to the plan: overhead, critical regression, non-inferiority and the main contrast ("Before the freeze", item 2) |
 | Purpose | `estimation` (no power claim) |
-| Stop rule after Stage 1 (§6) | **stop if ≥ 7 of the 8 hard-task control runs succeed** (2 hard calibration tasks × 4 control runs; owner decision 1, 2026-11-30). The clustered operating characteristics in §6 are the ones to cite. Implemented as `STOP_RULE = {"hard_control_runs": 8, "stop_if_successes_at_least": 7}` in `live/stage1_record.py` |
+| Stop rule after Stage 1 (§6) | **stop if ≥ 7 of the 8 hard-task control runs succeed**, where success means `strictly_correct` (fully correct and no scope violation; owner decision 2026-12-01, "stop rule: strictly_correct", `STAGE1-RECORD.md` A2.12) (2 hard calibration tasks × 4 control runs; owner decision 1, 2026-11-30). The clustered operating characteristics in §6 are the ones to cite. Implemented as `STOP_RULE = {"hard_control_runs": 8, "stop_if_successes_at_least": 7}` in `live/stage1_record.py` |
 | Other §6 stop conditions | an oracle rejects a solution an independent reviewer judges correct: new oracle version, re-scored separately. An infrastructure invalid-run rate above 10%: fix the harness before Stage 2 |
 | Calibration/confirmatory and S/D draw (§4) | `draw/draw-2026-11-30.json`, SHA-256 `78071b4a817cd8518780bfeff9f4cbfee41703d10c3a506c22cd1dea2da6f43b`. Run once from `draw/DRAW-SPEC.json` (SHA-256 `bf171483dce06692255e7b7c339dee3ed732642d9195907f262999524e2dd354`), committed before the draw, and the input `draw/tiers-2026-11-30.json` (SHA-256 `4fb70e617a8a05f799985baca3fc7a94d0b1c5ea14873096e5e0c12b188091b2`). The tool is `draw/sealed_draw.py`, SHA-256 `794fb710442209fa7be88df97d50cf6abd2580368a214e5522485fe4742184a3`. A CI test pins the draw and its input by content, and `load_plan` refuses any rated task whose tier, set or variant differs from the draw. Limitation: the label was fixed by commit, not by a later public value ("Before the freeze", item 4) |
 | Counterbalanced schedules | Stage 1 and Stage 2: pending (H3, then item 4) |
