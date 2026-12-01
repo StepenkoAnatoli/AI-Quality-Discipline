@@ -588,16 +588,18 @@ class AmendmentA1Tests(unittest.TestCase):
         self.assertEqual((r["blocks"]["b1"], r["stop_required"]), ("infrastructure_invalid", True))
         self.assertEqual(self.attempt(r, "b1-c")["outcome_before_block_rule"]["cause"], "sandbox_failure")
         r = self.resolve(pair("b1"), {"b1-c": self.sandbox()}, {"b1": {"state": "cancelled", "cause": "stop"}})
-        self.assertEqual((r["blocks"]["b1"], r["stop_required"]), ("infrastructure_invalid", True))
-        self.assertEqual(self.slot(r, "b1:treatment")["cause"], "block_invalidated:sandbox_failure")
-        self.assertEqual(r["summary"]["cut_by_stop"], 0)
+        # A6.9 (G6): the STOP-cut block keeps its STOP's class; the sandbox failure is a separate diagnostic.
+        self.assertEqual((r["blocks"]["b1"], r["stop_required"]), ("stopped", True))
+        self.assertEqual(self.slot(r, "b1:treatment")["cause"], "stop")
+        self.assertEqual((r["summary"]["cut_by_stop"], r["summary"]["sandbox_failures"]), (2, 1))
 
     def test_a_stop_cut_block_names_the_sandbox_failure_whichever_arm_had_it(self):
         # Review finding 3: the cause must not depend on which run sorts first.
         r = self.resolve(pair("b1"), {"b1-t": self.sandbox()}, {"b1": {"state": "cancelled", "cause": "stop"}})
-        self.assertEqual((r["blocks"]["b1"], r["stop_required"]), ("infrastructure_invalid", True))
+        # A6.9 (G6): a STOP-cut block is classed by its STOP whichever arm had the sandbox failure.
+        self.assertEqual((r["blocks"]["b1"], r["stop_required"]), ("stopped", True))
         for arm in ("control", "treatment"):
-            self.assertEqual(self.slot(r, f"b1:{arm}")["cause"], "block_invalidated:sandbox_failure")
+            self.assertEqual(self.slot(r, f"b1:{arm}")["cause"], "stop")
 
     # --- H1: unexpected files per attempt and per arm
     def test_unexpected_files_are_carried_and_reported_per_arm(self):

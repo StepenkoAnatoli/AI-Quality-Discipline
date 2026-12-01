@@ -53,6 +53,17 @@ class Base(unittest.TestCase):
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
         return subprocess.run([sys.executable, *args], capture_output=True, text=True, env=env)
 
+    def attempts(self, sched=None, special=None, skip=()):
+        """Every run recorded clean (fully correct), but those in `special` ({run_id: entry}) and `skip` (never ran)."""
+        out = {}
+        for r in (sched or self.sched)["runs"]:
+            if r["run_id"] in skip:
+                continue
+            entry = copy.deepcopy((special or {}).get(r["run_id"], tr.ok(True)))
+            entry["results"].update(run_id=r["run_id"], task=r["task"], group=r["group"])
+            out[r["run_id"]] = tr.stamp_v2(entry)
+        return out
+
     def dump(self, name, value):
         path = self.path(name)
         with open(path, "w") as h:
@@ -198,6 +209,29 @@ class B1SessionEndTests(Base):
                 cap, run = self.capture(path, reasons)
                 self.assertEqual(d.after_run(1, cap, run["run_id"], run["task"], run["group"], False)["block_cause"],
                                  cause)
+
+
+class G6StopCutSandboxTests(Base):
+    """G6: a STOP-cut block that also had a sandbox failure is counted under its STOP's class; the sandbox failure is
+    kept as a separate diagnostic (the attempt's flag, sandbox_failures, decision 7's STOP)."""
+
+    def test_a_stop_cut_block_with_a_sandbox_failure_keeps_its_stops_class(self):
+        b = self.paired[0]
+        steps = []
+        for x in self.order:
+            steps += [("started", x, None, None), ("stop", None, "operator", None), ("stopped", x, "stop", None),
+                      ("stop_cleared", None, None, "reviewed")] if x == b else td.ran(x)
+        log = self.log(steps)
+        attempts = self.attempts()
+        attempts[self.control(b)["run_id"]]["results"]["placeholders_not_empty"] = [".env"]
+        rec = s1.resolve(self.sched, attempts, d.block_events(log, self.sched), block_log=log)
+        s = rec["summary"]
+        self.assertEqual(s["infrastructure_invalid_by_class"], {"operator": {"control": 1, "treatment": 1}})
+        self.assertEqual((s["infrastructure_invalid_attempts"], s["cut_by_stop"], rec["blocks"][b]), (2, 2, "stopped"))
+        self.assertEqual(s["sandbox_failures"], 1)  # the separate diagnostic
+        self.assertIs(rec["stop_required"], True)  # decision 7's STOP still holds until the review
+        flagged = {a["run_id"]: a["sandbox_failure"] for a in rec["attempts"] if a["block"] == b}
+        self.assertEqual(flagged, {self.control(b)["run_id"]: True, self.treatment(b)["run_id"]: False})
 
 
 if __name__ == "__main__":

@@ -463,11 +463,14 @@ def _resolve_block(members, attempts, event):
     infra = [r for r in recs if r["class"] == "infrastructure"]
     if state == "cancelled" or infra:
         # D4: the whole block attempt goes, both runs, even one that finished. A block cut by STOP is "stopped":
-        # not counted and outside the infrastructure rate, like a block STOP kept from starting.
-        # A sandbox failure makes the block infrastructure-invalid even when STOP cut it (owner decision 7).
+        # A6.8 (owner decision "Count all, by class"): it counts in the invalid-attempt burden, classed by the cause of
+        # the STOP that cut it, and is never replaced.
+        # A6.9 (G6): a sandbox failure in a STOP-cut block no longer takes the block out of its STOP's class: both runs
+        # are counted under that class, and the sandbox failure stays a separate diagnostic (each attempt's
+        # sandbox_failure, the summary's sandbox_failures, and decision 7's STOP from them).
         sandbox = any(r["sandbox_failure"] for r in recs)
-        stopped = state == "cancelled" and cause == "stop" and not sandbox
-        if state == "cancelled" and not (cause == "stop" and sandbox):
+        stopped = state == "cancelled" and cause == "stop"
+        if state == "cancelled":
             trigger = cause
         elif sandbox:
             trigger = "block_invalidated:sandbox_failure"  # whichever run had it, and whatever sorts first
@@ -676,7 +679,8 @@ def _unexpected(final):
 def _infra_class(attempt):
     """The class of an attempt in the invalid-attempt burden. A6.8 (owner decision "Count all, by class"): a run a
     STOP cut while it ran is classed by the STOP's cause: launcher_infrastructure, operator, or unknown (any cause
-    not recognised, which still counts). A6.7 (finding 8): otherwise a sandbox failure first (the attempt's own flag,
+    not recognised, which still counts); A6.9 (G6): also when it had a sandbox failure, which is reported apart
+    (sandbox_failures). A6.7 (finding 8): otherwise a sandbox failure first (the attempt's own flag,
     or the block rule's trigger for its sibling); then the class of the cause the block rule gave it (the block's
     cause when the block was cancelled or kept from starting); otherwise run_level (a run-level cause that
     invalidated a block that completed)."""

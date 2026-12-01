@@ -440,7 +440,9 @@ class F8ClassTests(Base):
         events["b1"] = {"state": "cancelled", "cause": "stop"}
         s = tr.Stage1RecordTests.resolve(self, runs, attempts, events)["summary"]
         self.assertEqual(s["sandbox_failures"], 1)
-        self.assertEqual(s["infrastructure_invalid_by_class"], {"sandbox_failure": {"control": 1, "treatment": 1}})
+        # Corrected by A6.9 (G6): a STOP-cut block is classed by its STOP (here none is named: unknown), and the
+        # sandbox failure is the separate diagnostic above.
+        self.assertEqual(s["infrastructure_invalid_by_class"], {"unknown": {"control": 1, "treatment": 1}})
         # In a block cancelled for another cause, the run with the sandbox failure is classed by it first.
         events["b1"] = {"state": "cancelled", "cause": "usage_limit"}
         s = tr.Stage1RecordTests.resolve(self, runs, copy.deepcopy(attempts), events)["summary"]
