@@ -118,7 +118,8 @@ block attempt the log shows cancelled or cut by STOP has every run set aside,
 status "invalid", problem "block attempt cancelled: <cause> (block log)", even
 runs that finished and are valid, as the resolver does from the same log. A
 recorded run in a block the log shows not started is refused (exit 3), as the
-resolver refuses it. Without a block log nothing changes.
+resolver refuses it. A6.9 (B4): a Stage 1 schedule without its block log is
+refused (exit 3), as stage1_record.py refuses it; other schedules need none.
 Replacement policy (A6, STAGE1-RECORD.md section 12): a Stage 1 schedule with a
 replacement block is read only with the block log and the outage evidence
 (--outage-evidence), and every replacement must be eligible
@@ -476,11 +477,12 @@ def resolve_slots(schedule, captures, scores_dir, block_log=None, outage_evidenc
     twins = _stage1_twins(schedule) if stage1 else {}
     _check_no_strays(runs, captures, scores_dir)
     block_infra = _stage1_block_infrastructure(schedule, captures) if stage1 else {}
-    if stage1 and schedule_py.replaced_blocks(schedule) and block_log is None:
-        # A6: a replacement counts only when its eligibility verifies (the block log's outage cause and the outage
-        # evidence), so a Stage 1 schedule with replacement blocks is never read without them.
-        raise AnalysisError("a Stage 1 schedule with replacement blocks needs the block log and the outage evidence "
-                            "(A6: replacement eligibility is verified, never assumed)")
+    if stage1 and block_log is None:
+        # A6.9 (B4): a Stage 1 schedule is analysed with its final block log, as stage1_record.py resolves it (A6.7):
+        # without the log a block it cancelled (a usage limit, say) would count as valid slots, and a replacement's
+        # eligibility could not be verified. A missing file never changes the analysis; it refuses it.
+        raise AnalysisError("a Stage 1 schedule is analysed with its final block log (--block-log, or block-log.jsonl "
+                            "next to the schedule; A6.9): without it a cancelled block would count")
     log_cancelled = _stage1_log_cancelled(schedule, captures, block_log, outage_evidence) \
         if block_log is not None else {}
     slots = {}

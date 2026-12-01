@@ -264,7 +264,7 @@ class EligibilityTests(Base):
         captures, scores = self.path("caps"), self.path("sc")
         os.makedirs(captures)
         os.makedirs(scores)
-        with self.assertRaisesRegex(analyze.AnalysisError, "needs the block log and the outage evidence"):
+        with self.assertRaisesRegex(analyze.AnalysisError, "final block log"):
             analyze.resolve_slots(sched, captures, scores)
         with self.assertRaisesRegex(analyze.AnalysisError, "not replacement-eligible"):
             analyze.resolve_slots(sched, captures, scores, final)

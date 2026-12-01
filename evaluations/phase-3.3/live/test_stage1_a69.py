@@ -300,5 +300,32 @@ class G5MergeVerdictDueTests(td.PerBlockStoreBase):
         self.assertFalse(os.path.exists(self.path("m-due")))
 
 
+class B4AnalyzeNeedsTheLogTests(Base):
+    """B4: analyze.py refuses a Stage 1 schedule without its block log (as stage1_record.py does); before, a block
+    the log cancelled for a usage limit counted as valid slots when the log was left out."""
+
+    def test_a_stage1_schedule_is_never_analysed_without_its_block_log(self):
+        scores = self.path("scores")
+        os.makedirs(scores)
+        store = ts.Stage1Store(self.tmp, "stage1", self.sched, scores)  # every run recorded valid
+        b = next(x for x in self.paired if self.blocks[x][0]["tier"] == "hard")
+        steps = []
+        for x in self.order:
+            steps += [("started", x, None, None), ("stop", None, "usage_limit", None),
+                      ("cancelled", x, "usage_limit", None), ("stop_cleared", None, None, td.COOL)] \
+                if x == b else td.ran(x)
+        log_path = self.path("final-block-log.jsonl")
+        td.write_log(log_path, self.sched, steps)
+        cmd = [os.path.join(HARNESS, "analyze.py"), "--schedule", store.schedule_path, "--captures",
+               os.path.join(store.root, "captures"), "--scores", scores, "--allow-incomplete"]
+        proc = self.cli(*cmd, "--out", self.path("r0.json"))
+        self.assertEqual(proc.returncode, 3)
+        self.assertIn("final block log", proc.stdout)
+        self.assertFalse(os.path.exists(self.path("r0.json")))
+        proc = self.cli(*cmd, "--out", self.path("r1.json"), "--block-log", log_path)
+        self.assertEqual(proc.returncode, 0)
+        self.assertTrue(proc.stdout.startswith("INCOMPLETE: 26 valid, 2 invalid"), proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

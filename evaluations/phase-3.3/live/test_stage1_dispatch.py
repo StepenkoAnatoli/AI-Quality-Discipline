@@ -780,7 +780,8 @@ class PerBlockStoreTests(PerBlockStoreBase):
 
 class AnalyzeAgreesTests(Base):
     """STAGE1-RECORD.md A3.6: analyze.py and the resolver could differ on a block-level cancellation of a block whose
-    runs all have records. With the block log they agree; without it analyze.py is unchanged."""
+    runs all have records. With the block log they agree; without it analyze.py refuses a Stage 1 schedule (A6.9,
+    B4; before, it counted the cancelled block's valid runs)."""
 
     def setUp(self):
         super().setUp()
@@ -827,14 +828,16 @@ class AnalyzeAgreesTests(Base):
                     self.assertFalse(ids & {r["run_id"] for r in rows})
                     for item in (p for p in problems if p.get("run_id") in ids):
                         self.assertEqual(item["problem"], f"block attempt cancelled: {cause} (block log)")
-                    # Without the log, analyze.py counts the block's valid runs (A3.6): the difference this closes.
-                    rows0, _ = analyze.resolve_slots(self.sched, self.captures, self.scores)
-                    self.assertTrue(ids <= {r["run_id"] for r in rows0})
+                    # Without the log analyze.py once counted the block's valid runs (A3.6); A6.9 (B4) refuses.
+                    with self.assertRaisesRegex(analyze.AnalysisError, "final block log"):
+                        analyze.resolve_slots(self.sched, self.captures, self.scores)
 
     def test_a_completed_log_changes_nothing(self):
         log = self.log_for({})
         rows, problems = analyze.resolve_slots(self.sched, self.captures, self.scores, log)
-        self.assertEqual((rows, problems), analyze.resolve_slots(self.sched, self.captures, self.scores))
+        self.assertEqual((len(rows), problems), (28, []))
+        with self.assertRaisesRegex(analyze.AnalysisError, "final block log"):  # A6.9 (B4): never without it
+            analyze.resolve_slots(self.sched, self.captures, self.scores)
         self.agree(log)
 
     def test_a_recorded_run_in_a_block_logged_not_started_is_refused_by_both(self):
@@ -856,8 +859,8 @@ class AnalyzeAgreesTests(Base):
         cmd = [sys.executable, os.path.join(HARNESS, "analyze.py"), "--schedule", self.store.schedule_path,
                "--captures", self.captures, "--scores", self.scores, "--out", out, "--allow-incomplete"]
         plain = subprocess.run(cmd, capture_output=True, text=True)
-        self.assertEqual(plain.returncode, 0, plain.stdout)
-        self.assertNotIn("block log", plain.stdout)
+        self.assertEqual(plain.returncode, 3, plain.stdout)  # A6.9 (B4): a Stage 1 schedule needs its block log
+        self.assertIn("final block log", plain.stdout)
         flagged = subprocess.run(cmd + ["--block-log", log_path], capture_output=True, text=True)
         self.assertIn("block attempt cancelled: usage_limit (block log)", flagged.stdout)
         shutil.copy(log_path, os.path.join(os.path.dirname(self.store.schedule_path), schedule.BLOCK_LOG_NAME))
