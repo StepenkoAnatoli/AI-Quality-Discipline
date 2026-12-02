@@ -102,7 +102,8 @@ feedback counts every control run of a calibration task. A replacement block's
 run resolves the slot of the original run with the same task, group, repetition
 and kind; the original block attempt is listed as set_aside and never counts,
 even a run that finished (STAGE1-RECORD.md section 3, rules 1 and 3). Whether a
-replacement was allowed is the Stage 1 resolver's check (the block log). Each
+replacement was allowed is checked here too, from the block log and the outage
+evidence, with the one eligibility check every reader shares (A6.9). Each
 Stage 1 slot also carries its kind. Every other schedule is read as before.
 Block rule (STAGE1-RECORD.md section 3, rule 1; section 9, A3.6): when one run of
 the block attempt that resolves a slot failed on infrastructure, as far as
@@ -525,8 +526,9 @@ def resolve_slots(schedule, captures, scores_dir, block_log=None, outage_evidenc
                 raise AnalysisError(f"rerun {run['run_id']} does not match its slot's model/task/group")
         if stage1:
             # H3 (STAGE1-RECORD.md section 3, rules 1 and 3): a replaced block's original attempt is set aside, even
-            # a run that finished, and the replacement resolves the slot. Whether the replacement was allowed (the
-            # original block infrastructure-invalid or stopped) is the Stage 1 resolver's check, from the block log.
+            # a run that finished, and the replacement resolves the slot. Whether the replacement was allowed (A6: a
+            # block an external outage closed, whose evidence is eligible; never one cut by STOP) was checked above,
+            # by _stage1_log_cancelled, with the one eligibility check every reader shares (A6.9).
             label["kind"] = first["kind"]
             if any("replaces_block" in r for r in attempts):
                 label["set_aside"] = [r["run_id"] for r in attempts if "replaces_block" not in r]

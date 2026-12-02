@@ -57,9 +57,11 @@ model, and nothing else; `create` and every Phase 3.2 schedule are unchanged.
     with exactly the same slots (task, group, repetition, kind, tier, model,
     env) and new ids, each run carrying replaces_block and replacement_reason.
     It refuses a second replacement, a replacement of a replacement and an
-    unknown block. Whether the original was infrastructure-invalid or stopped is
-    the Stage 1 resolver's check (stage1_record.py, from the block log), not
-    this tool's. Per-run reruns (`rerun`, replaces_slot) are refused for Stage 1.
+    unknown block. A6 (A6.9): it also refuses a block that is not
+    replacement-eligible, by the one eligibility check every reader shares
+    (replace_block_verified, eligibility_problem): closed by an external outage
+    in the block log, its outage evidence verified. Per-run reruns (`rerun`,
+    replaces_slot) are refused for Stage 1.
 
 Phase 3.3 Stage 1 dispatch (harness item H4, part A; STAGE1-RECORD.md section
 11, amendment A5). One dispatch runs one block attempt:

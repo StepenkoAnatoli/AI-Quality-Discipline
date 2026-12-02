@@ -881,5 +881,21 @@ class B5DeploymentListingTests(Base):
                     schedule.final_block_states(log, self.sched, {first: bad}, listing)
 
 
+class B8StaleTextTests(unittest.TestCase):
+    """B8: the code's own text no longer says that replace-block leaves eligibility to the resolver, or that a block
+    cut by STOP may be replaced."""
+
+    def test_the_stale_sentences_are_gone(self):
+        with open(os.path.join(HARNESS, "analyze.py"), encoding="utf-8") as h:
+            analyze_source = h.read()
+        for name, text in (("schedule.py", schedule.__doc__), ("stage1_record.py", s1.__doc__),
+                           ("analyze.py", analyze_source)):
+            with self.subTest(module=name):
+                self.assertNotIn("resolver's check", text)
+                self.assertNotIn("or one cut by STOP, may be replaced", text)
+                self.assertNotIn("infrastructure-invalid or stopped", text)
+        self.assertIn("the one eligibility check", schedule.__doc__)
+
+
 if __name__ == "__main__":
     unittest.main()

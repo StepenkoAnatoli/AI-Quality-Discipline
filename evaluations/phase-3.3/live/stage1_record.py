@@ -18,9 +18,11 @@ disposition per scheduled slot, under the rules of STAGE1-RECORD.md, fixed befor
   * a usage limit, rate limit, service outage or sandbox failure cancels the whole block (STAGE0-SOLO.md D4), and
     so does any other infrastructure failure of one of its runs: both runs of that block attempt are
     infrastructure-invalid, even one that finished;
-  * an infrastructure-invalid block, or one cut by STOP, may be replaced once, by a block with the same slots; a
-    block whose runs were agent failures or wrong code is never replaced (no rerun for wrong code), and a slot may
-    not appear in two original blocks;
+  * a block may be replaced once, by a block with the same slots, only when an external outage closed it and its
+    outage evidence makes it eligible (A6; the one eligibility check, A6.9), never when it was cut by STOP, hit a
+    usage or rate limit, or was interrupted (A6.9 corrects the text here, which said an infrastructure-invalid block
+    or one cut by STOP may be replaced); a block whose runs were agent failures or wrong code is never replaced (no
+    rerun for wrong code), and a slot may not appear in two original blocks;
   * a timeout is an outcome, scored on what exists; a scope violation is an agent failure: scored on its mutable
     files when the harness records it as a valid run (H2), a failure otherwise, and never `strictly_correct`;
   * tamper review follows analyze.py (review_resolution, tamper_verified): a flagged run counts only with a "none"
