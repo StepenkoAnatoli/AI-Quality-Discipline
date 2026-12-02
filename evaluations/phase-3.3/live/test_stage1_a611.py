@@ -290,5 +290,159 @@ class NonObjectEvidenceTests(td.PerBlockStoreBase):
                     self.assertIn("not a JSON object", answers[command][1])
 
 
+class RunnerClosingMatrixTests(a610.Base):
+    """F2: the closing rule refused logs the block runner writes: (a) exit 0 or 1 with a STOP file and a run-level
+    infrastructure run or a killed session (after_run: `stopped` under launcher_error), a regression from a0915fc;
+    (b) exit 1 from the launcher's `die` after a session that ended on a rate limit (`cancelled rate_limit`). The
+    accepted closings are now after_run's own decisions over the launcher exits that leave a capture and the store's
+    STOP file. One matrix: each launcher exit (0, 1, 20, 21, 22, any other), with and without a STOP file, and each run
+    outcome (clean, killed, a limit, an outage, a sandbox failure, a missing or a cut-short record). The log after_run
+    writes is accepted by merge, analyze.py and the Stage 1 record, and an operator STOP in place of a cause the
+    capture proves is refused by all three."""
+
+    KILLED, TIMEOUT_REASON = a610.ExactClosingTests.KILLED, a610.ExactClosingTests.TIMEOUT_REASON
+    EXITS = (0, 1, 20, 21, 22, d.OTHER_EXIT)
+    OUTCOMES = ("clean", "killed", "limit", "outage", "sandbox failure", "missing record", "cut-short record")
+
+    def setUp(self):
+        super().setUp()
+        self.a = self.order[0]
+        self.first, self.later = self.blocks[self.a][0], self.blocks[self.a][1:]
+        self.scores = self.path("scores")
+        os.makedirs(self.scores)
+        never = {r["run_id"] for r in self.later}
+        self.whole = ts.Stage1Store(self.tmp, "whole", self.sched, self.scores, skip=never)
+        self.stores = {b: ts.Stage1Store(self.tmp, f"b-{b}", schedule.make_block_schedule(self.sched, b), self.scores,
+                                         skip=never) for b in self.order}
+
+    @staticmethod
+    def edit_status(store, run, **change):
+        path = os.path.join(store.cap(run), "run-status.json")
+        with open(path) as h:
+            status = json.load(h)
+        reasons = change.pop("reasons", None)
+        status.update(change)
+        if reasons is not None:
+            status.update(valid=False, invalid_reasons=list(status.get("invalid_reasons") or []) + reasons)
+        with open(path, "w") as h:
+            json.dump(status, h)
+
+    def shape(self, store, outcome, code):
+        run = self.first
+        store.native(run)
+        if outcome == "killed":
+            store.native(run, status={"valid": False, "invalid_reasons": [self.TIMEOUT_REASON], "timed_out": True})
+            fx.ended_on(store.cap(run), self.KILLED)
+        elif outcome in ("limit", "outage"):
+            store.native(run, status={"valid": False, "invalid_reasons": [fx.PROVIDER_REASON]})
+            fx.ended_on(store.cap(run), fx.USAGE_TRANSCRIPT if outcome == "limit" else fx.OUTAGE_TRANSCRIPT)
+        if outcome == "sandbox failure" or code == 22:
+            with open(os.path.join(store.cap(run), "export-checks.json"), "w") as h:
+                json.dump({"group": run["group"], "sandbox_failures": 1, "tool_counts": {}}, h)
+        if code == 21:
+            self.edit_status(store, run, reasons=["launcher stopped at step 'token-leak'"])
+        elif code == 20:
+            self.edit_status(store, run, invalid_reasons=[], reasons=["api_checks exit 3",
+                                                                       "launcher stopped at step 'auth-check'"])
+        elif code == d.OTHER_EXIT and outcome not in ("missing record", "cut-short record"):
+            self.edit_status(store, run, reasons=["launcher stopped at step 'stop'"])
+        path = os.path.join(store.cap(run), "run-status.json")
+        if outcome == "missing record":
+            os.remove(path)
+        elif outcome == "cut-short record":
+            with open(path, "rb") as h:
+                data = h.read()
+            with open(path, "wb") as h:
+                h.write(data[: len(data) // 2])
+
+    def cases(self):
+        for outcome in self.OUTCOMES:
+            for code in self.EXITS:
+                if outcome in ("missing record", "cut-short record") and code not in (0, 1, d.OTHER_EXIT):
+                    continue  # the launcher writes run-status.json on the paths that exit 20, 21 and 22
+                if code == 20 and outcome != "clean":
+                    continue  # the subscription auth check fails before the session
+                for stop in ((False, True) if code in (0, 1) else (False,)):
+                    yield outcome, code, stop
+
+    def prepare(self, outcome, code, stop):
+        """Shape block A's first run in the whole store and in A's own store, as the launcher leaves it."""
+        for store in (self.whole, self.stores[self.a]):
+            self.shape(store, outcome, code)
+            stop_path = os.path.join(store.root, "sealed", "STOP")
+            if stop:
+                with open(stop_path, "w") as h:
+                    h.write("STOP\n")
+            elif os.path.exists(stop_path):
+                os.remove(stop_path)
+        decision = d.after_run(code, self.whole.cap(self.first), self.first["run_id"], self.first["task"],
+                               self.first["group"], stop)
+        for store in (self.whole, self.stores[self.a]):
+            for run in self.later:  # the runner spends A's later runs only when the first continues
+                if decision["action"] == "continue":
+                    store.native(run)
+                elif os.path.isdir(store.cap(run)):
+                    shutil.rmtree(store.cap(run))
+        return decision
+
+    def steps(self, decision):
+        a = self.a
+        if decision["action"] == "continue":
+            head = td.ran(a)
+        elif decision["block_event"] == "stopped":
+            head = [("started", a, None, None), ("stop", None, decision["stop_cause"], None), ("stopped", a, "stop", None),
+                    ("stop_cleared", None, None, "reviewed")]
+        else:
+            cause = decision["block_cause"]
+            head = [("started", a, None, None), ("stop", None, cause, None), ("cancelled", a, cause, None)]
+            head += [td.verdict(a)] if cause == "external_outage" else []
+            head += [("stop_cleared", None, None, td.COOL if cause in schedule.RESOURCE_CAUSES else "reviewed")]
+        return head + [s for x in self.order[1:] for s in td.ran(x)]
+
+    def readers(self, steps):
+        log = self.log(steps)
+        listing = fx.listing(log)
+        ev = {}
+        if log["state"][self.a] == ("cancelled", "external_outage"):
+            ev = {self.a: fx.no_incident(log, self.a, run_id=self.first["run_id"], capture=self.whole.cap(self.first))}
+        for store in self.stores.values():
+            with open(os.path.join(store.root, "sealed", schedule.BLOCK_LOG_NAME), "wb") as h:
+                h.write(self.log_bytes)
+        out = {}
+
+        def ask(name, fn):
+            try:
+                fn()
+                out[name] = None
+            except (ValueError, analyze.AnalysisError) as exc:
+                out[name] = str(exc)
+        ask("analyze", lambda: analyze.resolve_slots(self.sched, os.path.join(self.whole.root, "captures"),
+                                                     self.scores, log, ev, listing))
+        ask("record", lambda: s1.resolve(self.sched, si.build([(self.whole.results(), self.whole.root)], self.scores),
+                                         d.block_events(log, self.sched, ev, listing), outage_evidence_by_block=ev,
+                                         block_log=log, deployments=listing))
+        ask("merge", lambda: d.merge(schedule.schedule_bytes(self.sched), self.log_bytes,
+                                     [s.root for s in self.stores.values()],
+                                     self.path(f"merged-{len(os.listdir(self.tmp))}"), ev, deployments=listing))
+        return out
+
+    def test_every_closing_the_runner_writes_is_accepted_and_no_proven_cause_becomes_an_operator_stop(self):
+        relabels = 0
+        for outcome, code, stop in self.cases():
+            decision = self.prepare(outcome, code, stop)
+            with self.subTest(outcome=outcome, exit=code, stop_file=stop, decision=decision):
+                self.assertEqual(self.readers(self.steps(decision)), {"analyze": None, "record": None, "merge": None})
+            possible = d.capture_decisions(self.whole.cap(self.first), self.first, stop)
+            if any(x["action"] == "continue" or x["block_cause"] == "missing_record" for x in possible):
+                continue  # the capture cannot tell an operator's STOP from the runner's here
+            relabels += 1
+            operator = self.steps({"action": "stop", "block_event": "stopped", "block_cause": "stop",
+                                   "stop_cause": "operator"})
+            with self.subTest(outcome=outcome, exit=code, stop_file=stop, relabelled="stop operator"):
+                answers = self.readers(operator)
+                self.assertEqual([k for k, v in answers.items() if v is None], [], answers)
+        self.assertGreater(relabels, 20)
+
+
 if __name__ == "__main__":
     unittest.main()
