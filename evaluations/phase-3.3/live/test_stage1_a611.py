@@ -98,5 +98,65 @@ class TypeStrictTests(a610.Base):
             schedule.check_deployments(log, self.sched, listing, ev)
 
 
+OVERFLOW = "9999-12-31T23:59:59-01:00"  # an ISO 8601 time with no UTC instant
+
+
+class EscapingExceptionsTests(td.PerBlockStoreBase):
+    """F6: a lone surrogate in the raw incident (UnicodeEncodeError when hashed), a status-page or deployment time with
+    no UTC instant (OverflowError) escaped as tracebacks, and verify exited 1, its NOT ELIGIBLE code. Now the one reader
+    refuses text not encodable as UTF-8, an out-of-range time is unreadable, and every command refuses with its own
+    code (verify 2, replace-block 1, block-events 1, merge 1, stage1_record.py 2, analyze.py 3), never a traceback."""
+
+    bad = a610.UnreadableEvidenceRefusesTests.bad
+    files = a610.UnreadableEvidenceRefusesTests.files
+    command_lines = a610.UnreadableEvidenceRefusesTests.command_lines
+    merged = a610.UnreadableEvidenceRefusesTests.merged
+    REFUSED = {"verify": 2, "replace-block": 1, "block-events": 1, "merge": 1, "stage1_record.py": 2, "analyze.py": 3}
+
+    def inputs(self):
+        raw = json.loads(fx.for_attempt(self.log, self.calib)["incident"]["raw_json"])
+        surrogate = json.dumps(raw)[:-2] + ', "name2": "\ud800"}}'
+        raw["incident"]["started_at"] = OVERFLOW
+        return {"a lone surrogate in the raw incident": surrogate, "an incident start with no UTC instant": json.dumps(raw)}
+
+    def test_every_command_refuses_with_its_own_code(self):
+        for name, raw in self.inputs().items():
+            ev = self.bad(raw)
+            p = self.files(json.dumps(ev))
+            p["single"] = self.path(f"single-{len(os.listdir(self.tmp))}.json")
+            with open(p["single"], "w") as h:
+                h.write(json.dumps(ev[self.calib]))
+            for command, (code, output) in self.command_lines(p).items():
+                with self.subTest(input=name, command=command):
+                    self.assertEqual(code, self.REFUSED[command], output[-300:])
+                    self.assertNotIn("Traceback", output)
+                    self.assertRegex(output, "unreadable")
+        # A deployment created_at with no UTC instant: every reader of the listing refuses it.
+        listing = fx.listing(self.log)
+        for dep in listing:
+            if dep["environment"] == "aqd-stage1-" + self.calib:
+                dep["created_at"] = OVERFLOW
+        p = self.files(json.dumps(self.evidence))
+        with open(p["deps"], "w") as h:
+            json.dump(listing, h)
+        p["single"] = p["ev"]
+        for command, (code, output) in self.command_lines(p).items():
+            if command in ("verify", "replace-block"):
+                continue  # they do not read the listing
+            with self.subTest(input="a deployment created_at with no UTC instant", command=command):
+                self.assertEqual(code, self.REFUSED[command], output[-300:])
+                self.assertNotIn("Traceback", output)
+        with self.assertRaisesRegex(schedule.BlockLogError, "not its deployment in the listing"):
+            schedule.final_block_states(self.log, self.sched, self.evidence, listing)
+        approval = td.filled(d.build_approval(self.sched, td.pins(), td.fake_delivery()))
+        last = list(ts.blocks_of(self.sched))[-1]
+        reasons = d.check_dispatch(last, approval, self.sched, self.log_bytes.split(b"\n", 1)[0] + b"\n",
+                                   self.log_bytes, listing, outage_evidence=self.evidence)
+        self.assertTrue(any("not its deployment in the listing" in r for r in reasons), reasons)
+        with self.assertRaisesRegex(analyze.AnalysisError, "not its deployment in the listing"):
+            analyze.resolve_slots(self.sched, os.path.join(self.merged(), "captures"), self.scores, self.log,
+                                  self.evidence, listing)
+
+
 if __name__ == "__main__":
     unittest.main()

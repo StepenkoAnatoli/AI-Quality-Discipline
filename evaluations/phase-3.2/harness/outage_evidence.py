@@ -367,7 +367,12 @@ def _status_time(value, what):
         raise EvidenceError(f"the status page's {what} is not an ISO 8601 time") from None
     if parsed.tzinfo is None:
         raise EvidenceError(f"the status page's {what} has no time zone")
-    return parsed.astimezone(datetime.timezone.utc).replace(microsecond=0)
+    try:
+        return parsed.astimezone(datetime.timezone.utc).replace(microsecond=0)
+    except (OverflowError, ValueError):
+        # A6.11 (breaker 5, F6): a time with no UTC instant (9999-12-31T23:59:59-01:00) cannot be read one way, and
+        # never escapes as an OverflowError: every reader refuses it (a deployment's created_at too).
+        raise EvidenceUnreadable(f"the status page's {what} is unreadable: out of range") from None
 
 
 def _no_duplicates(pairs):
@@ -408,12 +413,20 @@ def loads(data, what="the outage evidence"):
     if not isinstance(data, str):
         raise EvidenceUnreadable(f"{what} is unreadable: not text")
     try:
-        return json.loads(data, object_pairs_hook=_no_duplicates, parse_int=_parse_int, parse_float=_parse_float,
-                          parse_constant=_no_constant)
+        value = json.loads(data, object_pairs_hook=_no_duplicates, parse_int=_parse_int, parse_float=_parse_float,
+                           parse_constant=_no_constant)
     except EvidenceUnreadable as exc:
         raise EvidenceUnreadable(f"{what} is unreadable: {exc}") from None
     except (ValueError, RecursionError):
         raise EvidenceUnreadable(f"{what} is unreadable: not JSON (or nested too deeply to read)") from None
+    try:
+        # A6.11 (breaker 5, F6): text that is not encodable as UTF-8 (a lone surrogate, raw or as a \ud800 escape)
+        # never reaches a reader, where hashing or printing it would raise UnicodeEncodeError.
+        data.encode("utf-8")
+        json.dumps(value, ensure_ascii=False).encode("utf-8")
+    except (UnicodeEncodeError, RecursionError):
+        raise EvidenceUnreadable(f"{what} is unreadable: not encodable as UTF-8 (a lone surrogate)") from None
+    return value
 
 
 def load(path, what="the outage evidence"):

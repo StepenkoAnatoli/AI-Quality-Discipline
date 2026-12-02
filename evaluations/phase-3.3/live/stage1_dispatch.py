@@ -712,8 +712,8 @@ def _load_evidence(path):
         return outage_evidence.load(path)
     except OSError:
         raise DispatchError("the outage evidence is unreadable") from None
-    except outage_evidence.EvidenceError as exc:
-        raise DispatchError(f"the outage evidence is unreadable: {exc}") from None
+    except outage_evidence.EvidenceError as exc:  # the one reader's refusal, which says why it is unreadable
+        raise DispatchError(str(exc)) from None
 
 
 def main(argv=None):
