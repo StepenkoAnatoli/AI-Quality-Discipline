@@ -395,6 +395,17 @@ def _stage1_twins(schedule):
     return twins
 
 
+def _stage1_has_record(path):
+    """A6.11 (breaker 5, F5): whether a Stage 1 run has a record, as results_record.py reads its run-status.json (the
+    resolver's `no_record`, after_run's `missing_record`): a file that cannot be read as a JSON object (a runner killed
+    while writing it) is no record, never an analysis error, so analyze.py, merge and the resolver agree on it."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return isinstance(json.load(handle), dict)
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
 def _read_status(path, run_id):
     """run-status.json, checked as resolve_slots checks it, with its (mode, scope_violation)."""
     status = _load(path)
@@ -432,7 +443,7 @@ def _stage1_block_infrastructure(schedule, captures):
         if run["block"] in out:
             continue
         path = os.path.join(captures, run["run_id"], "run-status.json")
-        status = _read_status(path, run["run_id"])[0] if os.path.exists(path) else None
+        status = _read_status(path, run["run_id"])[0] if _stage1_has_record(path) else None
         cause = stage1_infrastructure_cause(status)
         if cause is not None:
             out[run["block"]] = (cause, run["run_id"])
@@ -471,7 +482,8 @@ def _stage1_log_cancelled(schedule, captures, block_log, outage_evidence=None, d
     for block, (state, cause) in states.items():
         if state == "not_started":
             for run in schedule["runs"]:
-                if run["block"] == block and os.path.exists(os.path.join(captures, run["run_id"], "run-status.json")):
+                if run["block"] == block and _stage1_has_record(os.path.join(captures, run["run_id"],
+                                                                             "run-status.json")):
                     raise AnalysisError(f"{run['run_id']} has a run-status.json in block {block}, which the block log "
                                         "shows not started")
         elif state in ("cancelled", "stopped"):
@@ -536,8 +548,8 @@ def resolve_slots(schedule, captures, scores_dir, block_log=None, outage_evidenc
         valid_attempts, invalid_attempts = [], []
         for run in attempts:
             status_path = os.path.join(captures, run["run_id"], "run-status.json")
-            if not os.path.exists(status_path):
-                continue
+            if not os.path.exists(status_path) or (stage1 and not _stage1_has_record(status_path)):
+                continue  # A6.11 (F5): a Stage 1 record that cannot be read is no record, as the resolver reads it
             status, (mode, scope) = _read_status(status_path, run["run_id"])
             modes.setdefault(mode, run["run_id"])
             if len(modes) > 1:

@@ -158,5 +158,49 @@ class EscapingExceptionsTests(td.PerBlockStoreBase):
                                   self.evidence, listing)
 
 
+class TruncatedRecordTests(a610.Base):
+    """F5: a run-status.json cut short (the runner killed while writing it): after_run cancels the block with
+    missing_record, and the resolver and merge read the run as no record, but analyze.py refused the analysis as
+    malformed JSON. analyze.py now reads it as results_record.py does (no record), so all three agree."""
+
+    closing = a610.ExactClosingTests.closing
+    readers = a610.ExactClosingTests.readers
+    assert_accepted = a610.ExactClosingTests.assert_accepted
+
+    @staticmethod
+    def truncated(store, run):
+        path = os.path.join(store.cap(run), "run-status.json")
+        with open(path, "rb") as h:
+            data = h.read()
+        with open(path, "wb") as h:
+            h.write(data[: len(data) // 2])
+
+    def test_every_reader_accepts_the_runners_log_and_sets_the_block_aside(self):
+        a = self.order[0]
+        first = self.blocks[a][0]
+        holder = {}
+
+        def decide(store, run):
+            self.truncated(store, run)
+            holder["decision"] = d.after_run(1, store.cap(run), run["run_id"], run["task"], run["group"], False)
+        self.readers(self.closing("operator", "stopped"), decide)
+        self.assertEqual(holder["decision"]["block_cause"], "missing_record")
+        steps = self.closing("missing_record", "cancelled", "missing_record")
+        self.assert_accepted(self.readers(steps, self.truncated))
+        # Both readers set the block aside: the run has no record.
+        log = self.log(steps)
+        scores = self.path("scores-t")
+        os.makedirs(scores)
+        store = ts.Stage1Store(self.tmp, "trunc", self.sched, scores, skip={r["run_id"] for r in self.blocks[a][1:]})
+        self.truncated(store, first)
+        rows, problems = analyze.resolve_slots(self.sched, os.path.join(store.root, "captures"), scores, log, {},
+                                               fx.listing(log))
+        self.assertFalse([r for r in rows if r["run_id"] in {x["run_id"] for x in self.blocks[a]}])
+        rec = s1.resolve(self.sched, si.build([(store.results(), store.root)], scores),
+                         d.block_events(log, self.sched, {}, fx.listing(log)), block_log=log,
+                         deployments=fx.listing(log))
+        self.assertEqual(rec["blocks"][a], "infrastructure_invalid")
+
+
 if __name__ == "__main__":
     unittest.main()
