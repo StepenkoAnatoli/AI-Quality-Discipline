@@ -11,11 +11,13 @@ A per-block Stage 1 store (its sealed schedule a block schedule, H4) is read onl
 A5.12): its block schedule must be a cut of the final schedule or an earlier version of it, and its own
 sealed/block-log.jsonl a valid log of its own schedule, a byte prefix of the final block log, recording its block as
 started. A6.9 (B3b): the block's closing entry in the final log must be the block runner's decision recomputed from
-the store's captures (stage1_dispatch.closing_problem). Every other store is read exactly as before.
+the store's captures (stage1_dispatch.closing_problem). Every other store is read exactly as before; for every store,
+whole-stage ones included, each attempt carries its run's recomputed runner decision (`runner_decision`), and
+stage1_record.py refuses a final log whose closing entries do not match them (the review of ad9883c).
 
 One --dispatch per dispatch: the results record that results_record.py (schema v3) wrote for it, with --bundle set to
 the ENCRYPTED bundle, and the decrypted operator store it describes. The output is the --attempts input of
-stage1_record.py: {run_id: {"results", "score", "review", "invocation", "dispatch", "capture"}}.
+stage1_record.py: {run_id: {"results", "score", "review", "invocation", "dispatch", "capture", "runner_decision"}}.
 
 Where each part comes from, field names taken from the code that writes them:
   results     the run's entry in the results record, unchanged. An unrecorded entry (no run-status.json) is passed
@@ -37,7 +39,10 @@ Where each part comes from, field names taken from the code that writes them:
   dispatch    schedule_sha256, bundle_sha256, runner_image and stop_file of the results record (H6);
   capture     A6.9 (B1): outage_evidence.capture_facts of the run's capture directory (its run-status.json and
               transcript digests, recorded cause, how its session ended, its session times), against which
-              stage1_record.py checks an outage evidence record's claim about its cited run.
+              stage1_record.py checks an outage evidence record's claim about its cited run;
+  runner_decision  A6.9 (B3b): stage1_dispatch.capture_decision of the run's capture directory (the block runner's
+              decision recomputed from it: null without a capture, "launcher", or after_run's decision), against
+              which stage1_record.py checks each block's closing entry in the final log (stage1_record.closing_rule).
 
 Fail closed. Refused, nothing written (exit 2): a results record that is not schema v3, has no 64-hex schedule or
 ENCRYPTED-bundle hash, has no boolean stop_file (never defaulted; the GPT review of PR #21, finding 5), or does not
@@ -257,7 +262,10 @@ def build(dispatches, scores_dir, final_log=None, final_schedule=None):
                 invocation["disagrees_with_harness"] = (res.get("invoked") is not invocation["called"]
                                                         or res.get("loaded") is not invocation["loaded"])
             attempts[run_id] = {"results": res, "score": score, "review": review, "invocation": invocation,
-                                "dispatch": dispatch, "capture": outage_evidence.capture_facts(cap)}
+                                "dispatch": dispatch, "capture": outage_evidence.capture_facts(cap),
+                                # A6.9 (B3b): for every store, per-block or whole-stage; the resolver checks each
+                                # block's closing entry against these (stage1_record.closing_rule).
+                                "runner_decision": stage1_dispatch.capture_decision(cap, run)}
     for name in sorted(os.listdir(scores_dir)):
         if name not in blind_ids and os.path.exists(os.path.join(scores_dir, name, "score.json")):
             raise ContractError(f"score directory {name} is not a scheduled blind id of these dispatches")

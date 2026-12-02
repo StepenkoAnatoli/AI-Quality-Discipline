@@ -765,8 +765,6 @@ class Stage1EndToEndTests(unittest.TestCase):
             "launcher stopped": {"valid": False, "invalid_reasons": ["launcher stopped at step 'run'"]},
             "other run-level": {"valid": False, "invalid_reasons": ["provider error: HTTP 529 overloaded"]},
         }
-        expected_cause = {"provider error": "provider_error", "launcher stopped": "launcher_stopped",
-                          "other run-level": "run_invalid"}
         for name, status in cases.items():
             for block in (blocks[done], repl):
                 with self.subTest(case=name, block=block[0]["block"]):
@@ -774,17 +772,17 @@ class Stage1EndToEndTests(unittest.TestCase):
                         if r["run_id"] not in [x["run_id"] for x in self.cut_runs + self.lost_runs]:
                             self.store.native(r, fraction=0.5 if r is wrong else 1.0)
                     treatment = next(r for r in block if r["group"] == "treatment")
-                    control = next(r for r in block if r["group"] == "control")
                     self.store.native(treatment, status=status)
-                    rec = self.record()
-                    self.assertEqual(rec["blocks"][block[0]["block"]], "infrastructure_invalid")
-                    slot = next(x for x in rec["slots"] if x["resolving_attempt"] == control["run_id"])
-                    self.assertEqual((slot["counted"], slot["cause"]),
-                                     (False, "block_invalidated:" + expected_cause[name]))
-                    stop = rec["summary"]["hard_control_stop_rule"]
-                    self.assertEqual((stop["successes"], stop["not_counted"], stop["decided"]), (6, 1, False))
                     # A6.9 (B3b): the block runner cancels a block at a run that failed on infrastructure, so a
-                    # log that completes the block is refused where the captures are read (analyze.py).
+                    # log that completes the block is refused wherever the captures are read: analyze.py, and the
+                    # Stage 1 record from the runner decisions stage1_inputs.py recomputes for every store (the
+                    # review of ad9883c). The block rule itself (D4) is tested on block events in
+                    # test_stage1_record.py; under the closing rule no Stage 1 log reaches it this way.
+                    decision = si.build([(self.store.results(), self.store.root)], self.scores)[
+                        treatment["run_id"]]["runner_decision"]
+                    self.assertNotEqual(decision, a6_fixtures.runner_decision())  # the runner stops there
+                    with self.assertRaisesRegex(s1.ContractError, CLOSING_REFUSED):
+                        self.record()
                     with self.assertRaisesRegex(analyze.AnalysisError, CLOSING_REFUSED):
                         self.analyze()
         treatment = next(r for r in blocks[done] if r["group"] == "treatment")
@@ -797,10 +795,9 @@ class Stage1EndToEndTests(unittest.TestCase):
         # A run of a completed block without run-status.json is `no_record` there: its sibling is set aside too.
         reset()
         os.remove(os.path.join(self.store.cap(treatment), "run-status.json"))
-        rec = self.record()
-        self.assertEqual(next(x for x in rec["slots"] if x["resolving_attempt"] == control["run_id"])["cause"],
-                         "block_invalidated:no_record")
-        with self.assertRaisesRegex(analyze.AnalysisError, CLOSING_REFUSED):  # A6.9 (B3b), as above
+        with self.assertRaisesRegex(s1.ContractError, CLOSING_REFUSED):  # A6.9 (B3b), as above
+            self.record()
+        with self.assertRaisesRegex(analyze.AnalysisError, CLOSING_REFUSED):
             self.analyze()
         # A scope violation is the agent's outcome, never infrastructure: alone (a valid run under the mode) or with
         # another reason (unattributed there), the block stands in both and its control run counts.

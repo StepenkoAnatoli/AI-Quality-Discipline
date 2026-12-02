@@ -100,7 +100,9 @@ class Stage1RecordTests(unittest.TestCase):
         events)."""
         sched = ts.stage1()
         blocks = ts.blocks_of(sched)
-        b = next(x for x, ms in blocks.items() if ms[0]["kind"] == "paired")
+        # A6.9 (B3b): the first paired block whose first run is its control run, which the outage ended (the
+        # runner closes the block there, so its treatment run never started).
+        b = next(x for x, ms in blocks.items() if ms[0]["kind"] == "paired" and ms[0]["group"] == "control")
         schedule.add_block_replacement(sched, b, "verified outage")
         tmp = tempfile.mkdtemp()
         self.addCleanup(lambda: __import__("shutil").rmtree(tmp))
@@ -125,6 +127,8 @@ class Stage1RecordTests(unittest.TestCase):
                 stamp_v2(entry)
             if capture:  # A6.9: a capture that agrees with the record's claim
                 a6_fixtures.with_capture_facts(entries, ev)
+            if block_log is not None:  # A6.9 (B3b): and runner decisions that agree with the log's closings
+                a6_fixtures.with_runner_decisions(entries, block_log, sched)
             return s1.resolve(sched, entries, log_events if events is None else events,
                               outage_evidence_by_block=evidence, block_log=block_log, deployments=None if block_log is None else a6_fixtures.listing(block_log))
         log_events = stage1_dispatch.block_events(log, sched, ev, a6_fixtures.listing(log)) if evidence else None
@@ -165,7 +169,7 @@ class Stage1RecordTests(unittest.TestCase):
         # without the block log it is bound to (A6.7), never with block events that are not the log's.
         with self.assertRaisesRegex(s1.ContractError, "evidence missing"):  # A6.9 (B3a)
             resolve(evidence={})
-        with self.assertRaisesRegex(s1.ContractError, "needs the block log"):
+        with self.assertRaisesRegex(s1.ContractError, "resolved with its final block log"):  # A6.9: any Stage 1
             resolve(block_log=None)
         with self.assertRaisesRegex(s1.ContractError, "not the block log's"):
             resolve(events=dict(events, **{b: {"state": "cancelled", "cause": "rate_limit"}}))

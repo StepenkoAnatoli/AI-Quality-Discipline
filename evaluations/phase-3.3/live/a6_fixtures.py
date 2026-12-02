@@ -85,6 +85,33 @@ def with_capture_facts(attempts, evidence):
     return attempts
 
 
+def runner_decision(cause=None):
+    """after_run's decision object: continue (no cause), or the block cancelled with `cause` under its STOP."""
+    if cause is None:
+        return {"action": "continue", "block_event": None, "block_cause": None, "stop_cause": None}
+    return {"action": "stop", "block_event": "cancelled", "block_cause": cause, "stop_cause": cause}
+
+
+def with_runner_decisions(attempts, log, sched):
+    """The attempts (stage1_record.resolve's input) with the runner decision stage1_inputs.py records from captures
+    that agree with the log's closing entries (A6.9, B3b): every run of a completed or STOP-cut block continued; a
+    cancelled block's first run decided its cause, and its later runs never started. An attempt that already carries
+    a decision keeps it. Tests of the closing rule itself build real captures instead."""
+    for block, (state, cause) in log["state"].items():
+        runs = sorted((r for r in sched["runs"] if r["block"] == block), key=lambda r: r["order"])
+        for i, run in enumerate(runs):
+            entry = attempts.get(run["run_id"])
+            if not isinstance(entry, dict) or "runner_decision" in entry:
+                continue
+            if state == "cancelled":
+                entry["runner_decision"] = runner_decision(cause) if i == 0 else None
+            elif state in ("completed", "stopped"):
+                entry["runner_decision"] = runner_decision()
+            else:
+                entry["runner_decision"] = None
+    return attempts
+
+
 def provenance(provider, incident_id, raw, fetched, bundle=ATTESTATION_BUNDLE, host=None, **over):
     """A6.9 (G2): the signed fetch of the incident: its official per-incident API URL, the fetch time, the archived
     response's SHA-256 (the raw JSON's) and the attestation reference (by default the fixtures' synthetic bundle,

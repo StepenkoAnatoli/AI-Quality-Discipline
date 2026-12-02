@@ -290,11 +290,15 @@ class F3StopCauseTests(Base):
                               ("stopped", self.b1, "stop", None)])
         log = schedule.parse_block_log(ts.outage_log(self.path("limits"), self.sched, paired[0], cause="usage_limit",
                                                      fail={b: "usage_limit" for b in paired[1:]}))
-        attempts = {r["run_id"]: tr.ok(True) for r in self.sched["runs"] if r["block"] not in paired}
+        # A6.9 (B3b): each limited block's first run is the one that hit the limit (its capture shows it); the
+        # runner spent no other run of it.
+        attempts = {r["run_id"]: tr.ok(True) for r in self.sched["runs"]
+                    if r["block"] not in paired or r is self.blocks[r["block"]][0]}
         for r in self.sched["runs"]:
             if r["run_id"] in attempts:
                 attempts[r["run_id"]]["results"].update(run_id=r["run_id"], task=r["task"], group=r["group"])
                 tr.stamp_v2(attempts[r["run_id"]])
+        fx.with_runner_decisions(attempts, log, self.sched)  # what stage1_inputs.py recomputes from the captures
         s = s1.resolve(self.sched, attempts, d.block_events(log, self.sched, None, fx.listing(log)), block_log=log, deployments=fx.listing(log))["summary"]
         self.assertEqual((s["infrastructure_invalid_attempts"], s["infrastructure_limit_exceeded"]), (6, True))
         self.assertEqual(s["cut_by_stop"], 0)
@@ -386,22 +390,24 @@ class F7RateTests(Base):
 
     def outages(self, blocks):
         """Each block in `blocks` cancelled by a verified external outage and replaced cleanly; the cited control run
-        recorded with the provider error, a paired block's treatment run never started. Returns the summary."""
+        recorded with the provider error, a paired block's treatment run never started. Returns the summary.
+        A6.9 (B3b): the cited run is the block's first run, where the runner closed the block; no other run started."""
         sched = copy.deepcopy(self.sched)
         for x in blocks:
             schedule.add_block_replacement(sched, x, "outage")
         log = schedule.parse_block_log(ts.outage_log(self.path("o-" + "-".join(blocks)), sched, blocks[0],
                                                      replaced=blocks, fail={x: "external_outage" for x in blocks}))
-        cited = {x: next(r for r in self.blocks[x] if r["group"] == "control") for x in blocks}
+        cited = {x: self.blocks[x][0] for x in blocks}
         ev = {x: fx.for_attempt(log, x, run_id=cited[x]["run_id"]) for x in blocks}
         attempts = {}
         for r in sched["runs"]:
-            if r["block"] in blocks and r["group"] == "treatment":
+            if r["block"] in blocks and r["run_id"] != cited[r["block"]]["run_id"]:
                 continue
             entry = tr.invalid(fx.PROVIDER_REASON) if r in cited.values() else tr.ok(True)
             entry["results"].update(run_id=r["run_id"], task=r["task"], group=r["group"])
             attempts[r["run_id"]] = tr.stamp_v2(entry)
         fx.with_capture_facts(attempts, ev)  # A6.9: captures that agree with the records' claims
+        fx.with_runner_decisions(attempts, log, sched)  # A6.9 (B3b): and with the log's closings
         return s1.resolve(sched, attempts, d.block_events(log, sched, ev, fx.listing(log)), outage_evidence_by_block=ev,
                           block_log=log, deployments=fx.listing(log))["summary"]
 

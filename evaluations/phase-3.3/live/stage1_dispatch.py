@@ -544,15 +544,15 @@ def run_decision(capture, run_id, task, group, stop_file_present=False):
     return {"action": "continue", "block_event": None, "block_cause": None, "stop_cause": None}
 
 
-# A6.9 (B3b): the causes a run's capture proves by itself, which decide a block's closing entry exactly: how the
-# session ended (an outage-type error with the provider error in its record, a usage limit, a rate limit).
-PROVEN_CAUSES = (schedule.OUTAGE_CAUSE,) + schedule.RESOURCE_CAUSES
+# A6.9 (B3b): the causes a run's capture proves by itself (stage1_record.PROVEN_CAUSES, where the closing rule is).
+PROVEN_CAUSES = stage1_record.PROVEN_CAUSES
 
 
 def capture_decision(capture, run):
     """The block runner's decision for one run, recomputed from its capture alone (A6.9, B3b): None when the run has
     no capture (it never started); "launcher" when its run-status.json shows the launcher stopped before its end (an
-    exit other than 0, 1 or 22, which after_run turns into a STOP cut); otherwise run_decision without a STOP file."""
+    exit other than 0, 1 or 22, which after_run turns into a STOP cut); otherwise run_decision without a STOP file.
+    stage1_inputs.py records it for every attempt (`runner_decision`), so the resolver applies the same rule."""
     if not os.path.isdir(capture):
         return None
     status = results_record._load(os.path.join(capture, "run-status.json"))
@@ -564,38 +564,10 @@ def capture_decision(capture, run):
 
 def closing_problem(log, sched, block, capture_dir):
     """A6.9 (B3b, the independent review of 6932857): why block `block`'s closing entry in the log is not what its
-    runs' captures give, or None. `capture_dir(run_id)` is the run's capture directory. The runner runs the block's
-    runs in order and closes the block at the first decision that is not "continue" (no later run has a capture):
-      * a session the capture shows ended on an outage-type error, a usage limit or a rate limit (PROVEN_CAUSES):
-        the block is `cancelled` with exactly that cause, never `stopped` or `completed` (so no verdict or cool-down
-        is escaped by relabelling), and no other closing takes such a cause;
-      * every run captured and continuing: `completed`, or an interruption logged after the runs (`cancelled` with
-        an interruption cause, or `stopped` under a STOP);
-      * otherwise (an interruption the capture cannot name, a launcher stop, a sandbox failure): `cancelled` with an
-        interruption cause or sandbox_failure, or `stopped`, never `completed`."""
-    state, cause = log["state"].get(block, (None, None))
-    if state not in ("completed", "cancelled", "stopped"):
-        return None
-    runs = sorted((r for r in sched["runs"] if r["block"] == block), key=lambda r: r["order"])
-    decisions = [capture_decision(capture_dir(r["run_id"]), r) for r in runs]
-    first = next((i for i, dec in enumerate(decisions)
-                  if not (isinstance(dec, dict) and dec["action"] == "continue")), None)
-    if first is not None and any(dec is not None for dec in decisions[first + 1:]):
-        return (f"block {block}: a run has a capture after the run at which the runner closes the block "
-                f"({runs[first]['run_id']})")
-    dec = decisions[first] if first is not None else None
-    proven = dec["block_cause"] if isinstance(dec, dict) and dec["block_cause"] in PROVEN_CAUSES else None
-    logged = f"{state} {cause}" if cause else state
-    if proven is not None:
-        if (state, cause) != ("cancelled", proven):
-            return (f"block {block}: the capture of {runs[first]['run_id']} shows the session ended on {proven}, so "
-                    f"the runner cancels the block with {proven}; the log closes it {logged}")
-    elif state == "cancelled" and cause in PROVEN_CAUSES:
-        return f"block {block}: the log cancels it with {cause}, which no capture of its runs shows"
-    elif state == "completed" and first is not None:
-        return (f"block {block}: the log completes it, but the runner closes it at {runs[first]['run_id']} "
-                f"({dec if isinstance(dec, str) else 'no capture' if dec is None else dec['block_cause']})")
-    return None
+    runs' captures give, or None: stage1_record.closing_rule (the one rule; the resolver applies it to the decisions
+    stage1_inputs.py records) on each run's decision recomputed from its capture directory, capture_dir(run_id)."""
+    return stage1_record.closing_rule(log, sched, block,
+                                      lambda run: capture_decision(capture_dir(run["run_id"]), run))
 
 
 # ------------------------------------------------------------------ the analysis store

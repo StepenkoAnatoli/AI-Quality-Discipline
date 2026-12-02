@@ -101,7 +101,11 @@ fields replaced infrastructure_invalid_rate and infrastructure_rate_denominator)
   * --deployments, the archived deployment listing, is required with --block-log: every Stage 1 deployment belongs
     to a block the log started (or logged not_started);
   * a STOP-cut block with a sandbox failure is counted under its STOP's class (the sandbox failure stays a
-    separate diagnostic), and a provider error or launcher stop beside the scope reason is infrastructure.
+    separate diagnostic), and a provider error or launcher stop beside the scope reason is infrastructure;
+  * each closed block's closing entry must be the block runner's decision recomputed from its runs' captures
+    (closing_rule, the one rule merge, analyze.py and stage1_inputs.py apply), from the `runner_decision`
+    stage1_inputs.py records for every attempt, whatever the store, per-block or whole-stage (the review of
+    ad9883c); a Stage 1 schedule is never resolved without its final block log, in the library call too.
 
 The output holds treatment results, so under STAGE0-SOLO.md §2.5 it is produced only at analysis time; task
 authors see only the control-only calibration feedback. Exit 0 when written, 2 when refused (an input breaks the
@@ -626,11 +630,84 @@ def _check_claims(block_log, schedule, evidence, attempts):
             raise ContractError(f"block {block}: {problem}")
 
 
+# A6.9 (B3b): the causes a run's capture proves by itself, which decide a block's closing entry exactly: how the
+# session ended (an outage-type error with the provider error in its record, a usage limit, a rate limit).
+PROVEN_CAUSES = (schedule_py.OUTAGE_CAUSE,) + schedule_py.RESOURCE_CAUSES
+# The keys of the block runner's decision (stage1_dispatch.after_run), as stage1_inputs.py records it.
+DECISION_KEYS = ("action", "block_event", "block_cause", "stop_cause")
+
+
+def closing_rule(block_log, schedule, block, decision_of):
+    """A6.9 (B3b, the independent review of 6932857): why block `block`'s closing entry in the block log is not what
+    its runs' captures give, or None. decision_of(run) is the block runner's decision for the run, recomputed from
+    its capture (stage1_dispatch.capture_decision): None when it has no capture, "launcher" when the launcher stopped
+    it, else after_run's decision. The one rule merge, analyze.py, stage1_inputs.py and the resolver apply. The runner
+    runs the block's runs in order and closes the block at the first decision that is not "continue" (no later run
+    has a capture):
+      * a session the capture shows ended on an outage-type error, a usage limit or a rate limit (PROVEN_CAUSES):
+        the block is `cancelled` with exactly that cause, never `stopped` or `completed` (so no verdict or cool-down
+        is escaped by relabelling), and no other closing takes such a cause;
+      * every run captured and continuing: `completed`, or an interruption logged after the runs (`cancelled` with
+        an interruption cause, or `stopped` under a STOP);
+      * otherwise (an interruption the capture cannot name, a launcher stop, a sandbox failure): `cancelled` with an
+        interruption cause or sandbox_failure, or `stopped`, never `completed`."""
+    state, cause = block_log["state"].get(block, (None, None))
+    if state not in ("completed", "cancelled", "stopped"):
+        return None
+    runs = sorted((r for r in schedule["runs"] if r["block"] == block), key=lambda r: r["order"])
+    decisions = [decision_of(r) for r in runs]
+    first = next((i for i, dec in enumerate(decisions)
+                  if not (isinstance(dec, dict) and dec["action"] == "continue")), None)
+    if first is not None and any(dec is not None for dec in decisions[first + 1:]):
+        return (f"block {block}: a run has a capture after the run at which the runner closes the block "
+                f"({runs[first]['run_id']})")
+    dec = decisions[first] if first is not None else None
+    proven = dec["block_cause"] if isinstance(dec, dict) and dec["block_cause"] in PROVEN_CAUSES else None
+    logged = f"{state} {cause}" if cause else state
+    if proven is not None:
+        if (state, cause) != ("cancelled", proven):
+            return (f"block {block}: the capture of {runs[first]['run_id']} shows the session ended on {proven}, so "
+                    f"the runner cancels the block with {proven}; the log closes it {logged}")
+    elif state == "cancelled" and cause in PROVEN_CAUSES:
+        return f"block {block}: the log cancels it with {cause}, which no capture of its runs shows"
+    elif state == "completed" and first is not None:
+        return (f"block {block}: the log completes it, but the runner closes it at {runs[first]['run_id']} "
+                f"({dec if isinstance(dec, str) else 'no capture' if dec is None else dec['block_cause']})")
+    return None
+
+
+def _runner_decision(attempts, run):
+    """The runner decision stage1_inputs.py recorded for a run (its `runner_decision`). A run with no attempt has no
+    capture, as analyze.py reads a run without a capture directory; an attempt without a well-formed decision is
+    refused (attempts written before A6.9, or not by stage1_inputs.py)."""
+    if run["run_id"] not in attempts:
+        return None
+    entry = attempts[run["run_id"]]
+    dec = entry.get("runner_decision", "?") if isinstance(entry, dict) else "?"
+    if dec is None or dec == "launcher" or (
+            isinstance(dec, dict) and sorted(dec) == sorted(DECISION_KEYS) and dec["action"] in ("continue", "stop")
+            and all(v is None or isinstance(v, str) for v in dec.values())):
+        return dec
+    raise ContractError(f"{run['run_id']}: the attempt has no well-formed runner_decision (stage1_inputs.py records "
+                        "the block runner's decision recomputed from the run's capture, A6.9)")
+
+
+def _check_closings(block_log, schedule, attempts):
+    """A6.9 (B3b, the review of ad9883c): each closed block's closing entry in the log must be the block runner's
+    decision recomputed from its runs' captures (closing_rule, on the decisions stage1_inputs.py recorded), for every
+    Stage 1 store, per-block or whole-stage, as merge and analyze.py check it. Refused otherwise."""
+    for block in sorted(block_log["state"]):
+        problem = closing_rule(block_log, schedule, block, lambda run: _runner_decision(attempts, run))
+        if problem:
+            raise ContractError(f"block log: {problem}")
+
+
 def resolve(schedule, attempts, block_events, sandbox_reviews=None, outage_evidence_by_block=None, block_log=None,
             deployments=None):
     """block_log: the parsed final block log (schedule.parse_block_log). A6.7: when given, the block events must be
     exactly the log's; a schedule with a replacement block needs it, since the outage evidence is bound to the
-    replaced block's attempt in the log."""
+    replaced block's attempt in the log. A6.9: a Stage 1 schedule always needs it, and each closed block's closing
+    entry must match the attempts' runner decisions (_check_closings)."""
     blocks = _schedule_runs(schedule)
     if not isinstance(attempts, dict) or not isinstance(block_events, dict):
         raise ContractError("attempts and block events must be objects keyed by run_id and block")
@@ -644,6 +721,10 @@ def resolve(schedule, attempts, block_events, sandbox_reviews=None, outage_evide
     if len(replacement) > MAX_REPLACEMENTS:
         raise ContractError(f"{len(replacement)} replacement blocks: at most {MAX_REPLACEMENTS} per stage (A6)")
     evidence = outage_evidence_by_block if isinstance(outage_evidence_by_block, dict) else {}
+    if isinstance(schedule, dict) and schedule.get("kind") == schedule_py.STAGE1_KIND and block_log is None:
+        # A6.9 (the review of ad9883c): the library call too, as analyze.py refuses it (B4): every check of the log
+        # (the closings, the verdicts, the claims, the listing) needs it.
+        raise ContractError("a Stage 1 schedule is resolved with its final block log (--block-log, A6.7)")
     if replacement and block_log is None:
         raise ContractError("a schedule with a replacement block needs the block log: the outage evidence is bound to "
                             "the replaced block's attempt there (A6.7)")
@@ -652,6 +733,8 @@ def resolve(schedule, attempts, block_events, sandbox_reviews=None, outage_evide
         # in or out of the infrastructure rate, or make it look replaceable). The log, its replacement verdicts
         # (A6.8) and their evidence are read first, before any block is resolved.
         raise ContractError("the block events are not the block log's (stage1_dispatch.py block-events)")
+    if block_log is not None:
+        _check_closings(block_log, schedule, attempts)  # A6.9 (B3b): every store, per-block or whole-stage
     block_out, attempt_out = {}, {}
     for block, members in blocks.items():
         recs, status = _resolve_block(members, attempts, block_events.get(block))
@@ -831,8 +914,6 @@ def main(argv=None):
         log = None if args.block_log is None else schedule_py.load_block_log(args.block_log)
         if args.block_log is not None and log is None:
             raise ContractError("no block log at --block-log")
-        if isinstance(loaded[0], dict) and loaded[0].get("kind") == schedule_py.STAGE1_KIND and log is None:
-            raise ContractError("a Stage 1 schedule is resolved with its final block log (--block-log, A6.7)")
         deployments = None
         if args.deployments is not None:
             with open(args.deployments, encoding="utf-8") as h:

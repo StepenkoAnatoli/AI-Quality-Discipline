@@ -59,6 +59,7 @@ class Base(unittest.TestCase):
 
     def resolve(self, sched, log, evidence=None, cited=(), skip=()):
         attempts = fx.with_capture_facts(self.attempts(sched, cited, skip), evidence)  # A6.9: captures that agree
+        fx.with_runner_decisions(attempts, log, sched)  # A6.9 (B3b): with the log's closings too
         return s1.resolve(sched, attempts, d.block_events(log, sched, evidence, fx.listing(log)),
                           outage_evidence_by_block=evidence, block_log=log, deployments=fx.listing(log))
 
@@ -74,9 +75,11 @@ class BurdenTests(Base):
             schedule.add_block_replacement(sched, b, "outage")
         log = schedule.parse_block_log(ts.outage_log(self.path("two"), sched, p, replaced=(p, c),
                                                      fail={c: "external_outage"}))
-        ev = {b: fx.for_attempt(log, b, run_id=self.control(b)["run_id"]) for b in (p, c)}
-        lost = next(r["run_id"] for r in self.blocks[p] if r["group"] == "treatment")
-        s = self.resolve(sched, log, ev, cited={self.control(b)["run_id"] for b in (p, c)}, skip={lost})["summary"]
+        # A6.9 (B3b): each outage ended its block's first run, where the runner closed the block.
+        first = {b: self.blocks[b][0]["run_id"] for b in (p, c)}
+        ev = {b: fx.for_attempt(log, b, run_id=first[b]) for b in (p, c)}
+        lost = {r["run_id"] for r in self.blocks[p][1:]}
+        s = self.resolve(sched, log, ev, cited=set(first.values()), skip=lost)["summary"]
         self.assertEqual((s["infrastructure_invalid_attempts"], s["invalid_attempt_burden_denominator"]), (3, 28))
         self.assertAlmostEqual(s["invalid_attempt_burden"], 3 / 28)
         self.assertIs(s["infrastructure_limit_exceeded"], True)

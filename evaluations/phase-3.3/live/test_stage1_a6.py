@@ -216,7 +216,7 @@ class EligibilityTests(Base):
     def test_eligibility_is_verified_wherever_a_replacement_is_read(self):
         b1 = self.order[0]
         sched = copy.deepcopy(self.sched)
-        cited = next(r for r in self.blocks[b1] if r["group"] == "control")
+        cited = self.blocks[b1][0]  # A6.9 (B3b): the outage ended b1's first run, where the runner closed it
         log_steps = self.cut(b1, "external_outage", replaced=True) + [e for b in self.order[1:] for e in td.ran(b)]
         log = schedule.parse_block_log(self.log(log_steps, name="before"))
         ev = {b1: fx.for_attempt(log, b1, run_id=cited["run_id"])}
@@ -250,10 +250,16 @@ class EligibilityTests(Base):
         # record shows the provider error (A6.7).
         runs = [r for r in sched["runs"]]
         events = d.block_events(final, sched, ev, fx.listing(final))
-        attempts = {cited["run_id"]: tr.stamp_v2(tr.invalid(fx.PROVIDER_REASON))}
-        attempts[cited["run_id"]]["results"].update(run_id=cited["run_id"], task=cited["task"], group=cited["group"])
+        attempts = {}  # A6.9 (B3b): every run that started (no other run of b1), as stage1_inputs.py gives them
+        for r in sched["runs"]:
+            if r["block"] == b1 and r["run_id"] != cited["run_id"]:
+                continue
+            entry = tr.invalid(fx.PROVIDER_REASON) if r["run_id"] == cited["run_id"] else tr.ok(True)
+            entry["results"].update(run_id=r["run_id"], task=r["task"], group=r["group"])
+            attempts[r["run_id"]] = tr.stamp_v2(entry)
         fx.with_capture_facts(attempts, ev)  # A6.9: what stage1_inputs.py reads from a capture that agrees
-        with self.assertRaisesRegex(s1.ContractError, "needs the block log"):
+        fx.with_runner_decisions(attempts, final, sched)  # A6.9 (B3b): and the runner decisions it recomputes
+        with self.assertRaisesRegex(s1.ContractError, "resolved with its final block log"):
             s1.resolve(sched, copy.deepcopy(attempts), events, outage_evidence_by_block=ev)
         with self.assertRaisesRegex(s1.ContractError, "evidence missing"):  # A6.9 (B3a)
             s1.resolve(sched, copy.deepcopy(attempts), events, block_log=final, deployments=fx.listing(final))

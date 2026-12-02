@@ -45,7 +45,8 @@ class Base(unittest.TestCase):
         return td.write_log(self.path(name or f"log-{len(os.listdir(self.tmp))}"), sched or self.sched, steps)
 
     def log(self, steps, sched=None):
-        return schedule.parse_block_log(self.write(steps, sched))
+        self.log_bytes = self.write(steps, sched)  # the last log written, for the command lines
+        return schedule.parse_block_log(self.log_bytes)
 
     def control(self, block):
         return next(r for r in self.blocks[block] if r["group"] == "control")
@@ -240,6 +241,7 @@ class G6StopCutSandboxTests(Base):
         log = self.log(steps)
         attempts = self.attempts()
         attempts[self.control(b)["run_id"]]["results"]["placeholders_not_empty"] = [".env"]
+        fx.with_runner_decisions(attempts, log, self.sched)
         rec = s1.resolve(self.sched, attempts, d.block_events(log, self.sched, None, fx.listing(log)), block_log=log, deployments=fx.listing(log))
         s = rec["summary"]
         self.assertEqual(s["infrastructure_invalid_by_class"], {"operator": {"control": 1, "treatment": 1}})
@@ -264,7 +266,8 @@ class B7StopCutClassTests(Base):
         events = d.block_events(log, self.sched, None, fx.listing(log))
         self.assertEqual(events[first], {"state": "cancelled", "cause": "stop", "stop_cause": "isolation_failure"})
         self.assertEqual(events[last], {"state": "cancelled", "cause": "stop", "stop_cause": "operator"})
-        s = s1.resolve(self.sched, self.attempts(), events, block_log=log, deployments=fx.listing(log))["summary"]
+        attempts = fx.with_runner_decisions(self.attempts(), log, self.sched)
+        s = s1.resolve(self.sched, attempts, events, block_log=log, deployments=fx.listing(log))["summary"]
         by_class = {c: sum(v.values()) for c, v in s["infrastructure_invalid_by_class"].items()}
         self.assertEqual(by_class, {"launcher_infrastructure": len(self.blocks[first]),
                                     "operator": len(self.blocks[last])})
@@ -420,13 +423,16 @@ class B1OneEligibilityTests(OutageStage):
         answers = self.readers(*self.stage(None, self.KILLED, (self.TIMEOUT_REASON,)))
         self.assertEqual(answers, {"final_block_states": None, "resolver": None, "analyze": None, "gate": None})
         # The log the runner wrote before A6.9 (external_outage): its honest claim gives not_eligible wherever the
-        # verdict is computed from the claim, and a reader that sees the capture refuses the closing itself (B3b).
+        # verdict is computed from the claim, and every reader that sees the capture refuses the closing itself
+        # (B3b): analyze.py, and the resolver on the whole-stage store's attempts (the review of ad9883c).
         self.closing_cause = "external_outage"
         answers = self.readers(*self.stage(("not_replaced", self.order[0], "not_eligible", None), self.KILLED,
                                            (self.TIMEOUT_REASON,)))
-        self.assertEqual({k: v for k, v in answers.items() if k != "analyze"},
-                         {"final_block_states": None, "resolver": None, "gate": None})
-        self.assertRegex(answers["analyze"], "no capture of its runs shows")
+        self.assertEqual({k: v for k, v in answers.items() if k not in ("analyze", "resolver")},
+                         {"final_block_states": None, "gate": None})
+        for name in ("analyze", "resolver"):
+            with self.subTest(reader=name):
+                self.assertRegex(answers[name] or "", "no capture of its runs shows")
         # `replaced` is refused by every reader, the gate included: no verdict pleases one and not another.
         answers = self.readers(*self.stage(("replaced", self.order[0], None, "x"), self.KILLED,
                                            (self.TIMEOUT_REASON,)))
@@ -828,6 +834,136 @@ class B3bMergeTests(td.PerBlockStoreBase):
             d.merge(schedule.schedule_bytes(self.sched), self.log_bytes, roots, self.path("m"), self.evidence, deployments=fx.listing(schedule.parse_block_log(self.log_bytes)))
         with self.assertRaisesRegex(s1.ContractError, message):
             self.attempts()
+
+
+class WholeStageClosingTests(OutageStage):
+    """The review of ad9883c (the shape of G4): the closing recompute (B3b) ran in merge, analyze.py and
+    stage1_inputs.py's per-block branch only. A whole-stage Stage 1 store (merge's output, or one built by hand) was
+    read by stage1_inputs.py "exactly as before", and stage1_record.py never recomputed a closing, so on the same store
+    and final log the Stage 1 record accepted what analyze.py refused. stage1_inputs.py now records every attempt's
+    runner decision, recomputed from its capture, and the resolver applies the one closing rule to them
+    (stage1_record.closing_rule), whatever the store."""
+
+    KILLED, TIMEOUT_REASON = B1OneEligibilityTests.KILLED, B1OneEligibilityTests.TIMEOUT_REASON
+    RELABEL = "ended on external_outage, so the runner cancels the block with external_outage; the log closes it stopped"
+
+    def older_log(self):
+        """Breaker r1: the session the timeout killed while still retrying, logged `cancelled external_outage` (the
+        runner's decision before A6.9) with its honest claim and the not_eligible verdict."""
+        self.closing_cause = "external_outage"
+        return self.stage(("not_replaced", self.order[0], "not_eligible", None), self.KILLED, (self.TIMEOUT_REASON,))
+
+    def relabelled(self, honest=False):
+        """Breaker r2 (b): block A's first run ended on an outage (its provider error recorded); the log closes A as
+        an operator STOP cut, so no verdict is ever due (or, honest, as the runner does). A whole store, A's later runs
+        never started. Returns (sched, log, store, scores, evidence)."""
+        a = self.order[0]
+        closing = [("started", a, None, None), ("stop", None, "external_outage", None),
+                   ("cancelled", a, "external_outage", None), ("not_replaced", a, "not_eligible", None),
+                   ("stop_cleared", None, None, "reviewed")] if honest else \
+            [("started", a, None, None), ("stop", None, "operator", None), ("stopped", a, "stop", None),
+             ("stop_cleared", None, None, "reviewed")]
+        a, log, store, scores = B3bClosingTests.stage(self, lambda _: closing, fx.OUTAGE_TRANSCRIPT)
+        first = self.blocks[a][0]
+        ev = {a: fx.no_incident(log, a, run_id=first["run_id"], capture=store.cap(first))} if honest else {}
+        return self.sched, log, store, scores, ev
+
+    def resolve(self, sched, log, store, scores, ev):
+        """stage1_inputs.build on the whole-stage store (no final log needed, as before), then the resolver."""
+        attempts = si.build([(store.results(), store.root)], scores)
+        return s1.resolve(sched, attempts, d.block_events(log, sched, ev, fx.listing(log)), outage_evidence_by_block=ev,
+                          block_log=log, deployments=fx.listing(log))
+
+    def command_lines(self, sched, log, store, scores, ev):
+        """stage1_inputs.py, then stage1_record.py, each in its own process. Returns stage1_record.py's process."""
+        attempts, out = self.path(f"att-{len(os.listdir(self.tmp))}.json"), self.path(f"rec-{len(os.listdir(self.tmp))}")
+        proc = self.cli("-I", si.__file__, "--dispatch", store.results(), store.root, "--scores", scores, "--out",
+                        attempts)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        log_path = self.path(f"final-{len(os.listdir(self.tmp))}.jsonl")
+        with open(log_path, "wb") as h:
+            h.write(self.log_bytes)
+        sched_path = self.dump(f"sched-{len(os.listdir(self.tmp))}.json", json.dumps(sched, indent=2) + "\n")
+        blocks = self.dump(f"blocks-{len(os.listdir(self.tmp))}.json", d.block_events(log, sched, ev, fx.listing(log)))
+        deps = self.dump(f"deps-{len(os.listdir(self.tmp))}.json", fx.listing(log))
+        evidence = self.dump(f"ev-{len(os.listdir(self.tmp))}.json", ev)
+        proc = self.cli("-I", s1.__file__, "--schedule", sched_path, "--attempts", attempts, "--blocks", blocks,
+                        "--block-log", log_path, "--deployments", deps, "--outage-evidence", evidence, "--out", out)
+        self.assertEqual(os.path.exists(out), proc.returncode == 0)
+        return proc
+
+    def test_the_older_log_is_refused_by_the_record_as_by_analyze(self):
+        sched, log, store, scores, ev, _ = self.older_log()
+        self.assertIsNone(store.schedule.get("block"))  # a whole-stage store: no block schedule, no own block log
+        self.assertFalse(os.path.exists(os.path.join(store.root, "sealed", schedule.BLOCK_LOG_NAME)))
+        message = "block B01: the log cancels it with external_outage, which no capture of its runs shows"
+        with self.assertRaisesRegex(analyze.AnalysisError, message):
+            analyze.resolve_slots(sched, os.path.join(store.root, "captures"), scores, log, ev, fx.listing(log))
+        with self.assertRaisesRegex(s1.ContractError, message):
+            self.resolve(sched, log, store, scores, ev)
+        proc = self.command_lines(sched, log, store, scores, ev)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn(message, proc.stderr)
+
+    def test_the_relabelled_outage_is_refused_by_the_record_as_by_analyze(self):
+        sched, log, store, scores, ev = self.relabelled()
+        self.assertIsNone(log["due"])  # no verdict is ever due for it in the log
+        with self.assertRaisesRegex(analyze.AnalysisError, self.RELABEL):
+            analyze.resolve_slots(sched, os.path.join(store.root, "captures"), scores, log, ev, fx.listing(log))
+        with self.assertRaisesRegex(s1.ContractError, self.RELABEL):
+            self.resolve(sched, log, store, scores, ev)
+        proc = self.command_lines(sched, log, store, scores, ev)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn(self.RELABEL, proc.stderr)
+
+    def test_the_runners_own_closings_still_resolve(self):
+        # The honest logs of both cases (the timeout; the outage cancelled, then not eligible: no incident matched).
+        self.closing_cause = "timeout"
+        honest = self.stage(None, self.KILLED, (self.TIMEOUT_REASON,))[:5]
+        self.resolve(*honest)
+        self.assertEqual(self.command_lines(*honest).returncode, 0)
+        honest = self.relabelled(honest=True)
+        rec = self.resolve(*honest)
+        self.assertEqual(rec["blocks"][self.order[0]], "infrastructure_invalid")
+        proc = self.command_lines(*honest)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_attempts_without_the_runner_decision_are_refused(self):
+        sched, log, store, scores, ev = self.relabelled(honest=True)
+        attempts = si.build([(store.results(), store.root)], scores)
+        first = self.blocks[self.order[0]][0]["run_id"]
+        self.assertEqual(attempts[first]["runner_decision"], fx.runner_decision("external_outage"))
+        events = d.block_events(log, sched, ev, fx.listing(log))
+        for name, value in (("missing", None), ("malformed", {"action": "stop"}), ("not a decision", "stop")):
+            with self.subTest(decision=name):
+                bad = copy.deepcopy(attempts)
+                if value is None:
+                    del bad[first]["runner_decision"]  # attempts written before A6.9
+                else:
+                    bad[first]["runner_decision"] = value
+                with self.assertRaisesRegex(s1.ContractError, "no well-formed runner_decision"):
+                    s1.resolve(sched, bad, events, outage_evidence_by_block=ev, block_log=log,
+                               deployments=fx.listing(log))
+        # A run with no attempt at all reads as a run without a capture, as analyze.py reads a missing capture: the
+        # outage the log names is then shown by no capture, and refused.
+        withheld = {k: v for k, v in attempts.items() if k != first}
+        with self.assertRaisesRegex(s1.ContractError, "which no capture of its runs shows"):
+            s1.resolve(sched, withheld, events, outage_evidence_by_block=ev, block_log=log, deployments=fx.listing(log))
+        # So is a completed block one of whose runs has no attempt (its capture withheld): the record refuses it as
+        # analyze.py refuses the same store without that capture.
+        done = self.blocks[self.order[1]][0]["run_id"]
+        message = f"block {self.order[1]}: the log completes it, but the runner closes it at {done} \\(no capture\\)"
+        withheld = {k: v for k, v in attempts.items() if k != done}
+        with self.assertRaisesRegex(s1.ContractError, message):
+            s1.resolve(sched, withheld, events, outage_evidence_by_block=ev, block_log=log, deployments=fx.listing(log))
+        shutil.rmtree(store.cap(self.blocks[self.order[1]][0]))
+        with self.assertRaisesRegex(analyze.AnalysisError, message):
+            analyze.resolve_slots(sched, os.path.join(store.root, "captures"), scores, log, ev, fx.listing(log))
+
+    def test_the_resolver_never_reads_a_stage1_schedule_without_its_log(self):
+        # The library call, as analyze.py's (B4): every check of the log (the closings among them) needs it.
+        with self.assertRaisesRegex(s1.ContractError, "resolved with its final block log"):
+            s1.resolve(self.sched, {}, {b: {"state": "completed"} for b in self.order})
 
 
 class B5DeploymentListingTests(Base):
