@@ -228,6 +228,30 @@ class OneRunRecordCheckTests(a610.Base):
                 with self.assertRaisesRegex(s1.ContractError, text):
                     si.build([(store.results(), store.root)], scores)
 
+    closing = a610.ExactClosingTests.closing
+    readers = a610.ExactClosingTests.readers
+    timeout = a610.ExactClosingTests.timeout
+    KILLED, TIMEOUT_REASON = a610.ExactClosingTests.KILLED, a610.ExactClosingTests.TIMEOUT_REASON
+
+    def test_an_invalid_recorded_runs_record_is_checked_too(self):
+        # Every recorded run's run-record.json, valid or not: here a run the timeout killed while still retrying,
+        # whose block the runner cancels with timeout (accepted by all three readers when its record is the schedule's).
+        steps = self.closing("timeout", "cancelled", "timeout")
+        self.assertEqual(self.readers(steps, self.timeout), {"analyze": None, "record": None, "merge": None})
+
+        def other_model(store, run):
+            self.timeout(store, run)
+            path = os.path.join(store.cap(run), "run-record.json")
+            with open(path) as h:
+                record = json.load(h)
+            record["model"] = "anthropic/other-model#high"
+            with open(path, "w") as h:
+                json.dump(record, h)
+        answers = self.readers(steps, other_model)
+        for reader in ("analyze", "record"):
+            with self.subTest(reader=reader):
+                self.assertRegex(answers[reader] or "", "model .* differs")
+
 
 class ReadabilityFirstTests(a610.Base):
     """F8 (the breaker's m14): verify reads the raw incident before every other check, the record's kind, schema and
