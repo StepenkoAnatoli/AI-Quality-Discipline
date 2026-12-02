@@ -107,6 +107,15 @@ fields replaced infrastructure_invalid_rate and infrastructure_rate_denominator)
     stage1_inputs.py records for every attempt, whatever the store, per-block or whole-stage (the review of
     ad9883c); a Stage 1 schedule is never resolved without its final block log, in the library call too.
 
+Amendment A6.10 (STAGE1-RECORD.md §12; GPT's review of a0915fc, round 4):
+  * every cause a capture establishes decides a block's closing exactly (closing_rule: a timeout, an unknown error,
+    a sandbox failure, an outage, a limit, an isolation failure or a blocked auth check), and a launcher stop whose
+    exit code the capture does not record is never an operator STOP (1.3);
+  * each attempt's results entry must be the one results_record.py writes for its capture (`capture_record`, which
+    stage1_inputs.py rebuilds for every store kind): an entry never says `recorded: false`, or anything else,
+    against its capture; attempts without it are refused (1.4);
+  * an unreadable outage evidence record (its raw incident too) is refused, never a not_eligible verdict (1.1).
+
 The output holds treatment results, so under STAGE0-SOLO.md §2.5 it is produced only at analysis time; task
 authors see only the control-only calibration feedback. Exit 0 when written, 2 when refused (an input breaks the
 contract; no partial record is written).
