@@ -1997,3 +1997,108 @@ The live suite has 540 tests (521 at `e0d6b6b`); it passes with no skipped test.
   - the out-of-range `created_at` is refused by `final_block_states` and `analyze.py`, and is among the gate's reasons.
 - **F7** (`repro_f7`): 2700.0 and another model are each refused by both readers.
 - **F8:** m11 is the intended behaviour (the owner's decision), and the pass breaks its reverse; m14 is caught.
+
+**A6.12 Fixes from GPT's review of 654f144 (round 5), 2026-12-02**
+
+**How they were found:** GPT reviewed `654f144` (round 5, "Verdict: changes"). It reported one blocking finding (1), one non-blocking finding (2), and a condition on one of the implementer's choices. The orchestrator confirmed finding 1 in the code. GPT judged the choices by the numbers the round-5 prompt gave them, which map to this record as follows:
+- GPT's choice 4 is A6.10's design choice 4;
+- 7, 8 and 9 are A6.11's design choices 1, 2 and 4.
+
+Each fix below has its regression tests in `live/test_stage1_a612.py` (9 tests in 6 classes); all 9 fail or error at `654f144`. Seven error there because the decision record and its writer do not exist (GPT's case can only be refused through the runner's own record); the other two fail on their own assertions. No Stage 1 run exists, so no outcome is known.
+
+**Contract and schemas:**
+- Each run's capture holds the block runner's decision record, `runner-decision.json`: `kind` (`aqd-phase-3.3-runner-decision`), `schema_version` 1, `run_id`, `exit_code`, `stop_file_present` and `decision` (finding 1).
+- The resolver's attempts carry `runner_options` in place of A6.11's `runner_decisions`: `{"recorded", "decisions"}`, or null for a run without a capture.
+- The Stage 1 record gains `attempts_source` (choice 9). A stopped attempt whose cause no run establishes reports `stop_cause` "unknown" (finding 2).
+- `CONTRACT` is now "STAGE1-RECORD.md v7", for the added field. The schema stays `aqd-phase-3.3-stage1-record-v2`, as A6.8's v6 kept it.
+
+**Finding 1 (blocking): a STOP written after a run never changes its block's closing.**
+- **The defect:** A6.11 read a store's STOP file as one the runner might have seen. `capture_decisions` gave `after_run`'s decisions both with and without it, so a STOP written after two clean runs made a STOP cut acceptable: both runs out of the counts, and the burden up by two (GPT's reproduction).
+- **The record:** `stage1_dispatch.record_decision` writes `after_run`'s decision into the run's capture, with the launcher's exit code and whether the STOP file existed when the runner decided.
+  - `after-run`, the command the workflow runs after each launcher exit, calls it.
+  - A run is decided once: an existing record is refused.
+  - A launcher that refused before creating the capture leaves no record: there is nothing to bind one to.
+  - `after_run` itself stays a pure function, so a reader recomputes it without writing anything.
+- **The check:** `stage1_dispatch.recorded_decision`, which `merge`, `analyze.py` and `stage1_inputs.py` (and through it the resolver) apply alike. A record is refused unless:
+  - it is read by the one reader (`outage_evidence.loads`: no repeated key, valid UTF-8);
+  - it has exactly its keys and kind, and names its run;
+  - its exit is an integer from 0 to 255 that the launcher leaves with this capture (`possible_exits`; a code the launcher does not name counts as "any other");
+  - its STOP flag is a boolean, and when it is true, the store holds a STOP file;
+  - its decision is, type-strictly, `after_run`'s decision for that exit, that capture and that flag.
+- **The closing** (`stage1_record.closing_check`):
+  - A run with a record allows its recorded decision alone. The evaluation with and without the STOP file is gone.
+  - When every run of a block was recorded as continuing, only `completed` is accepted. A STOP cut after them is refused: "the runner recorded `continue` for every run of the block ... a STOP written after the runner decided never changes a closing".
+  - `possible_exits` gives exit 22 alone for a capture with sandbox failures, since the launcher exits 22 on exactly that, and a record's exit is now checked against it.
+- **A capture without a record** (the job was lost before the runner decided) is ambiguous. It allows:
+  - the closings `after_run` gives on the exits that leave the capture, without a STOP file, which establish their cause;
+  - or an interruption, when the capture cannot tell why the block stopped (its decisions include continuing or a missing record), with its STOP classed unknown (finding 2).
+
+  Everything else is refused, a STOP-file-based closing included. A capture that proves a timeout, a limit, an outage or a sandbox failure allows only that closing.
+- **Tests:**
+  - `LateStopTests`, GPT's regression. A paired block's two runs finish cleanly and are recorded as continuing; then the STOP file is written and the results record's `stop_file` is true. The `completed` log is still accepted, the block resolves, and the burden stays 0. A STOP cut after the two runs, under `launcher_error` or `operator`, is refused by `analyze.py`, the Stage 1 record and `merge`, in-process and on the three command lines, which write nothing.
+  - `HonestStopTests`: a STOP present when the runner decided still stops the block, accepted, and its class established as `launcher_infrastructure`.
+  - `DecisionRecordCheckTests`: nine records that contradict their capture or are unreadable, each refused by all three readers. An exit 0 record for a sandbox failure is refused. The writer records once, writes nothing without a capture, and the `after-run` command writes the record.
+  - `MissingDecisionRecordTests`: a capture without a record that proves a timeout allows only `cancelled timeout`; a clean capture allows a STOP cut, classed unknown.
+  - A6.11's `RunnerClosingMatrixTests` now gives every case the runner's record. It covers 49 cases the launcher can leave, the launcher's own STOP on exits 20, 21 and 22 included. Every relabelling is refused: an operator's STOP, or the runner's decision with the other STOP state (GPT's case among them).
+
+**The launcher's exit code** (A6.10's part-B requirement 2, which A6.11's requirement 3 repeats):
+- **Met in part A, for every run with a capture:** the record gives the exit the runner saw, and the closing is matched to it exactly, not to the set of exits the launcher step allows.
+- **Not met:**
+  - the record is written by the runner from the launcher's exit status, not by the launcher into `run-status.json`;
+  - it is not authenticated until part B attests the capture bundle (part-B requirement 1 below);
+  - a run the launcher refused before creating its capture has no record, so its closing is read as a run without a capture (an interruption, classed unknown);
+  - a capture without a record still falls back on `possible_exits`.
+
+**Finding 2: an unestablished cause is classed unknown.**
+- **The defect:** with no capture, any interruption was accepted, and the STOP cause the log names decided the burden class. Changing `operator` to `launcher_error` moved a STOP cut from `operator` to `launcher_infrastructure`.
+- **The fix:** `closing_check` also says whether the closing's cause is established: by the runner's record, or by a capture without one whose decision, without a STOP file, is exactly that closing.
+  - **Stopped blocks:** a STOP cut accepted without that (no capture, or a capture that cannot tell) is classed unknown, whatever the log names. The resolver reports its attempts' `stop_cause` as "unknown", so `summarize` counts them under `unknown`.
+  - **Cancelled blocks:** nothing needs to change. Every cause such a closing can name without a capture is in the class `interruption` (`CAUSE_CLASS`), so the log cannot choose among classes there.
+  - **`analyze.py`** reports no class.
+  - **A consequence:** no runner decision names an operator, so an operator's STOP cut is classed unknown in part A. `STOP_CUT_CLASS` keeps the operator class for evidence that may establish one (part B).
+- **Tests:** `UnknownClassTests`, GPT's case. Block A has no capture and is stopped under `operator`, then under `launcher_error` and `isolation_failure`: each is classed unknown in the attempts and the summary, in-process and on the command line. `MissingDecisionRecordTests` covers the other way in.
+
+**Choice 9: `resolve()` is not authoritative.**
+- Its docstring says so, and its output is marked `"attempts_source": "in_process"`.
+- `stage1_record.py`'s command line marks its own output `"stores"` (a Stage 1 schedule, built from its stores) or `"attempts_file"` (any other schedule).
+- `stage1_record.official_stage1_record` accepts only `"stores"`, under this contract and schema. Nothing in the repository reads a Stage 1 record yet; every reader that will (the analysis, the report) checks it (part-B requirement 3 below).
+- **Test:** `OfficialRecordTests`.
+
+**Existing tests changed where a rule changed:**
+- the fixtures give hand-built attempts `runner_options`: a recorded decision for each run the runner decided, and none for a block an operator's STOP cut;
+- A6.8's class test and A6.9's B7 test now expect `unknown` for an operator's STOP cut. G6's test uses a `launcher_error` STOP, so that it still tests a class the runner establishes;
+- the tests that read `runner_decisions` read `runner_options`. A6.9's test of malformed attempts covers the new shape: a list, an empty list, an integer for the boolean, two recorded decisions, an extra key;
+- the contract tests expect v7;
+- A6.11's matrix and merged-store tests carry the runner's records. Without its STOP file, the merged store now refuses the record that says the runner saw one.
+
+**Corrections of earlier text (the text itself is unchanged):**
+- A6.11, the contract (line 1829) and F2 (line 1845): the attempts carry `runner_options`, not `runner_decisions`; `CONTRACT` is v7, not v6.
+- A6.11, F2's fix (line 1841): "the store's STOP file: both with and without it when the store holds one, since the STOP may have been written after the run" is withdrawn (finding 1). Only the runner's record says whether it saw a STOP file. `merge` still writes `sealed/STOP` into the merged store (line 1845), now only so that `analyze.py` can check a record that says the runner saw one.
+- A6.11, F2's tests (line 1846): every case now carries the runner's record, and every relabelling is refused, not only an operator's STOP over a proven cause.
+- A6.11, design choice 1 (line 1945; GPT's choice 7): `possible_exits` now checks a record's exit, gives 22 alone for a sandbox failure, and decides the closing only for a capture without a record.
+- A6.11, design choice 2 (line 1946; GPT's choice 8): withdrawn. GPT: "The absence of timing information is a reason to refuse an ambiguous classification, not a reason to accept whichever classification is convenient."
+- A6.11, design choice 3 (line 1947) and A6.10, design choice 4 (line 1807; GPT's choice 4):
+  - with the runner's record, a missing `run-status.json` allows exactly the recorded closing;
+  - without one, any interruption is still accepted, but classed unknown unless the capture establishes it (finding 2).
+- A6.11, design choice 4 (line 1948; GPT's choice 9): `resolve()` is now explicitly not authoritative, and only the command line's record is official (choice 9 above).
+- A6.11, part-B requirement 3 (line 1958): partly met in part A, as stated above.
+- A6.11, "Not done" (line 1962): a missing record now allows an interruption classed unknown, and only when the runner's record is missing too.
+
+**Design choices the owner's decisions do not settle (for review):**
+1. **The writer is a separate function.** `after_run` stays pure: the readers recompute it, and a reader must never write into a store. `record_decision` and the `after-run` command write the record.
+2. **No record without a capture.** A launcher that refused before creating its capture leaves nothing to bind a record to. Such a run is read as one without a capture.
+3. **An unrecorded capture's fallback.** `after_run` over the exits that leave it, never with a STOP file. An interruption it cannot explain is accepted, classed unknown, as the orchestrator directed. GPT judged accepting such interruptions reasonable, and accepting their attribution not.
+4. **An earlier run's record changes nothing.** A run that continued reads the same with or without a record, and a block closed at a run with a later capture is refused. So a missing record is only ever consequential for the last captured run.
+5. **The class is forced only for STOP cuts.** A cancelled interruption's possible causes all share the class `interruption`.
+6. **`attempts_source` and `CONTRACT` v7.** An added top-level field; the schema name is kept, as A6.8 kept it for v6.
+
+**Part-B requirements recorded here (they add to A6.9's, A6.10's and A6.11's):**
+1. **The runner's decision record is in the attested capture bundle.** The workflow calls `stage1_dispatch.py after-run` with the store's STOP file after every launcher exit. The record (`runner-decision.json`) is archived and attested with the capture, so it cannot be added, edited or removed afterwards.
+2. **The launcher's exit code from the launcher.** The launcher also records its exit code in the capture itself (A6.10's requirement 2), so a record and the launcher's own value can be compared. A run the launcher refused before creating its capture gets an authenticated record of its exit too.
+3. **Only official Stage 1 records are read.** Every reader of a Stage 1 record (the analysis, the report) refuses one that `official_stage1_record` does not accept.
+
+**Not done, or open:**
+- In part A the decision records are not authenticated. Removing the last run's record turns GPT's case into an interruption classed unknown, still accepted; part-B requirement 1 closes this. Editing a record is refused only when it contradicts its capture or the store.
+- An operator's STOP cut is classed unknown until evidence establishes it.
+
+**Tests:** `live/test_stage1_a612.py`, 9 tests in 6 classes, named by finding above. The live suite has 549 tests (540 at `654f144`); it passes with no skipped test.
