@@ -1171,12 +1171,24 @@ STAGE1_ENV_PREFIX = outage_evidence.STAGE1_ENV_PREFIX  # aqd-stage1-<block>
 
 def check_deployments(log, schedule, deployments, evidence=None):
     """A6.9 (B5, the independent review of 6932857): the archived GitHub deployment listing of the whole repository
-    (every page, as "List deployments" returns it; the shape check_dispatch takes) against the final block log.
-    Every aqd-stage1-* deployment belongs to a block of the schedule that the log shows started, or logged
-    not_started (a dispatch that died before its first run), so a dispatched block can never be left out of the log
-    (read as kept from starting by a STOP, outside the burden). Conversely each block the log shows started or
-    not_started holds exactly one deployment (single use). A not_started block's outage evidence names that
-    deployment in its dispatch record (its ID and created_at, GitHub's time). Raises BlockLogError."""
+    (every page, as "List deployments" returns it; the shape check_dispatch takes) against the final block log:
+    check_deployment_history in its final mode. Raises BlockLogError."""
+    check_deployment_history(log, schedule, deployments, evidence)
+
+
+def check_deployment_history(log, schedule, deployments, evidence=None, current=None):
+    """A6.10 (GPT round 4, 1.2): the one validator of the Stage 1 deployment history, for the gate (in progress:
+    `current` is the block it is dispatching; stage1_dispatch.check_dispatch) and for every reader of the final log
+    (final: `current` is None; check_deployments, from final_block_states). In both modes:
+      * the listing is a list of GitHub deployments, and every aqd-stage1-* deployment is to a block of the schedule;
+      * every block the log has attempted (started, closed, or logged not_started: a dispatch that died before its
+        first run) holds exactly one deployment (single use);
+      * a not_started block's outage evidence names that deployment in its dispatch record (its ID and created_at,
+        GitHub's own time).
+    Only the current and later blocks differ. Final: no aqd-stage1-* deployment to a block outside the log, so a
+    dispatched block can never be left out of it (read as kept from starting by a STOP, outside the burden). In
+    progress: `current` holds exactly one deployment (this dispatch's own), and a later block's environment may hold a
+    deployment the gate refused (when that block is due it can only be logged not_started). Raises BlockLogError."""
     if not isinstance(deployments, list) or not all(isinstance(d, dict) for d in deployments):
         raise BlockLogError("the archived deployment listing is required for a Stage 1 stage (a list of GitHub "
                             "deployments; A6.9): without it a dispatched block could be left out of the log")
@@ -1188,15 +1200,16 @@ def check_deployments(log, schedule, deployments, evidence=None):
         if not isinstance(env, str) or not env.startswith(STAGE1_ENV_PREFIX):
             continue
         block = env[len(STAGE1_ENV_PREFIX):]
-        if block not in blocks or block not in log["state"]:
+        if block not in blocks or (current is None and block not in log["state"]):
             raise BlockLogError(f"the deployment listing holds a deployment to {env}, but the block log never "
                                 "started that block nor logged it not_started (a dispatched block left out of the "
                                 "log, or an environment the schedule does not have)")
         by_block.setdefault(block, []).append(dep)
-    for block in sorted(log["state"]):
+    for block in sorted(set(log["state"]) | ({current} if current is not None else set())):
         if len(by_block.get(block, [])) != 1:
-            raise BlockLogError(f"block {block} is in the block log, but its environment holds "
-                                f"{len(by_block.get(block, []))} deployments in the listing (exactly one: single use)")
+            where = "is being dispatched" if block == current and block not in log["state"] else "is in the block log"
+            raise BlockLogError(f"block {block} {where}, but its environment holds {len(by_block.get(block, []))} "
+                                "deployments in the listing (exactly one: single use)")
     for block, (state, _) in sorted(log["state"].items()):
         record = (evidence or {}).get(block) if isinstance(evidence, dict) else None
         dispatch = record.get("dispatch") if isinstance(record, dict) else None

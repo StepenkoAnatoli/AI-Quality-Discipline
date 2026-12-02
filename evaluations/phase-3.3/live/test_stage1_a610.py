@@ -428,6 +428,70 @@ class ExactClosingTests(Base):
         self.assert_accepted(self.readers(steps, lambda store, run: None))
 
 
+class DeploymentHistoryTests(Base):
+    """1.2 (GPT round 4): the gate checked single use for the block it dispatches and for blocks logged not_started,
+    but not for blocks that had started, and never bound an earlier outage dispatch record to its listed deployment,
+    so it accepted histories every final reader refuses. One validator now serves both
+    (schedule.check_deployment_history): in progress at the gate, final in final_block_states; only the current and
+    later blocks differ (GPT's test gaps 2 and 3)."""
+
+    def gate(self, block, steps, deployments, evidence=None):
+        approval = td.filled(d.build_approval(self.sched, td.pins(), td.fake_delivery()))
+        log0 = td.write_log(self.path(f"log0-{len(os.listdir(self.tmp))}"), self.sched, [])
+        log_now = self.write(steps)
+        return d.check_dispatch(block, approval, self.sched, log0, log_now, deployments, outage_evidence=evidence)
+
+    def test_a_duplicate_deployment_of_an_earlier_completed_block_refuses_the_next_dispatch(self):
+        first, second = self.order[:2]
+        steps = td.ran(first)
+        log = self.log(steps)
+        honest = fx.listing(log, [fx.deployment("aqd-stage1-" + second, 50)])
+        self.assertEqual(self.gate(second, steps, honest), [])
+        twice = honest + [fx.deployment("aqd-stage1-" + first, 51)]
+        reasons = self.gate(second, steps, twice)
+        self.assertTrue(any(f"block {first} is in the block log, but its environment holds 2 deployments" in r
+                            for r in reasons), reasons)
+        # The final readers refuse the same history, on the finished log.
+        final = self.log([s for x in self.order for s in td.ran(x)])
+        with self.assertRaisesRegex(schedule.BlockLogError, f"block {first} is in the block log, but its environment "
+                                                            "holds 2 deployments"):
+            schedule.final_block_states(final, self.sched, None, fx.listing(final, [twice[-1]]))
+        # An earlier started block with no deployment at all is refused too.
+        self.assertTrue(any("holds 0 deployments" in r for r in self.gate(second, steps, honest[1:])))
+
+    def test_an_earlier_dispatch_record_that_is_not_its_listed_deployment_refuses_the_next_dispatch(self):
+        first, second = self.order[:2]
+        steps = td.skipped(first)
+        log = self.log(steps)
+        ev = {first: fx.no_incident(log, first)}
+        listing = fx.listing(log, [fx.deployment("aqd-stage1-" + second, 50)])
+        self.assertEqual(self.gate(second, steps, listing, ev), [])
+        for name, change in (("another ID", {"id": 77}), ("another created_at", {"created_at": "2026-12-01T11:11:11Z"})):
+            with self.subTest(listing=name):
+                bad = [dict(dep, **change) if dep["environment"] == "aqd-stage1-" + first else dep for dep in listing]
+                reasons = self.gate(second, steps, bad, ev)
+                self.assertTrue(any(f"block {first}'s outage evidence names a dispatch that is not its deployment in "
+                                    "the listing" in r for r in reasons), reasons)
+
+    def test_only_the_current_and_later_blocks_differ_between_the_modes(self):
+        first, second, third = self.order[:3]
+        steps = td.ran(first)
+        log = self.log(steps)
+        # A later block's environment may hold a deployment the gate refused: tolerated while the stage runs...
+        later = fx.listing(log, [fx.deployment("aqd-stage1-" + second, 50), fx.deployment("aqd-stage1-" + third, 60)])
+        self.assertEqual(self.gate(second, steps, later), [])
+        schedule.check_deployment_history(log, self.sched, later, current=second)
+        # ...and refused by the final readers while the log never started that block.
+        with self.assertRaisesRegex(schedule.BlockLogError, f"aqd-stage1-({second}|{third}), but the block log never "
+                                                            "started"):
+            schedule.check_deployment_history(log, self.sched, later)
+        # The block being dispatched holds exactly its own deployment.
+        with self.assertRaisesRegex(schedule.BlockLogError, f"block {second} is being dispatched, but its environment "
+                                                            "holds 2 deployments"):
+            schedule.check_deployment_history(log, self.sched, later + [fx.deployment("aqd-stage1-" + second, 51)],
+                                              current=second)
+
+
 def ts_blocks(sched):
     out = {}
     for r in sorted(sched["runs"], key=lambda r: r["order"]):

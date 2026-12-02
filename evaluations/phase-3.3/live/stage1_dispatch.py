@@ -356,7 +356,10 @@ def check_dispatch(block, approval, sched, log_at_approval, log_now, deployments
       * a STOP in force; a block the log already names (replay); another block still open (concurrent dispatch:
         refused by the order rule, since an open block is always the first one not yet closed);
       * a replacement block whose original the log has not `replaced`;
-      * this environment with other than exactly one deployment (check_single_use.check_stage1: replay, re-dispatch);
+      * A6.10 (GPT round 4, 1.2), the deployment history (schedule.check_deployment_history, in progress): this
+        environment with other than exactly one deployment (replay, re-dispatch); a block the log has attempted
+        (started, closed or not_started) whose environment does not hold exactly one deployment; an earlier
+        not_started block whose outage dispatch record does not name its listed deployment;
       * a deployment to an aqd-stage1-* environment the approval does not name (which also refuses an approval that
         binds this block to another environment: this job's own deployment is then unnamed);
       * a block whose predecessors in the sealed order (schedule.stage1_block_sequence) are not all closed in the
@@ -420,15 +423,17 @@ def check_dispatch(block, approval, sched, log_at_approval, log_now, deployments
             or len(deployments) >= MAX_DEPLOYMENTS:
         return reasons + ["the deployments listing is missing, of an unexpected shape, or full (no paging)"]
     stage = [d for d in deployments if str(d.get("environment", "")).startswith(check_single_use.STAGE1_PREFIX)]
-    reasons.extend(check_single_use.check_stage1([d for d in stage if d.get("environment") == env], block))
     known = {b["environment"] for b in blocks.values() if isinstance(b, dict)}
     if {d.get("environment") for d in stage} - known:
         reasons.append("a deployment exists for a Stage 1 environment the approval does not name")
-    for name, (state, _) in sorted(log["state"].items()):
-        if state == "not_started" and check_single_use.check_stage1(
-                [d for d in stage if d.get("environment") == check_single_use.STAGE1_PREFIX + name], name):
-            reasons.append(f"block {name} is logged not_started, but its environment does not hold exactly one "
-                           "deployment (the refused dispatch it records)")
+    try:
+        # A6.10 (GPT round 4, 1.2): the one deployment-history validator, in progress: this block's environment holds
+        # exactly this dispatch's deployment; every block the log has attempted (started, closed or not_started) holds
+        # exactly one; and every earlier not_started block's outage dispatch record names its listed deployment. The
+        # final readers apply the same validator in its final mode (schedule.check_deployments).
+        schedule.check_deployment_history(log, sched, stage, outage_evidence, current=block)
+    except schedule.BlockLogError as exc:
+        reasons.append(f"deployment history: {exc}")
     if block_schedule is not None:
         reasons.extend(check_block_schedule(block_schedule, block, approval))
     return reasons

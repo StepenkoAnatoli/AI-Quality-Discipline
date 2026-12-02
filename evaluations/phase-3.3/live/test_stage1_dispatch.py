@@ -1171,7 +1171,12 @@ class DispatchGateTests(Base):
         # with its outage evidence record (here no incident matched), never without it.
         ev = {self.first: a6_fixtures.no_incident(schedule.parse_block_log(log), self.first)}
         self.assertTrue(any("evidence missing" in r for r in self.gate(self.second, log, both)))
-        self.assertEqual(self.gate(self.second, log, both, evidence=ev), [])
+        # A6.10 (1.2): the gate binds the not_started block's dispatch record to its listed deployment (its ID and
+        # created_at), as the final readers do; the listing the log implies, and this dispatch's own deployment.
+        self.assertTrue(any("not its deployment in the listing" in r for r in self.gate(self.second, log, both,
+                                                                                         evidence=ev)))
+        listing = a6_fixtures.listing(schedule.parse_block_log(log), [deployment(self.env(self.second), 99)])
+        self.assertEqual(self.gate(self.second, log, listing, evidence=ev), [])
 
     def test_a_stop_in_the_committed_log_holds_every_later_dispatch(self):
         steps = [("started", self.first, None, None), ("stop", None, "sandbox_failure", None),
@@ -1550,9 +1555,10 @@ class ReviewOf835fc62Tests(Base):
         reasons = d.check_dispatch(b + "-R", approval, sched, self.log0, log, self.deps(*originals, b + "-R"),
                                    outage_evidence=ev)
         self.assertTrue(any("earlier in the sealed schedule order" in r for r in reasons))
-        self.assertEqual(d.check_dispatch(a + "-R", approval, sched, self.log0, log, self.deps(*self.order, a + "-R"),
-                                          outage_evidence=ev),
-                         [])  # a and b are logged not_started: their refused dispatches' deployments are the evidence
+        # a and b are logged not_started: their refused dispatches' deployments are the evidence, named by their
+        # dispatch records (A6.10, 1.2: the gate binds them as the final readers do).
+        listing = a6_fixtures.listing(parsed, [deployment("aqd-stage1-" + a + "-R", 999)])
+        self.assertEqual(d.check_dispatch(a + "-R", approval, sched, self.log0, log, listing, outage_evidence=ev), [])
         deps = self.deps(*self.order, a + "-R")
         partial = write_log(self.path("p"), sched, steps[:2])  # most originals not closed yet
         self.assertTrue(d.check_dispatch(a + "-R", approval, sched, self.log0, partial, deps, outage_evidence=ev))
@@ -1653,8 +1659,8 @@ class GptRound1Of02c8ac8Tests(PerBlockStoreBase):
         b1, b2, b3 = self.order[:3]
         fake = write_log(self.path("f1"), self.plain, skipped(b1, "operator_cancel"))
         reasons = d.check_dispatch(b2, self.approval, self.plain, self.log0, fake, self.deps(b2))
-        self.assertIn(f"block {b1} is logged not_started, but its environment does not hold exactly one deployment "
-                      "(the refused dispatch it records)", reasons)
+        self.assertIn(f"deployment history: block {b1} is in the block log, but its environment holds 0 deployments "
+                      "in the listing (exactly one: single use)", reasons)  # A6.10 (1.2): the one validator
         fake2 = write_log(self.path("f2"), self.plain, skipped(b1, "operator_cancel") + skipped(b2, "operator_cancel"))
         self.assertTrue(d.check_dispatch(b3, self.approval, self.plain, self.log0, fake2, self.deps(b1, b3)))
         self.assertTrue(d.check_dispatch(b3, self.approval, self.plain, self.log0, fake2,
