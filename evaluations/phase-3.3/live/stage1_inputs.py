@@ -123,6 +123,16 @@ def review_entry(score):
     return out
 
 
+def capture_record(cap, run, packed):
+    """A6.10 (GPT round 4, 1.4): the results entry results_record.py writes for this capture
+    (results_record.record_run, with the store's evidence-manifest findings, `packed`, as results_record.build reads
+    them). A results entry must equal it, whatever it says about itself: `recorded` is decided by the capture."""
+    try:
+        return results_record.record_run(cap, run.get("run_id"), run.get("task"), run.get("group"), packed)
+    except (OSError, ValueError) as exc:
+        raise ContractError(f"{run.get('run_id')}: its capture cannot be read as results_record.py reads it: {exc}")
+
+
 def check_against_store(run_id, res, store):
     """A recorded entry must keep its mode's invariants (stage1_record.mode_contradiction) and say what the store's
     own run-status.json says, read through run_status.scope_outcome: valid, invalid_reasons, validity_mode and
@@ -167,6 +177,9 @@ def _dispatch_info(results, store, path, final_log=None, final_schedule=None):
     runs = sealed.get("runs") if isinstance(sealed, dict) else None
     if not isinstance(runs, list) or not all(isinstance(r, dict) for r in runs):
         raise ContractError(f"{store}: the sealed schedule has no runs")
+    if results["stop_file"] != os.path.exists(os.path.join(store, "sealed", "STOP")):
+        # A6.10 (GPT round 4, 1.4): the record says what the store holds, as results_record.build reads it.
+        raise ContractError(f"{path}: stop_file is not what the store holds (STORE/sealed/STOP)")
     dispatch = {"schedule_sha256": results["schedule_sha256"], "bundle_sha256": results["bundle_sha256"],
                 "runner_image": image, "stop_file": results["stop_file"]}
     if sealed.get("kind") == schedule.STAGE1_BLOCK_KIND:
@@ -209,6 +222,10 @@ def build(dispatches, scores_dir, final_log=None, final_schedule=None):
     for path, store in dispatches:
         results = _load(path, "results record")
         dispatch, sealed = _dispatch_info(results, store, path, final_log, final_schedule)
+        try:
+            packed = results_record.packed_placeholders(store, list(sealed))
+        except (OSError, ValueError) as exc:
+            raise ContractError(f"{store}: the evidence manifest cannot be read as results_record.py reads it: {exc}")
         entries = results.get("runs")
         if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
             raise ContractError(f"{path}: runs is not a list of objects")
@@ -231,6 +248,14 @@ def build(dispatches, scores_dir, final_log=None, final_schedule=None):
                 check_against_store(run_id, res, store)
             stage1_record.check_timeout(run_id, res)
             cap = os.path.join(store, "captures", run_id)
+            rebuilt = capture_record(cap, run, packed.get(run_id))
+            if rebuilt != res:
+                # A6.10 (GPT round 4, 1.4): every store kind, unconditionally: an entry that says `recorded: false`
+                # beside a recorded capture (or differs in any other field) would move a run out of the counts.
+                differ = sorted(k for k in set(rebuilt) | set(res) if rebuilt.get(k, "?") != res.get(k, "?"))
+                raise ContractError(f"{run_id}: the results entry is not what its capture gives, as results_record.py "
+                                    f"reads it ({', '.join(differ[:5])} differ): a results entry never contradicts its "
+                                    "capture")
             score = None
             hidden_path = os.path.join(cap, "hidden-score.json")
             if os.path.exists(hidden_path):
@@ -265,7 +290,10 @@ def build(dispatches, scores_dir, final_log=None, final_schedule=None):
                                 "dispatch": dispatch, "capture": outage_evidence.capture_facts(cap),
                                 # A6.9 (B3b): for every store, per-block or whole-stage; the resolver checks each
                                 # block's closing entry against these (stage1_record.closing_rule).
-                                "runner_decision": stage1_dispatch.capture_decision(cap, run)}
+                                "runner_decision": stage1_dispatch.capture_decision(cap, run),
+                                # A6.10 (1.4): the entry rebuilt from the capture, which the resolver requires and
+                                # compares with `results`.
+                                "capture_record": rebuilt}
     for name in sorted(os.listdir(scores_dir)):
         if name not in blind_ids and os.path.exists(os.path.join(scores_dir, name, "score.json")):
             raise ContractError(f"score directory {name} is not a scheduled blind id of these dispatches")

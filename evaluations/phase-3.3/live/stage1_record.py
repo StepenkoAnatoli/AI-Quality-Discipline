@@ -692,6 +692,20 @@ def _runner_decision(attempts, run):
                         "the block runner's decision recomputed from the run's capture, A6.9)")
 
 
+def _check_capture_records(attempts):
+    """A6.10 (GPT round 4, 1.4): each attempt's results entry must be the one results_record.py writes for its capture
+    (the attempt's `capture_record`, which stage1_inputs.py rebuilds from the capture, for every store kind), so an
+    entry can never say `recorded: false` (or anything else) against its capture. Attempts without it did not come
+    through that check, and are refused, as attempts without a runner decision are."""
+    for run_id, entry in sorted(attempts.items()):
+        if not isinstance(entry, dict) or "capture_record" not in entry:
+            raise ContractError(f"{run_id}: the attempt has no capture_record (stage1_inputs.py rebuilds the results "
+                                "entry from the run's capture, A6.10)")
+        if entry["capture_record"] != entry.get("results"):
+            raise ContractError(f"{run_id}: the results entry is not what its capture gives (capture_record): a "
+                                "results entry never contradicts its capture (A6.10)")
+
+
 def _check_closings(block_log, schedule, attempts):
     """A6.9 (B3b, the review of ad9883c): each closed block's closing entry in the log must be the block runner's
     decision recomputed from its runs' captures (closing_rule, on the decisions stage1_inputs.py recorded), for every
@@ -734,6 +748,7 @@ def resolve(schedule, attempts, block_events, sandbox_reviews=None, outage_evide
         # (A6.8) and their evidence are read first, before any block is resolved.
         raise ContractError("the block events are not the block log's (stage1_dispatch.py block-events)")
     if block_log is not None:
+        _check_capture_records(attempts)  # A6.10 (1.4): no results entry contradicts its capture
         _check_closings(block_log, schedule, attempts)  # A6.9 (B3b): every store, per-block or whole-stage
     block_out, attempt_out = {}, {}
     for block, members in blocks.items():

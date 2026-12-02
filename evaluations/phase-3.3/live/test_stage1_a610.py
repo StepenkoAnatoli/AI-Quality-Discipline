@@ -18,9 +18,11 @@ import analyze  # noqa: E402
 import outage_evidence as oe  # noqa: E402
 import schedule  # noqa: E402
 import stage1_dispatch as d  # noqa: E402
+import stage1_inputs as si  # noqa: E402
 import stage1_record as s1  # noqa: E402
 import test_stage1_a69 as a69  # noqa: E402  (its fixtures; its tests are not re-run from here)
 import test_stage1_dispatch as td  # noqa: E402
+import test_stage1_schedule as ts  # noqa: E402
 
 
 class Base(a69.Base):
@@ -221,6 +223,104 @@ class UnreadableEvidenceRefusesTests(td.PerBlockStoreBase):
                     with self.subTest(where=where, kind=kind, command=name):
                         self.assertEqual(code, refused[name], output[-300:])
                         self.assertRegex(output, "unreadable")
+
+
+# A6.10 (1.4): decision-bearing fields of a recorded results entry, each flipped from what the capture gives.
+FLIPS = {"recorded": False, "invoked": True, "loaded": True, "arm_matches": False, "timed_out": True,
+         "model_ok": False, "placeholders_not_empty": [".env"], "unexpected_file_count": 3, "run_record_present": False,
+         "total_tokens": 1, "duration_seconds": 1.5}
+
+
+def edited(results_path, run_id, **change):
+    """A copy of a results record with one run's entry changed. Returns its path."""
+    with open(results_path, encoding="utf-8") as h:
+        record = json.load(h)
+    entry = next(e for e in record["runs"] if e["run_id"] == run_id)
+    entry.update(change)
+    path = results_path[:-5] + "-edited-" + "-".join(sorted(change)) + ".json"
+    with open(path, "w", encoding="utf-8") as h:
+        json.dump(record, h)
+    return path
+
+
+class ResultsEntryIsItsCaptureTests(Base):
+    """1.4 (GPT round 4, the most serious): stage1_inputs.py checked a results entry against its capture only when the
+    entry said `recorded: true`, so changing an honest entry to `recorded: false` made the resolver class a genuine,
+    recorded run infrastructure (no_record) and set its whole block aside, while analyze.py, reading the capture, could
+    count it. Now every entry, of every store kind, must equal the one results_record.py writes for its capture, and
+    the resolver refuses attempts that did not come through that check (GPT's test gap 5)."""
+
+    def whole_stage(self):
+        steps = [s for b in self.order for s in td.ran(b)]
+        log = self.log(steps)
+        scores = self.path(f"scores-{len(os.listdir(self.tmp))}")
+        os.makedirs(scores)
+        store = ts.Stage1Store(self.tmp, f"store-{len(os.listdir(self.tmp))}", self.sched, scores)
+        return log, store, scores
+
+    def test_an_honest_entry_changed_to_unrecorded_is_refused_before_resolution(self):
+        log, store, scores = self.whole_stage()
+        honest = si.build([(store.results(), store.root)], scores)
+        rec = s1.resolve(self.sched, honest, d.block_events(log, self.sched, {}, fx.listing(log)), block_log=log,
+                         deployments=fx.listing(log))
+        self.assertEqual(rec["summary"]["infrastructure_invalid_attempts"], 0)
+        run = self.blocks[self.paired[0]][0]["run_id"]
+        self.assertIs(honest[run]["results"]["recorded"], True)
+        for field, value in FLIPS.items():
+            if honest[run]["results"].get(field) == value:
+                value = not value  # a boolean the capture already gives: its opposite
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(s1.ContractError, "is not what its capture gives"):
+                    si.build([(edited(store.results(), run, **{field: value}), store.root)], scores)
+        for field, value in (("valid", False), ("invalid_reasons", ["model did not match"])):
+            with self.subTest(field=field):  # refused as before, by the check against run-status.json
+                with self.assertRaises(s1.ContractError):
+                    si.build([(edited(store.results(), run, **{field: value}), store.root)], scores)
+        # The command line refuses it too, and writes nothing.
+        out = self.path("attempts.json")
+        proc = a69.Base.cli(self, "-I", si.__file__, "--dispatch", edited(store.results(), run, recorded=False),
+                            store.root, "--scores", scores, "--out", out)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("is not what its capture gives", proc.stderr)
+        self.assertFalse(os.path.exists(out))
+
+    def test_the_stop_file_is_what_the_store_holds(self):
+        log, store, scores = self.whole_stage()
+        with open(store.results(), encoding="utf-8") as h:
+            record = json.load(h)
+        record["stop_file"] = True  # the store has no sealed/STOP
+        path = self.path("stop.json")
+        with open(path, "w", encoding="utf-8") as h:
+            json.dump(record, h)
+        with self.assertRaisesRegex(s1.ContractError, "stop_file is not what the store holds"):
+            si.build([(path, store.root)], scores)
+
+    def test_the_resolver_refuses_attempts_that_did_not_come_through_the_check(self):
+        log, store, scores = self.whole_stage()
+        attempts = si.build([(store.results(), store.root)], scores)
+        run = self.blocks[self.paired[0]][0]["run_id"]
+        events = d.block_events(log, self.sched, {}, fx.listing(log))
+        for name, change in (("no capture_record", lambda a: a[run].pop("capture_record")),
+                             ("an entry changed after the check", lambda a: a[run]["results"].update(recorded=False))):
+            with self.subTest(case=name):
+                bad = copy.deepcopy(attempts)
+                change(bad)
+                with self.assertRaisesRegex(s1.ContractError, "capture_record|is not what its capture gives"):
+                    s1.resolve(self.sched, bad, events, block_log=log, deployments=fx.listing(log))
+
+
+class PerBlockResultsEntryTests(td.PerBlockStoreBase):
+    """1.4 on a per-block store: the same rule, whatever the store kind."""
+
+    def test_an_entry_changed_to_unrecorded_is_refused(self):
+        block = next(b for b in self.stores if b != self.paired)
+        store = self.stores[block]
+        run = next(r["run_id"] for r in self.sched["runs"] if r["block"] == block)
+        dispatches = [(s.results() if s is not store else edited(s.results(), run, recorded=False), s.root)
+                      for s in self.stores.values()]
+        with self.assertRaisesRegex(s1.ContractError, "is not what its capture gives"):
+            si.build(dispatches, self.scores, self.log_bytes, self.sched)
+        self.attempts()  # the honest stores pass
 
 
 def ts_blocks(sched):

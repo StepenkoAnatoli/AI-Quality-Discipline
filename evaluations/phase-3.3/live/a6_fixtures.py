@@ -7,6 +7,7 @@ verifier that accepts exactly one synthetic attestation bundle, ATTESTATION_BUND
 default; any other bundle stays unverified. No production module imports this file and no command line reaches it
 (each command runs in its own process, without it), so outside the tests every attestation is unverified and nothing
 is eligible before part B. test_stage1_a69.G2ProvenanceTests pins this."""
+import copy
 import hashlib
 import json
 import os
@@ -96,7 +97,12 @@ def with_runner_decisions(attempts, log, sched):
     """The attempts (stage1_record.resolve's input) with the runner decision stage1_inputs.py records from captures
     that agree with the log's closing entries (A6.9, B3b): every run of a completed or STOP-cut block continued; a
     cancelled block's first run decided its cause, and its later runs never started. An attempt that already carries
-    a decision keeps it. Tests of the closing rule itself build real captures instead."""
+    a decision keeps it. Tests of the closing rule itself build real captures instead. A6.10 (1.4): each attempt also
+    gets the capture_record stage1_inputs.py rebuilds from a capture that agrees with its results entry (a copy of
+    it), unless it has one."""
+    for entry in attempts.values():
+        if isinstance(entry, dict) and "capture_record" not in entry:
+            entry["capture_record"] = copy.deepcopy(entry.get("results"))
     for block, (state, cause) in log["state"].items():
         runs = sorted((r for r in sched["runs"] if r["block"] == block), key=lambda r: r["order"])
         for i, run in enumerate(runs):
