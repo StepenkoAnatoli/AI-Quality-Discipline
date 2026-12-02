@@ -276,6 +276,26 @@ class DecisionRecordCheckTests(Stage):
                     with self.subTest(reader=reader):
                         self.assertRegex(answer or "", why)
 
+    def test_a_sandbox_failure_is_recorded_with_the_launchers_exit_22(self):
+        # The launcher exits 22, never 0 or 1, when the Bash sandbox could not start: an exit 0 record for that capture
+        # is refused even though after_run gives the same decision on it.
+        first = self.runs[0]
+        for store in self.each():
+            store.native(first)
+            with open(os.path.join(store.cap(first), "export-checks.json"), "w") as h:
+                json.dump({"group": first["group"], "sandbox_failures": 1, "tool_counts": {}}, h)
+        self.assertEqual(d.possible_exits(self.whole.cap(first)), (22,))
+        self.stop_file()  # the launcher's own STOP on exit 22
+        decision = self.decide(first, 22, True)
+        self.assertEqual(decision["block_cause"], "sandbox_failure")
+        steps = self.steps(decision)
+        self.assertEqual(self.readers(steps), {"analyze": None, "record": None, "merge": None})
+        self.write_record(first, json.dumps({"kind": d.DECISION_KIND, "schema_version": 1, "run_id": first["run_id"],
+                                             "exit_code": 0, "stop_file_present": False, "decision": decision}))
+        for reader, answer in self.readers(steps).items():
+            with self.subTest(reader=reader):
+                self.assertRegex(answer or "", "names exit 0")
+
     def test_the_writer_records_once_and_only_where_a_capture_exists(self):
         run = self.runs[0]
         with open(os.path.join(self.whole.cap(run), d.DECISION_RECORD)) as h:
