@@ -244,5 +244,51 @@ class ReadabilityFirstTests(a610.Base):
                     oe.verify(record, b, attempt)
 
 
+class EnvironmentCaseTests(a610.Base):
+    """The breaker's note (a): GitHub environment names are case-insensitive, but the deployment validator matched
+    `aqd-stage1-` exactly, so a stray AQD-Stage1-B03 deployment was ignored. It now counts for B03's environment."""
+
+    def test_a_deployment_in_another_letter_case_is_the_same_environment(self):
+        first, second = self.order[:2]
+        steps = [s for x in self.order for s in td.ran(x)]
+        log = self.log(steps)
+        honest = fx.listing(log)
+        schedule.check_deployments(log, self.sched, honest)
+        for env in ("AQD-Stage1-" + first, "aqd-stage1-" + first.lower(), "AQD-STAGE1-" + first.upper()):
+            with self.subTest(environment=env):
+                with self.assertRaisesRegex(schedule.BlockLogError, f"block {first} is in the block log, but its "
+                                                                    "environment holds 2 deployments"):
+                    schedule.check_deployments(log, self.sched, honest + [fx.deployment(env, 900)])
+        with self.assertRaisesRegex(schedule.BlockLogError, "AQD-STAGE1-B99, but the block log never started"):
+            schedule.check_deployments(log, self.sched, honest + [fx.deployment("AQD-STAGE1-B99", 901)])
+        # The gate too, in progress.
+        early = td.ran(first)
+        listing = fx.listing(self.log(early), [fx.deployment("aqd-stage1-" + second, 50),
+                                                fx.deployment("Aqd-Stage1-" + first, 51)])
+        reasons = a610.DeploymentHistoryTests.gate(self, second, early, listing)
+        self.assertTrue(any(f"block {first} is in the block log, but its environment holds 2" in r for r in reasons),
+                        reasons)
+
+
+class NonObjectEvidenceTests(td.PerBlockStoreBase):
+    """The breaker's note (b): analyze.py refused an outage evidence file that is not a JSON object, the other readers
+    read it as no evidence. Every reader of the {block: record} file now refuses it (outage_evidence.load_by_block)."""
+
+    files = a610.UnreadableEvidenceRefusesTests.files
+    command_lines = a610.UnreadableEvidenceRefusesTests.command_lines
+    merged = a610.UnreadableEvidenceRefusesTests.merged
+
+    def test_every_reader_refuses_a_non_object_evidence_file(self):
+        refused = {"block-events": 1, "merge": 1, "stage1_record.py": 2, "analyze.py": 3}
+        for text in ("[]", "1", '"x"', "null"):
+            p = self.files(text)
+            p["single"] = p["ev"]
+            answers = self.command_lines(p)
+            for command, code in refused.items():
+                with self.subTest(text=text, command=command):
+                    self.assertEqual(answers[command][0], code, answers[command][1][-300:])
+                    self.assertIn("not a JSON object", answers[command][1])
+
+
 if __name__ == "__main__":
     unittest.main()

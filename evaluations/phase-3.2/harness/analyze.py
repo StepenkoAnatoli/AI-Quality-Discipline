@@ -176,7 +176,7 @@ def _load_evidence(path):
     """The outage evidence ({block: record}) through its one reader (outage_evidence.load; A6.9, B6): a repeated
     key, an over-long integer or nesting too deep is refused, never read the last-wins way."""
     try:
-        data = outage_evidence_py.load(path)
+        data = outage_evidence_py.load_by_block(path)  # A6.11: the {block: record} file, as every reader reads it
     except (OSError, ValueError) as exc:
         raise AnalysisError(f"{path}: unreadable outage evidence ({exc})")
     if not isinstance(data, dict):

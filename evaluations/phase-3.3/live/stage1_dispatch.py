@@ -422,9 +422,11 @@ def check_dispatch(block, approval, sched, log_at_approval, log_now, deployments
     if not isinstance(deployments, list) or not all(isinstance(d, dict) for d in deployments) \
             or len(deployments) >= MAX_DEPLOYMENTS:
         return reasons + ["the deployments listing is missing, of an unexpected shape, or full (no paging)"]
-    stage = [d for d in deployments if str(d.get("environment", "")).startswith(check_single_use.STAGE1_PREFIX)]
-    known = {b["environment"] for b in blocks.values() if isinstance(b, dict)}
-    if {d.get("environment") for d in stage} - known:
+    # A6.11 (breaker 5, note a): GitHub environment names are case-insensitive, so AQD-Stage1-B03 is aqd-stage1-B03.
+    stage = [d for d in deployments
+             if str(d.get("environment", "")).lower().startswith(check_single_use.STAGE1_PREFIX.lower())]
+    known = {str(b["environment"]).lower() for b in blocks.values() if isinstance(b, dict)}
+    if {str(d.get("environment")).lower() for d in stage} - known:
         reasons.append("a deployment exists for a Stage 1 environment the approval does not name")
     try:
         # A6.10 (GPT round 4, 1.2): the one deployment-history validator, in progress: this block's environment holds
@@ -709,7 +711,7 @@ def _load_evidence(path):
     """The outage evidence file ({block: record}), read by the one reader that refuses a repeated key, an over-long
     integer or nesting too deep (outage_evidence.load; A6.9, B6), never the last-wins way."""
     try:
-        return outage_evidence.load(path)
+        return outage_evidence.load_by_block(path)  # A6.11: a non-object is refused, as every reader refuses it
     except OSError:
         raise DispatchError("the outage evidence is unreadable") from None
     except outage_evidence.EvidenceError as exc:  # the one reader's refusal, which says why it is unreadable

@@ -965,7 +965,7 @@ def main(argv=None):
             with open(path, encoding="utf-8") as h:
                 loaded.append(json.load(h))
         # A6.9 (B6): the outage evidence through its one reader (a repeated key is refused, never read last-wins).
-        loaded.append(None if args.outage_evidence is None else outage_evidence.load(args.outage_evidence))
+        loaded.append(None if args.outage_evidence is None else outage_evidence.load_by_block(args.outage_evidence))
         log = None if args.block_log is None else schedule_py.load_block_log(args.block_log)
         if args.block_log is not None and log is None:
             raise ContractError("no block log at --block-log")

@@ -1194,12 +1194,15 @@ def check_deployment_history(log, schedule, deployments, evidence=None, current=
                             "deployments; A6.9): without it a dispatched block could be left out of the log")
     full = schedule.get("stage1_schedule") if schedule.get("kind") == STAGE1_BLOCK_KIND else schedule
     blocks = {r["block"] for r in full["runs"]}
+    # A6.11 (breaker 5, note a): GitHub environment names are case-insensitive, so AQD-Stage1-b03 is aqd-stage1-B03's
+    # environment: a deployment to it counts for B03 (a second one refuses single use), never as a stranger's.
+    by_name = {b.lower(): b for b in blocks}
     by_block = {}
     for dep in deployments:
         env = dep.get("environment")
-        if not isinstance(env, str) or not env.startswith(STAGE1_ENV_PREFIX):
+        if not isinstance(env, str) or not env.lower().startswith(STAGE1_ENV_PREFIX.lower()):
             continue
-        block = env[len(STAGE1_ENV_PREFIX):]
+        block = by_name.get(env[len(STAGE1_ENV_PREFIX):].lower(), env[len(STAGE1_ENV_PREFIX):])
         if block not in blocks or (current is None and block not in log["state"]):
             raise BlockLogError(f"the deployment listing holds a deployment to {env}, but the block log never "
                                 "started that block nor logged it not_started (a dispatched block left out of the "

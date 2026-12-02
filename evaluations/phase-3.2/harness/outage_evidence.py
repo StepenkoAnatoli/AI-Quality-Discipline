@@ -429,6 +429,16 @@ def loads(data, what="the outage evidence"):
     return value
 
 
+def load_by_block(path):
+    """A6.11 (breaker 5, note b): the {block: record} outage evidence file of the gate, block-events, merge, the
+    resolver and analyze.py, read by the one reader (load); a file that is not a JSON object is unreadable, refused by
+    every one of them alike (never read as no evidence)."""
+    data = load(path)
+    if not isinstance(data, dict):
+        raise EvidenceUnreadable("the outage evidence is unreadable: not a JSON object {block: record}")
+    return data
+
+
 def load(path, what="the outage evidence"):
     """loads() of a file's bytes. OSError (no such file) propagates."""
     with open(path, "rb") as handle:
