@@ -228,5 +228,21 @@ class OneRunRecordCheckTests(a610.Base):
                     si.build([(store.results(), store.root)], scores)
 
 
+class ReadabilityFirstTests(a610.Base):
+    """F8 (the breaker's m14): verify reads the raw incident before every other check, the record's kind, schema and
+    block included, so an unreadable incident beside any of them is refused, never one more not_eligible reason."""
+
+    def test_an_unreadable_incident_is_refused_before_the_kind_the_schema_and_the_block(self):
+        b = self.order[0]
+        attempt = fx.attempt()
+        for name, change in (("kind", {"kind": "aqd-phase-3.3-stage1-record"}), ("schema", {"schema_version": 2}),
+                             ("block", {"block": self.order[1]}), ("keys", {"note": "x"})):
+            with self.subTest(wrong=name):
+                record = dict(fx.evidence(b), **change)
+                record["incident"]["raw_json"] = '{"incident": {"id": "one", "id": "two"}}'
+                with self.assertRaises(oe.EvidenceUnreadable):
+                    oe.verify(record, b, attempt)
+
+
 if __name__ == "__main__":
     unittest.main()
