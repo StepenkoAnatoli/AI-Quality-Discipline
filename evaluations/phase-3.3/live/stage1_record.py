@@ -635,25 +635,40 @@ def _check_claims(block_log, schedule, evidence, attempts):
 PROVEN_CAUSES = (schedule_py.OUTAGE_CAUSE,) + schedule_py.RESOURCE_CAUSES
 # The keys of the block runner's decision (stage1_dispatch.after_run), as stage1_inputs.py records it.
 DECISION_KEYS = ("action", "block_event", "block_cause", "stop_cause")
+# A6.10 (GPT round 4, 1.3): the causes only a capture can show (a closing that names one needs the capture that shows
+# it); a launcher stop whose exit code the capture does not record (part B records it), and the closings the runner
+# gives for the exits that leave such a capture (after_run: exit 1, exit 2, any other).
+CAPTURE_ONLY_CAUSES = PROVEN_CAUSES + ("sandbox_failure",)
+LAUNCHER_UNKNOWN = "launcher"
+LAUNCHER_CLOSINGS = (("cancelled", "unknown_error", None), ("stopped", "stop", "launcher_refused"),
+                     ("stopped", "stop", "launcher_error"))
 
 
 def closing_rule(block_log, schedule, block, decision_of):
     """A6.9 (B3b, the independent review of 6932857): why block `block`'s closing entry in the block log is not what
     its runs' captures give, or None. decision_of(run) is the block runner's decision for the run, recomputed from
-    its capture (stage1_dispatch.capture_decision): None when it has no capture, "launcher" when the launcher stopped
-    it, else after_run's decision. The one rule merge, analyze.py, stage1_inputs.py and the resolver apply. The runner
-    runs the block's runs in order and closes the block at the first decision that is not "continue" (no later run
-    has a capture):
-      * a session the capture shows ended on an outage-type error, a usage limit or a rate limit (PROVEN_CAUSES):
-        the block is `cancelled` with exactly that cause, never `stopped` or `completed` (so no verdict or cool-down
-        is escaped by relabelling), and no other closing takes such a cause;
-      * every run captured and continuing: `completed`, or an interruption logged after the runs (`cancelled` with
-        an interruption cause, or `stopped` under a STOP);
-      * otherwise (an interruption the capture cannot name, a launcher stop, a sandbox failure): `cancelled` with an
-        interruption cause or sandbox_failure, or `stopped`, never `completed`."""
+    its capture (stage1_dispatch.capture_decision): None when it has no capture, LAUNCHER_UNKNOWN when the launcher
+    stopped it at a step that does not tell its exit code, else after_run's decision. The one rule merge, analyze.py,
+    stage1_inputs.py and the resolver apply. The runner runs the block's runs in order and closes the block at the
+    first decision that is not "continue" (no later run has a capture).
+    A6.10 (GPT round 4, 1.3): every cause the capture establishes is matched exactly, not only an outage or a limit:
+      * a run decision (an outage with its provider record, a usage or rate limit, a sandbox failure, a timeout, an
+        unknown error, an isolation failure or a blocked auth check that stopped the launcher): the log closes the
+        block exactly so (`cancelled` with that cause, or `stopped` under a STOP with that cause), never `stopped`
+        under an operator STOP or `completed`;
+      * a launcher stop whose exit code the capture does not record (LAUNCHER_UNKNOWN): one of the closings the
+        runner gives for the exits that leave it, `cancelled unknown_error` (exit 1) or `stopped` under
+        launcher_refused (exit 2) or launcher_error (any other); never an operator STOP;
+      * a missing or unreadable record (missing_record): the capture cannot tell why (the launcher writes one on every
+        exit path, so a runner killed mid-run leaves the same), so any interruption, never `completed` and never a
+        cause only a capture shows (CAPTURE_ONLY_CAUSES);
+      * every run captured and continuing: `completed`, or an interruption logged after the runs (`cancelled` with a
+        cause the captures do not contradict, or `stopped` under any STOP);
+      * a run without a capture: never `completed`, and never a cause only a capture shows."""
     state, cause = block_log["state"].get(block, (None, None))
     if state not in ("completed", "cancelled", "stopped"):
         return None
+    stop_cause = block_log["stop_cut"].get(block) if state == "stopped" else None
     runs = sorted((r for r in schedule["runs"] if r["block"] == block), key=lambda r: r["order"])
     decisions = [decision_of(r) for r in runs]
     first = next((i for i, dec in enumerate(decisions)
@@ -662,17 +677,32 @@ def closing_rule(block_log, schedule, block, decision_of):
         return (f"block {block}: a run has a capture after the run at which the runner closes the block "
                 f"({runs[first]['run_id']})")
     dec = decisions[first] if first is not None else None
-    proven = dec["block_cause"] if isinstance(dec, dict) and dec["block_cause"] in PROVEN_CAUSES else None
-    logged = f"{state} {cause}" if cause else state
-    if proven is not None:
-        if (state, cause) != ("cancelled", proven):
-            return (f"block {block}: the capture of {runs[first]['run_id']} shows the session ended on {proven}, so "
-                    f"the runner cancels the block with {proven}; the log closes it {logged}")
-    elif state == "cancelled" and cause in PROVEN_CAUSES:
+    logged = f"{state} {cause}" + (f" (STOP {stop_cause})" if stop_cause else "") if cause else state
+    if isinstance(dec, dict) and dec["block_cause"] != "missing_record":
+        shown = (dec["block_event"], dec["block_cause"], dec["stop_cause"] if dec["block_event"] == "stopped" else None)
+        if (state, cause, stop_cause) != shown:
+            run_id = runs[first]["run_id"]
+            if shown[0] == "stopped":
+                return (f"block {block}: the capture of {run_id} shows the launcher stopped it ({shown[2]}), so the "
+                        f"runner stops the block under a {shown[2]} STOP; the log closes it {logged}")
+            if shown[1] not in PROVEN_CAUSES and state == "cancelled" and cause in CAPTURE_ONLY_CAUSES:
+                return (f"block {block}: the log cancels it with {cause}, which no capture of its runs shows (the "
+                        f"capture of {run_id} shows {shown[1]})")
+            return (f"block {block}: the capture of {run_id} shows the session ended on {shown[1]}, so the runner "
+                    f"cancels the block with {shown[1]}; the log closes it {logged}")
+        return None
+    if dec == LAUNCHER_UNKNOWN:
+        if (state, cause, stop_cause) not in LAUNCHER_CLOSINGS:
+            return (f"block {block}: the capture of {runs[first]['run_id']} shows the launcher stopped it, so the "
+                    "runner closes the block cancelled unknown_error (exit 1) or stopped under launcher_refused or "
+                    f"launcher_error, never an operator STOP; the log closes it {logged}")
+        return None
+    # Every run continuing (first is None), a missing record, or a run without a capture.
+    if state == "cancelled" and cause in CAPTURE_ONLY_CAUSES:
         return f"block {block}: the log cancels it with {cause}, which no capture of its runs shows"
-    elif state == "completed" and first is not None:
+    if state == "completed" and first is not None:
         return (f"block {block}: the log completes it, but the runner closes it at {runs[first]['run_id']} "
-                f"({dec if isinstance(dec, str) else 'no capture' if dec is None else dec['block_cause']})")
+                f"({'no capture' if dec is None else dec['block_cause']})")
     return None
 
 

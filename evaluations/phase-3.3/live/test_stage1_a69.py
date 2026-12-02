@@ -1187,7 +1187,8 @@ class ClosingRuleTests(Base):
         # Exit 21 after the session: the token scan failed and the launcher rewrote the record at its step.
         store.native(first, status={"valid": False, "invalid_reasons": ["launcher stopped at step 'token-leak'"]})
         fx.ended_on(store.cap(first), fx.USAGE_TRANSCRIPT)
-        self.assertEqual(d.capture_decision(store.cap(first), first), "launcher")
+        # A6.10 (1.3): the exact STOP the runner gives (the token scan: exit 21), no longer just "launcher".
+        self.assertEqual(d.capture_decision(store.cap(first), first)["stop_cause"], "isolation_failure")
         self.assertIsNone(d.closing_problem(log, self.sched, b, capture))
         store.native(first)  # the launcher reached its end: the usage limit decides, never a STOP cut
         fx.ended_on(store.cap(first), fx.USAGE_TRANSCRIPT)

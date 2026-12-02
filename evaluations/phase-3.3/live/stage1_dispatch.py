@@ -548,17 +548,37 @@ def run_decision(capture, run_id, task, group, stop_file_present=False):
 PROVEN_CAUSES = stage1_record.PROVEN_CAUSES
 
 
+# A6.10 (GPT round 4, 1.3): the launcher steps whose stop tells its exit code (launch-run-cc.sh): the token scan of
+# finish() (exit 21, an isolation failure) and the subscription auth check (exit 20, when it ran: api_checks exit N
+# with N other than the launcher's initial 99).
+_LAUNCHER_STEP = re.compile(re.escape(stage1_record.LAUNCHER_MARK) + r" '([^']*)'")
+_API_EXIT = re.compile(r"api_checks exit (-?[0-9]+)")
+
+
+def _stop_cut(cause):
+    """after_run's decision for a launcher exit that cuts the block under a STOP with `cause`."""
+    return {"action": "stop", "block_event": "stopped", "block_cause": "stop", "stop_cause": cause}
+
+
 def capture_decision(capture, run):
     """The block runner's decision for one run, recomputed from its capture alone (A6.9, B3b): None when the run has
-    no capture (it never started); "launcher" when its run-status.json shows the launcher stopped before its end (an
-    exit other than 0, 1 or 22, which after_run turns into a STOP cut); otherwise run_decision without a STOP file.
-    stage1_inputs.py records it for every attempt (`runner_decision`), so the resolver applies the same rule."""
+    no capture (it never started); for a launcher stop (its run-status.json says "launcher stopped at step"), A6.10:
+    the exact STOP the runner gives where the step tells the exit code (token-leak: isolation_failure, exit 21; a
+    failed auth-check: auth_blocked, exit 20), else stage1_record.LAUNCHER_UNKNOWN (the capture does not record the
+    exit code: part B records it); otherwise run_decision without a STOP file. stage1_inputs.py records it for every
+    attempt (`runner_decision`), so the resolver applies the same rule (stage1_record.closing_rule)."""
     if not os.path.isdir(capture):
         return None
     status = results_record._load(os.path.join(capture, "run-status.json"))
     reasons = status.get("invalid_reasons") if isinstance(status, dict) else None
     if isinstance(reasons, list) and any(isinstance(x, str) and stage1_record.LAUNCHER_MARK in x for x in reasons):
-        return "launcher"
+        steps = [m.group(1) for x in reasons if isinstance(x, str) for m in [_LAUNCHER_STEP.search(x)] if m]
+        api = [int(m.group(1)) for x in reasons if isinstance(x, str) for m in [_API_EXIT.fullmatch(x)] if m]
+        if steps == ["token-leak"]:
+            return _stop_cut("isolation_failure")
+        if steps == ["auth-check"] and len(api) == 1 and api[0] not in (0, 99):
+            return _stop_cut("auth_blocked")
+        return stage1_record.LAUNCHER_UNKNOWN
     return run_decision(capture, run["run_id"], run["task"], run["group"], False)
 
 

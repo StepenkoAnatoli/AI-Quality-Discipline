@@ -323,6 +323,111 @@ class PerBlockResultsEntryTests(td.PerBlockStoreBase):
         self.attempts()  # the honest stores pass
 
 
+class ExactClosingTests(Base):
+    """1.3 (GPT round 4): the closing rule matched only an outage or a limit exactly, and capture_decision reduced
+    every launcher stop to "launcher", so a capture-proven timeout or a launcher failure could be logged as an operator
+    STOP and move its runs into the operator class of the burden. Now every cause the capture establishes is matched
+    exactly; a launcher stop whose exit code the capture does not record allows only the runner's closings for it,
+    never an operator STOP (GPT's test gap 4). Each case is read by merge, analyze.py and the Stage 1 record."""
+
+    KILLED = a69.B1OneEligibilityTests.KILLED
+    TIMEOUT_REASON = a69.B1OneEligibilityTests.TIMEOUT_REASON
+
+    def closing(self, stop, event, cause=None):
+        """Block A (the first) closed after its first run: a STOP with `stop`, then `event` (stopped, or cancelled
+        with `cause`); every other block ran."""
+        a = self.order[0]
+        head = [("started", a, None, None), ("stop", None, stop, None),
+                (event, a, "stop" if event == "stopped" else cause, None), ("stop_cleared", None, None, "reviewed")]
+        return head + [s for x in self.order[1:] for s in td.ran(x)]
+
+    def readers(self, steps, shape):
+        """{reader: None, or its refusal}: the log from `steps`, block A's first run captured as `shape` gives it,
+        A's later runs never started."""
+        log = self.log(steps)
+        a = self.order[0]
+        first, never = self.blocks[a][0], {r["run_id"] for r in self.blocks[a][1:]}
+        listing = fx.listing(log)
+        out = {}
+
+        def ask(name, fn):
+            try:
+                fn()
+                out[name] = None
+            except (ValueError, analyze.AnalysisError) as exc:
+                out[name] = str(exc)
+        n = len(os.listdir(self.tmp))
+        scores = self.path(f"scores-{n}")
+        os.makedirs(scores)
+        whole = ts.Stage1Store(self.tmp, f"whole-{n}", self.sched, scores, skip=never)
+        shape(whole, first)
+        ask("analyze", lambda: analyze.resolve_slots(self.sched, os.path.join(whole.root, "captures"), scores, log, {},
+                                                     listing))
+        ask("record", lambda: s1.resolve(self.sched, si.build([(whole.results(), whole.root)], scores),
+                                         d.block_events(log, self.sched, {}, listing), block_log=log,
+                                         deployments=listing))
+        roots = []
+        for block in self.order:
+            store = ts.Stage1Store(self.tmp, f"b{n}-{block}", schedule.make_block_schedule(self.sched, block), scores,
+                                   skip=never)
+            with open(os.path.join(store.root, "sealed", schedule.BLOCK_LOG_NAME), "wb") as h:
+                h.write(self.log_bytes)
+            if block == a:
+                shape(store, first)
+            roots.append(store.root)
+        ask("merge", lambda: d.merge(schedule.schedule_bytes(self.sched), self.log_bytes, roots,
+                                     self.path(f"merged-{n}"), {}, deployments=listing))
+        return out
+
+    def timeout(self, store, run):
+        """Killed by the 2700 s timeout while the CLI was still retrying: the runner cancels with timeout."""
+        store.native(run, status={"valid": False, "invalid_reasons": [self.TIMEOUT_REASON], "timed_out": True})
+        fx.ended_on(store.cap(run), self.KILLED)
+
+    @staticmethod
+    def launcher(step):
+        def shape(store, run):
+            store.native(run, status={"valid": False, "invalid_reasons": [f"launcher stopped at step '{step}'"]})
+        return shape
+
+    def assert_refused(self, answers, text):
+        for reader, answer in answers.items():
+            with self.subTest(reader=reader):
+                self.assertRegex(answer or "", text)
+
+    def assert_accepted(self, answers):
+        self.assertEqual(answers, {"analyze": None, "record": None, "merge": None})
+
+    def test_a_capture_proven_timeout_is_never_an_operator_stop(self):
+        self.assert_refused(self.readers(self.closing("operator", "stopped"), self.timeout),
+                            "shows the session ended on timeout, so the runner cancels the block with timeout; the "
+                            "log closes it stopped")
+        self.assert_accepted(self.readers(self.closing("timeout", "cancelled", "timeout"), self.timeout))
+
+    def test_a_launcher_failure_is_never_an_operator_stop(self):
+        # A step that does not tell the exit code: only the runner's closings for it (exit 1, 2 or any other).
+        build_home = self.launcher("build-home")
+        self.assert_refused(self.readers(self.closing("operator", "stopped"), build_home),
+                            "shows the launcher stopped it, so the runner closes the block cancelled unknown_error "
+                            r"\(exit 1\) or stopped under launcher_refused or launcher_error, never an operator STOP")
+        self.assert_accepted(self.readers(self.closing("launcher_error", "stopped"), build_home))
+        self.assert_accepted(self.readers(self.closing("unknown_error", "cancelled", "unknown_error"), build_home))
+        # The token scan's stop is exactly an isolation failure (exit 21): no other STOP, operator or launcher.
+        token_leak = self.launcher("token-leak")
+        for stop in ("operator", "launcher_error"):
+            with self.subTest(stop=stop):
+                self.assert_refused(self.readers(self.closing(stop, "stopped"), token_leak),
+                                    r"shows the launcher stopped it \(isolation_failure\), so the runner stops the "
+                                    "block under a isolation_failure STOP")
+        self.assert_accepted(self.readers(self.closing("isolation_failure", "stopped"), token_leak))
+
+    def test_where_the_capture_cannot_tell_the_operator_stop_stands(self):
+        # The block's first run captured and continuing, the next never started (the STOP came between them): the
+        # operator STOP stands, as before; the capture cannot tell otherwise.
+        steps = self.closing("operator", "stopped")
+        self.assert_accepted(self.readers(steps, lambda store, run: None))
+
+
 def ts_blocks(sched):
     out = {}
     for r in sorted(sched["runs"], key=lambda r: r["order"]):
