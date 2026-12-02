@@ -1,6 +1,13 @@
 """Synthetic outage evidence for the A6 tests (STAGE1-RECORD.md section 12). Not a test module; invented incidents
 with the Statuspage v2 shape, no real incident and nothing fetched. As on the real pages, the raw times carry
-milliseconds (A6.7, finding 1); the cited times are whole seconds."""
+milliseconds (A6.7, finding 1); the cited times are whole seconds.
+
+A6.9 (G2): the TEST-ONLY attestation hook. Importing this module sets outage_evidence._ATTESTATION_VERIFIER to a
+verifier that accepts exactly one synthetic attestation bundle, ATTESTATION_BUNDLE, which the records below carry by
+default; any other bundle stays unverified. No production module imports this file and no command line reaches it
+(each command runs in its own process, without it), so outside the tests every attestation is unverified and nothing
+is eligible before part B. test_stage1_a69.G2ProvenanceTests pins this."""
+import hashlib
 import json
 import os
 import sys
@@ -8,6 +15,17 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "phase-3.2", "harness"))
 import outage_evidence  # noqa: E402
 import schedule  # noqa: E402
+
+ATTESTATION_BUNDLE = hashlib.sha256(b"aqd-test-only synthetic attestation bundle").hexdigest()
+
+
+def _test_attestation_verifier(provenance):
+    if provenance["attestation"]["bundle_sha256"] == ATTESTATION_BUNDLE:
+        return None
+    return outage_evidence.UNVERIFIED_ATTESTATION
+
+
+outage_evidence._ATTESTATION_VERIFIER = _test_attestation_verifier  # the test-only hook (module docstring)
 
 INCIDENT_START = "2026-12-01T09:30:00Z"
 INCIDENT_END = "2026-12-01T12:00:00Z"
@@ -61,6 +79,29 @@ def with_capture_facts(attempts, evidence):
     return attempts
 
 
+def provenance(provider, incident_id, raw, fetched, bundle=ATTESTATION_BUNDLE, host=None, **over):
+    """A6.9 (G2): the signed fetch of the incident: its official per-incident API URL, the fetch time, the archived
+    response's SHA-256 (the raw JSON's) and the attestation reference (by default the fixtures' synthetic bundle,
+    which the test-only hook accepts)."""
+    host = host or outage_evidence.STATUS_HOSTS[provider][0]
+    out = {"request_url": f"https://{host}" + outage_evidence.INCIDENT_API_PATH.format(incident_id),
+           "fetched_utc": fetched, "response_sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+           "attestation": {"bundle_sha256": bundle, "workflow_run_id": 8000000001,
+                           "workflow_path": ".github/workflows/phase3-stage1.yml", "workflow_commit": "c0" * 20}}
+    out.update(over)
+    return out
+
+
+def seal(record):
+    """The record with its provenance recomputed for the incident and raw JSON it now carries (after a test edits
+    them), keeping the fetch time and the attestation reference."""
+    inc, prov = record.get("incident"), record.get("provenance")
+    if isinstance(inc, dict) and isinstance(prov, dict) and isinstance(inc.get("raw_json"), str):
+        record["provenance"] = provenance(inc["provider"], inc["incident_id"], inc["raw_json"], prov["fetched_utc"],
+                                          prov["attestation"]["bundle_sha256"])
+    return record
+
+
 def evidence(block, run_id="r-0123456789", error_type="overloaded_error", http_status=529, source="cli",
              provider="anthropic", component="Claude API (api.anthropic.com)", error_at=ERROR_AT,
              window=WINDOW, started=INCIDENT_START, resolved=INCIDENT_END, raw=None, incident_id="inc-test-0001",
@@ -68,16 +109,18 @@ def evidence(block, run_id="r-0123456789", error_type="overloaded_error", http_s
     """A valid outage evidence record for `block` (with the defaults). `cited`: the cited run's claim (default
     claim(window), null when run_id is null)."""
     page = "https://status.anthropic.com" if provider == "anthropic" else "https://www.githubstatus.com"
+    raw = raw if raw is not None else raw_incident(incident_id, component, page, started, resolved)
     return {"kind": "aqd-phase-3.3-outage-evidence", "schema_version": 2, "block": block, "run_id": run_id,
             "run_error": {"source": source, "error_type": error_type, "http_status": http_status,
                           "request_id": "req_synthetic_1", "utc": error_at},
             "incident": {"provider": provider, "incident_id": incident_id, "component": component,
                          "started_utc": started, "resolved_utc": resolved,
-                         "raw_json": raw if raw is not None else raw_incident(incident_id, component, page, started,
-                                                                              resolved)},
+                         "raw_json": raw},
             "window": {"start_utc": window[0], "end_utc": window[1]},
             "cited_run": None if run_id is None else (cited if cited is not None else claim(window)),
-            "dispatch": dispatch}
+            "dispatch": dispatch,
+            # fetched when the attempt closed (the window's end), before its verdict
+            "provenance": provenance(provider, incident_id, raw, window[1])}
 
 
 def deployment_id(block):
@@ -140,5 +183,5 @@ def no_incident(log, block, **kw):
     """A6.9 (B3a): the record of a block closed by an external outage when no status-page incident matches (its
     incident null): not eligible, and present, so the block's verdict is computed (a missing record is refused)."""
     record = for_attempt(log, block, **kw)
-    record["incident"] = None
+    record["incident"] = record["provenance"] = None
     return record

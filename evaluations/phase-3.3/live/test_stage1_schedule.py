@@ -851,7 +851,14 @@ class Stage1EndToEndTests(unittest.TestCase):
         evidence = os.path.join(self.tmp, "evidence.json")
         base.write(evidence, self.evidence)
         proc = subprocess.run(cmd + ["--outage-evidence", evidence], capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # A6.9 (G2): the command line never reaches the test-only attestation hook, so in part A no replacement is
+        # eligible there: the attestation is unverified until part B verifies it.
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("attestation is unverified", proc.stderr)
+        self.assertFalse(os.path.exists(out))
+        # The same command, in this process (the fixtures' hook accepts their synthetic attestation).
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(s1.main(cmd[3:] + ["--outage-evidence", evidence]), 0)
         with open(out, encoding="utf-8") as h:
             self.assertEqual(len(json.load(h)["slots"]), 28)
 

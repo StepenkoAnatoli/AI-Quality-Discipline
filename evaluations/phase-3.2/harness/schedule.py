@@ -1060,14 +1060,17 @@ def block_attempt(log, block):
     """The attempt of `block` as the block log records it, which its outage evidence is bound to (A6.7, the
     independent review of 977bf6e, finding 2): {"state", "cause", "start_utc", "end_utc"}. A block that started runs
     from its `started` entry to its closing entry; a block logged not_started, from the entry before that one (the
-    moment it became due) to the not_started entry. Times are None for a block in any other state."""
+    moment it became due) to the not_started entry. Times are None for a block in any other state. A6.9 (G2):
+    verdict_utc is the time of the block's replacement verdict entry, or None (the incident is fetched no later)."""
     state, cause = log["state"].get(block, (None, None))
-    out = {"state": state, "cause": cause, "start_utc": None, "end_utc": None}
+    out = {"state": state, "cause": cause, "start_utc": None, "end_utc": None, "verdict_utc": None}
     entries = log["entries"]
     for i, entry in enumerate(entries):
         if entry["block"] != block:
             continue
-        if entry["event"] == "started":
+        if entry["event"] in ("replaced", "not_replaced"):
+            out["verdict_utc"] = entry["utc"]
+        elif entry["event"] == "started":
             out["start_utc"] = entry["utc"]
         elif entry["event"] in ("cancelled", "not_started"):  # a block closes once
             out["end_utc"] = entry["utc"]

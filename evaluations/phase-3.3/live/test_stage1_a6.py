@@ -145,8 +145,9 @@ class EvidenceTests(Base):
             "a malformed error time": (edit(good, ("run_error", "utc"), "2026-12-01 10:05:00"), att),
             "another provider": (fx.evidence(b, provider="github", component="Actions"), att),
             "an irrelevant component": (fx.evidence(b, component="claude.ai"), att),
-            "another status page": (edit(good, ("incident", "raw_json"),
-                                         fx.raw_incident(page="https://status.example.com")), att),
+            # A6.9 (G2): where the JSON came from is the signed fetch's request URL, never page.url inside it.
+            "another status page": (edit(good, ("provenance", "request_url"),
+                                         "https://status.example.com/api/v2/incidents/inc-test-0001.json"), att),
             "another incident": (edit(good, ("incident", "incident_id"), "inc-other"), att),
             "a component the incident does not list": (edit(good, ("incident", "raw_json"),
                                                             fx.raw_incident(component="Claude Code")), att),

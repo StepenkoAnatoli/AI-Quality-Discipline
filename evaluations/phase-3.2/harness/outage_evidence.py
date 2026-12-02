@@ -10,7 +10,7 @@ record kept with the dispatch evidence; it is never supplied by the operator, an
 The block log (schedule.parse_block_log) gives the block attempt the evidence must be bound to (schedule.block_attempt):
 how the block closed, its cause, and its interval. A6.7 (the independent review of 977bf6e, finding 2).
 
-The record (kind "aqd-phase-3.3-outage-evidence", schema_version 1), every key required, nothing else:
+The record (kind "aqd-phase-3.3-outage-evidence", schema_version 2 since A6.9), every key required, nothing else:
     block       the original block attempt (B01..B16)
     run_id      the run whose error is cited (r-<10 hex>); null only for a block that never started (a GitHub outage
                 kept its dispatch from reaching a run)
@@ -22,10 +22,14 @@ The record (kind "aqd-phase-3.3-outage-evidence", schema_version 1), every key r
                  utc: "YYYY-MM-DDTHH:MM:SSZ"}: the run's own error, as its capture recorded it
     incident    null when no status-page incident matches (A6.9: the block is then not eligible; a block closed by an
                 external outage always has its record, B3a), or {provider: "anthropic" | "github", incident_id,
-                component, started_utc, resolved_utc (or null), raw_json}: an official status-page incident, raw_json being the incident JSON exactly as fetched;
-                started_utc and resolved_utc are the raw times at whole-second precision (floored: a status page
-                gives milliseconds)
+                component, started_utc, resolved_utc (or null), raw_json}: an official status-page incident,
+                raw_json being the incident JSON exactly as fetched (its provenance: below); started_utc and
+                resolved_utc are the raw times at whole-second precision (floored: a status page gives milliseconds)
     window      {start_utc, end_utc}: the block attempt's own interval, exactly as its block log records it
+    provenance  (schema 2, A6.9, G2) null (no signed fetch: not eligible) or {request_url, fetched_utc,
+                response_sha256 (of the exact archived response bytes, the raw JSON), attestation {bundle_sha256,
+                workflow_run_id, workflow_path, workflow_commit}}: part B's gated job fetches the incident, archives
+                the response, and GitHub signs an artifact attestation tying the file to that job run
     cited_run   (schema 2, A6.9, B1) null when run_id is null; otherwise the claim about the cited run, exactly what
                 capture_facts gives for its capture: {run_status_sha256, transcript_sha256 (the SHA-256 of its
                 run-status.json and driver/transcript.ndjson, or null), recorded_cause, session_end,
@@ -42,15 +46,23 @@ Eligible only if ALL hold (deterministic; the same record always gives the same 
       the block became due; the deployment it names is compared with the archived listing at analysis;
     * A6.9 (B1, B2): the cited run's claim shows the error: a record of its own (no record is a runner loss, never
       replaced); a GitHub source only for a block that never started (no recorded field shows a GitHub-caused
-      failure of a run yet: GITHUB_RUN_FAILURE_FIELD, part B); for a CLI source, the provider error in its record (recorded_cause provider_error), a transcript
-      that ended on an outage-type error (session_end external_outage), both files' digests, and the error inside
-      the run's own session times (written on the runner, never the log's); this is exactly when the block runner
+      failure of a run yet: GITHUB_RUN_FAILURE_FIELD, part B); for a CLI source, the provider error in its record
+      (recorded_cause provider_error), a transcript that ended on an outage-type error (session_end
+      external_outage), both files' digests, and the error inside the run's own session times (written on the
+      runner, never the log's); this is exactly when the block runner
       cancels with external_outage (stage1_dispatch.after_run);
     * the error is an outage-type error of its source: an API error or overload (HTTP 500, 502, 503, 504, 529) from
       the CLI, or an Actions service failure from GitHub; never a rate limit (429), never a generic or unknown error;
-    * the provider matches the source (cli -> anthropic, github -> github), the raw JSON is from that provider's
-      official status page, and its incident has the cited ID, the cited component (one relevant to the run: the
-      Claude API or Claude Code; GitHub Actions), and the cited start and end;
+    * the provider matches the source (cli -> anthropic, github -> github), and the raw JSON's incident has the
+      cited ID, the cited component (one relevant to the run: the Claude API or Claude Code; GitHub Actions), and
+      the cited start and end;
+    * A6.9 (G2, owner decision "Signed fetch + public re-check (Recommended)"): the raw JSON came from a signed fetch
+      (provenance): the request is the official per-incident API URL (INCIDENT_API_PATH) on an allowed status host
+      of the provider (STATUS_HOSTS, an explicit allow-list), naming the cited incident; the archived response's
+      SHA-256 is the raw JSON's; it was fetched after the block attempt closed and no later than its verdict entry;
+      the attestation reference names a bundle digest, a positive workflow run ID, a workflow path and a 40-hex
+      commit; and the attestation verifies (attestation_problem). page.url inside the JSON is no evidence of where
+      it came from. Part A cannot verify an attestation offline, so in part A no record is eligible;
     * the window is exactly the block attempt's interval in the block log: from its `started` entry (for a block that
       never started, from the entry before its `not_started` one) to its closing entry;
     * the error lies inside the window, and inside the incident's interval (an unresolved incident is open-ended),
@@ -60,9 +72,9 @@ Eligible only if ALL hold (deterministic; the same record always gives the same 
       refuses a repeated key, an integer of more than MAX_INT_DIGITS digits, NaN or Infinity, and nesting too deep,
       as EvidenceUnreadable (the command's exit 2), never as a parser error or a traceback.
 
-NOT VERIFIED against the live status pages: the component names, the page URLs and the incident JSON shape
-(Atlassian Statuspage v2: {"page": {"url"}, "incident": {"id", "started_at", "resolved_at", "components": [{"name"}]}})
-are pinned below from public knowledge; part B checks them against archived JSON before Stage 1.
+NOT VERIFIED against the live status pages: the component names, the status hosts, the per-incident API path and
+the incident JSON shape (Atlassian Statuspage v2: {"incident": {"id", "started_at", "resolved_at", "components":
+[{"name"}]}}) are pinned below from public knowledge; part B checks them against archived JSON before Stage 1.
 """
 import argparse
 import datetime
@@ -71,13 +83,19 @@ import json
 import os
 import re
 import sys
+import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cc_adapter  # noqa: E402  (the transcript reader the harness shares)
 
 KIND = "aqd-phase-3.3-outage-evidence"
 SCHEMA_VERSION = 2  # A6.9: the cited run's claim (cited_run)
-KEYS = ("kind", "schema_version", "block", "run_id", "run_error", "incident", "window", "cited_run", "dispatch")
+KEYS = ("kind", "schema_version", "block", "run_id", "run_error", "incident", "window", "cited_run", "dispatch",
+        "provenance")
+# A6.9 (G2, owner decision of 2026-12-01, "Signed fetch + public re-check (Recommended)"): how the incident JSON was
+# fetched. The signed copy decides; page.url inside the JSON is no evidence of where it came from.
+PROVENANCE_KEYS = ("request_url", "fetched_utc", "response_sha256", "attestation")
+ATTESTATION_KEYS = ("bundle_sha256", "workflow_run_id", "workflow_path", "workflow_commit")
 # A6.9 (B2): the dispatch's own GitHub record, for a block that never started (part B produces it from the GitHub API:
 # the workflow run, its deployment and its failure annotation; NOT VERIFIED against the API here). Its times are
 # GitHub's, never the operator's: the deployment's created_at (compared with the archived deployment listing at
@@ -110,8 +128,14 @@ PROVIDER_FOR_SOURCE = {"cli": "anthropic", "github": "github"}
 OUTAGE_ERROR_TYPES = {"cli": ("api_error", "overloaded_error"),
                       "github": ("actions_service_unavailable", "runner_service_outage")}
 OUTAGE_HTTP_STATUS = (500, 502, 503, 504, 529)
-STATUS_PAGES = {"anthropic": ("https://status.anthropic.com", "https://status.claude.com"),
-                "github": ("https://www.githubstatus.com",)}
+# A6.9 (G2): the explicit allow-list of official status hosts per provider. A change of host (status.anthropic.com
+# becoming status.claude.com) is an edit here, never inferred. The per-incident API path is INCIDENT_API_PATH with the
+# cited incident ID. NOT VERIFIED against the live pages (Atlassian Statuspage v2); part B checks it.
+STATUS_HOSTS = {"anthropic": ("status.anthropic.com", "status.claude.com"), "github": ("www.githubstatus.com",)}
+INCIDENT_API_PATH = "/api/v2/incidents/{}.json"
+_INCIDENT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_HEX40 = re.compile(r"[0-9a-f]{40}")
+_WORKFLOW_PATH = re.compile(r"\.github/workflows/[A-Za-z0-9._-]+\.ya?ml")
 RELEVANT_COMPONENTS = {"anthropic": ("Claude API (api.anthropic.com)", "Claude Code"),
                        "github": ("Actions",)}
 _UTC = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
@@ -414,11 +438,7 @@ def verify(record, block, attempt):
     if not isinstance(inc["raw_json"], str):
         raise EvidenceError("the incident's raw JSON is not the fetched text")
     raw = loads(inc["raw_json"], "the incident's raw JSON")
-    page = raw.get("page") if isinstance(raw, dict) else None
     incident = raw.get("incident") if isinstance(raw, dict) else None
-    if not isinstance(page, dict) or not isinstance(page.get("url"), str) \
-            or page["url"].rstrip("/") not in STATUS_PAGES[provider]:
-        raise EvidenceError("the raw JSON is not from the provider's official status page")
     if not isinstance(incident, dict) or not _text(inc["incident_id"]) or incident.get("id") != inc["incident_id"]:
         raise EvidenceError("the raw JSON is not the cited incident")
     components = incident.get("components")
@@ -443,6 +463,12 @@ def verify(record, block, attempt):
     # A6.7 (finding 2b): the error itself falls inside the incident (which then overlaps the attempt).
     if error_at < started or (resolved is not None and error_at > resolved):
         raise EvidenceError("the run's error is not inside the incident")
+    # A6.9 (G2): where the incident JSON came from, as a signed fetch shows it; then its attestation, unverified in
+    # part A, so no record is eligible before part B.
+    _provenance_shows_the_fetch(record["provenance"], inc, provider, attempt)
+    problem = attestation_problem(record["provenance"])
+    if problem:
+        raise EvidenceError(problem)
 
 
 def _claim_shape(cited):
@@ -488,6 +514,77 @@ def _cited_run_shows_the_error(cited, source, error_at):
     if not _utc(cited["session_started_utc"], "session start") <= error_at <= \
             _utc(cited["session_ended_utc"], "session end"):
         raise EvidenceError("the run's error is not inside its cited run's own session (the run's recorded times)")
+
+
+def _provenance_shows_the_fetch(provenance, inc, provider, attempt):
+    """A6.9 (G2): everything about the signed fetch that can be checked offline. The request is the official
+    per-incident API URL on an allowed status host of the provider, naming the cited incident; the archived response
+    is the raw JSON the record carries (its SHA-256); it was fetched after the block attempt closed and no later than
+    the block's verdict entry (when the log has one); and the attestation reference names a bundle, the workflow run
+    that produced it, and that workflow's path and commit."""
+    if provenance is None:
+        raise EvidenceError("the evidence has no provenance: the incident JSON must come from a signed fetch by part "
+                            "B's gated job (A6.9, G2); page.url inside the JSON proves nothing")
+    if not isinstance(provenance, dict) or sorted(provenance) != sorted(PROVENANCE_KEYS):
+        raise EvidenceError(f"the evidence's provenance keys are not {list(PROVENANCE_KEYS)}")
+    url = provenance["request_url"]
+    try:
+        parts = urllib.parse.urlsplit(url) if isinstance(url, str) else None
+        port = parts.port if parts else None
+    except ValueError:
+        parts = port = None
+    incident_id = inc["incident_id"]
+    if parts is None or parts.scheme != "https" or port is not None or parts.username or parts.password \
+            or parts.query or parts.fragment or parts.hostname not in STATUS_HOSTS[provider] \
+            or parts.netloc != parts.hostname:
+        raise EvidenceError("the fetch's request URL is not on an allowed official status host of the provider")
+    if not _INCIDENT_ID.fullmatch(incident_id) or parts.path != INCIDENT_API_PATH.format(incident_id):
+        raise EvidenceError("the fetch's request URL is not the official per-incident API URL of the cited incident")
+    fetched = _utc(provenance["fetched_utc"], "the fetch time")
+    if attempt.get("end_utc") is None or fetched < _utc(attempt["end_utc"], "the attempt's end"):
+        raise EvidenceError("the incident was fetched before the block attempt closed")
+    if attempt.get("verdict_utc") is not None and fetched > _utc(attempt["verdict_utc"], "the verdict's time"):
+        raise EvidenceError("the incident was fetched after the block's replacement verdict was logged")
+    digest = provenance["response_sha256"]
+    if not (isinstance(digest, str) and _SHA256.fullmatch(digest)) \
+            or hashlib.sha256(inc["raw_json"].encode("utf-8")).hexdigest() != digest:
+        raise EvidenceError("the archived response's SHA-256 is not the SHA-256 of the raw JSON the record carries")
+    att = provenance["attestation"]
+    if not isinstance(att, dict) or sorted(att) != sorted(ATTESTATION_KEYS):
+        raise EvidenceError(f"the attestation reference keys are not {list(ATTESTATION_KEYS)}")
+    if not (isinstance(att["bundle_sha256"], str) and _SHA256.fullmatch(att["bundle_sha256"])):
+        raise EvidenceError("the attestation bundle's digest is not a SHA-256")
+    if not (_int(att["workflow_run_id"]) and att["workflow_run_id"] > 0):
+        raise EvidenceError("the attestation's workflow run ID is not a positive integer")
+    if not (isinstance(att["workflow_path"], str) and _WORKFLOW_PATH.fullmatch(att["workflow_path"])) \
+            or not (isinstance(att["workflow_commit"], str) and _HEX40.fullmatch(att["workflow_commit"])):
+        raise EvidenceError("the attestation does not name a workflow path and a 40-hex commit")
+
+
+# ------------------------------------------------------------------ where part B's attestation check plugs in
+#
+# A6.9 (G2): part A cannot verify a GitHub artifact attestation (a Sigstore bundle) offline without the bundle and
+# its trust root. Part B plugs its verification in here: attestation_problem must verify the bundle whose digest the
+# provenance names against the archived response (response_sha256) and the FROZEN workflow path and commit, and
+# return None only then. Until it does, every attestation is unverified, so every evidence record is not eligible:
+# a block closed by an external outage still gets its computed verdict, and that verdict is not_eligible.
+#
+# _ATTESTATION_VERIFIER is a test-only hook. No production module and no command-line path sets it: nothing in the
+# harness or the Phase 3.3 tools assigns it, no flag or environment variable reaches it, and only the test fixtures
+# (live/a6_fixtures.py, which no production module imports) set it, to accept their own synthetic bundle only. A test
+# pins all three (test_stage1_a69.G2ProvenanceTests).
+_ATTESTATION_VERIFIER = None
+UNVERIFIED_ATTESTATION = ("the incident's attestation is unverified: part B verifies it against the frozen workflow "
+                          "path and commit (A6.9, G2), so no outage evidence is eligible before part B")
+
+
+def attestation_problem(provenance):
+    """Why the attestation of a fetch (a provenance section that passed _provenance_shows_the_fetch) does not make
+    the archived incident JSON the official one, or None when it does. Part A: always unverified."""
+    verifier = _ATTESTATION_VERIFIER
+    if verifier is None:
+        return UNVERIFIED_ATTESTATION
+    return verifier(provenance)
 
 
 def _dispatch_shows_the_error(dispatch, block, err, error_at, attempt):

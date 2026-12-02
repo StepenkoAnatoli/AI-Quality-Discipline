@@ -33,7 +33,7 @@ def whole(record, **over):
     page = "https://status.anthropic.com" if inc["provider"] == "anthropic" else "https://www.githubstatus.com"
     inc["raw_json"] = fx.raw_incident(inc["incident_id"], inc["component"], page, over.get("started",
                                       inc["started_utc"]), inc["resolved_utc"], start_ms=".000", end_ms=".000")
-    return r
+    return fx.seal(r)  # A6.9 (G2): the fetch's digest is the raw JSON's
 
 
 class Base(unittest.TestCase):
@@ -84,7 +84,7 @@ class F1MillisecondsTests(Base):
             with self.subTest(ms=ms):
                 rec = copy.deepcopy(ev)
                 rec["incident"]["raw_json"] = fx.raw_incident(start_ms=ms, end_ms=ms)
-                self.replace(log, rec)
+                self.replace(log, fx.seal(rec))
         # The status.claude.com example: 10:34:01.796 is cited as 10:34:01, never as 10:34:02.
         att = fx.attempt(start="2026-11-27T10:34:00Z", end="2026-11-27T10:40:00Z")
         raw = fx.raw_incident(started="2026-11-27T10:34:01Z", resolved="2026-11-27T11:00:00Z")
@@ -117,7 +117,8 @@ class F2BindingTests(Base):
         self.replace(log, whole(fx.evidence(self.b1, run_id=self.control, window=(u % 0, u % 5), error_at=u % 2,
                                             **incident)))
         self.assertEqual(schedule.block_attempt(log, self.b1), {"state": "cancelled", "cause": "external_outage",
-                                                                "start_utc": u % 0, "end_utc": u % 5})
+                                                                "start_utc": u % 0, "end_utc": u % 5,
+                                                                "verdict_utc": None})
 
     def test_b_the_error_lies_inside_the_incident(self):
         u = "2026-12-01T09:%02d:00Z"
@@ -210,7 +211,7 @@ class F2BindingTests(Base):
         att = schedule.block_attempt(log, self.b1)
         opened, closing = log["entries"][0], log["entries"][1]  # the attempt runs from when the block became due
         self.assertEqual(att, {"state": "not_started", "cause": "external_outage", "start_utc": opened["utc"],
-                               "end_utc": closing["utc"]})
+                               "end_utc": closing["utc"], "verdict_utc": log["entries"][3]["utc"]})
         self.assertNotEqual(opened["utc"], closing["utc"])
         window = dict(window=(att["start_utc"], att["end_utc"]), error_at=att["start_utc"])
         for name, record in (("a GitHub record naming a run", fx.github_evidence(self.b1, run_id=self.control,
@@ -503,11 +504,12 @@ class F9TypeTests(Base):
             with self.subTest(case=name):
                 with self.assertRaisesRegex(ValueError, "not replacement-eligible"):
                     self.replace(log, record)
-        # The command line keeps its exit codes: 1 for a malformed record, never a traceback.
+        # The command line keeps its exit codes: 1 for a malformed record, never a traceback. A6.9 (G2): 1 for the
+        # good record too, since the command line never reaches the test-only attestation hook (part A).
         log_path, ev_path = self.path("cli-log"), self.path("cli-ev")
         td.write_log(log_path, self.sched, self.cut(self.b1, "external_outage"))
         twice = json.dumps(good)[:-1] + ', "block": ' + json.dumps(good["block"]) + "}"  # a repeated key
-        for record, code in ((bad["source=['cli']"], 1), (good, 0), (twice, 2)):
+        for record, code in ((bad["source=['cli']"], 1), (good, 1), (twice, 2)):
             with open(ev_path, "w") as h:
                 h.write(record) if isinstance(record, str) else json.dump(record, h)
             proc = subprocess.run([sys.executable, os.path.join(HARNESS, "outage_evidence.py"), "verify",

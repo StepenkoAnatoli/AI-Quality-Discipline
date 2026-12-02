@@ -477,8 +477,8 @@ def after_run(exit_code, capture, run_id, task, group, stop_file_present):
       * cancelled, with the same STOP cause: a usage or rate limit (a resource constraint: never replaceable; its
         STOP is cleared only after a recorded cool-down), an outage-type error (external_outage: replaceable only if
         its outage evidence verifies; A6.9: only when the run's own record shows the provider error too, else
-        unknown_error), a session killed while still retrying (timeout, A6.9), a non-empty placeholder or exit 22 (sandbox_failure, decision 7), a missing,
-        unreadable or malformed run record (missing_record), and any run the resolver classes as run-level
+        unknown_error), a session killed while still retrying (timeout, A6.9), a non-empty placeholder or exit 22
+        (sandbox_failure, decision 7), a missing, unreadable or malformed run record (missing_record), and any run the resolver classes as run-level
         infrastructure or any session the CLI ended on an error it did not recognise (unknown_error);
       * stopped: exit 21 (isolation failure), exit 20 (auth or billing blocked), exit 2 (the launcher refused), any
         other exit, or a STOP file the harness wrote."""

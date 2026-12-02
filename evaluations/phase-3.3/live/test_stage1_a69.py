@@ -4,6 +4,7 @@ status-page incidents are synthetic (a6_fixtures.py)."""
 import copy
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -553,6 +554,142 @@ class B3aEvidenceMissingTests(Base):
         # A record that fails verification (no matching incident) gives not_eligible, as before.
         failed = dict(withheld, **{a: fx.no_incident(log, a, run_id=self.control(a)["run_id"])})
         schedule.final_block_states(log, sched, failed)
+
+
+class G2ProvenanceTests(OutageStage):
+    """G2 (owner decision of 2026-12-01, "Signed fetch + public re-check (Recommended)"): the incident JSON is
+    official only through a signed fetch. A record needs its provenance; every offline check of it holds; and the
+    attestation is unverified in part A, so every record is not eligible there. The test-only hook that marks the
+    fixtures' synthetic attestation verified cannot be reached from a command line or production code."""
+
+    GPT = ('{"page":{"url":"https://status.anthropic.com"},"incident":{"id":"fabricated-incident",'
+           '"started_at":"2026-12-01T10:00:00Z","resolved_at":null,"components":[{"name":"Claude API '
+           '(api.anthropic.com)"}]}}')
+    UNVERIFIED = "dd" * 32  # an attestation bundle nobody verified
+
+    def edit(self, record, path, value):
+        r = copy.deepcopy(record)
+        target = r
+        for k in path[:-1]:
+            target = target[k]
+        target[path[-1]] = value
+        return r
+
+    def test_gpts_fabricated_incident_is_refused(self):
+        b, att = self.order[0], fx.attempt()
+        fabricated = fx.evidence(b, raw=self.GPT, incident_id="fabricated-incident", started="2026-12-01T10:00:00Z",
+                                 resolved=None)
+        with self.assertRaisesRegex(oe.EvidenceError, "no provenance"):
+            oe.verify(dict(fabricated, provenance=None), b, att)
+        signed = fx.seal(fabricated)  # even a well-formed fetch record: its attestation is nobody's
+        signed["provenance"]["attestation"]["bundle_sha256"] = self.UNVERIFIED
+        with self.assertRaisesRegex(oe.EvidenceError, "attestation is unverified"):
+            oe.verify(signed, b, att)
+
+    def test_each_offline_check_of_the_fetch_refuses(self):
+        b, att = self.order[0], fx.attempt()
+        good = fx.evidence(b)
+        oe.verify(good, b, att)  # the fixtures' attestation, which only the test-only hook accepts
+        url = "https://status.anthropic.com/api/v2/incidents/inc-test-0001.json"
+        cases = {
+            "no provenance": (("provenance",), None, "no provenance"),
+            "another host": (("provenance", "request_url"), url.replace("status.anthropic.com", "status.example.com"),
+                             "allowed official status host"),
+            "the other provider's host": (("provenance", "request_url"),
+                                          url.replace("status.anthropic.com", "www.githubstatus.com"),
+                                          "allowed official status host"),
+            "plain http": (("provenance", "request_url"), url.replace("https", "http"), "allowed official"),
+            "a port": (("provenance", "request_url"), url.replace(".com/", ".com:8443/"), "allowed official"),
+            "a query": (("provenance", "request_url"), url + "?x=1", "allowed official"),
+            "a user": (("provenance", "request_url"), url.replace("https://", "https://u@"), "allowed official"),
+            "a path naming another incident": (("provenance", "request_url"), url.replace("inc-test-0001", "inc-2"),
+                                               "per-incident API URL of the cited incident"),
+            "the list of incidents": (("provenance", "request_url"),
+                                      "https://status.anthropic.com/api/v2/incidents.json", "per-incident API URL"),
+            "a digest mismatch": (("provenance", "response_sha256"), "ee" * 32, "SHA-256 of the raw JSON"),
+            "a digest that is not hex": (("provenance", "response_sha256"), "x", "SHA-256 of the raw JSON"),
+            "fetched before the attempt closed": (("provenance", "fetched_utc"), "2026-12-01T10:19:59Z",
+                                                  "before the block attempt closed"),
+            "a run ID of zero": (("provenance", "attestation", "workflow_run_id"), 0, "workflow run ID"),
+            "a run ID that is text": (("provenance", "attestation", "workflow_run_id"), "8000000001",
+                                      "workflow run ID"),
+            "a boolean run ID": (("provenance", "attestation", "workflow_run_id"), True, "workflow run ID"),
+            "a workflow path outside the workflows": (("provenance", "attestation", "workflow_path"), "run.yml",
+                                                      "workflow path"),
+            "a short commit": (("provenance", "attestation", "workflow_commit"), "c0ffee", "40-hex commit"),
+            "a bundle digest that is not hex": (("provenance", "attestation", "bundle_sha256"), "b", "bundle"),
+            "an unverified attestation": (("provenance", "attestation", "bundle_sha256"), self.UNVERIFIED,
+                                          "attestation is unverified"),
+        }
+        for name, (path, value, why) in cases.items():
+            with self.subTest(case=name):
+                with self.assertRaisesRegex(oe.EvidenceError, why):
+                    oe.verify(self.edit(good, path, value), b, att)
+        # Fetched after the verdict entry (when the log gives one): refused; at the verdict's time: accepted.
+        with self.assertRaisesRegex(oe.EvidenceError, "after the block's replacement verdict"):
+            oe.verify(good, b, dict(att, verdict_utc="2026-12-01T10:19:59Z"))
+        oe.verify(good, b, dict(att, verdict_utc="2026-12-01T10:20:00Z"))
+        # The allow-list holds the Anthropic page's new host too, by an explicit entry.
+        oe.verify(self.edit(good, ("provenance", "request_url"), url.replace("anthropic", "claude")), b, att)
+
+    def unverified(self, verdict):
+        sched, log, store, scores, ev, head = self.stage(verdict)
+        ev[self.b]["provenance"]["attestation"]["bundle_sha256"] = self.UNVERIFIED
+        return sched, log, store, scores, ev, head
+
+    def test_an_unverified_attestation_gives_not_eligible_everywhere(self):
+        answers = self.readers(*self.unverified(("not_replaced", self.order[0], "not_eligible", None)))
+        self.assertEqual(answers, {"final_block_states": None, "resolver": None, "analyze": None, "gate": None})
+        answers = self.readers(*self.unverified(("replaced", self.order[0], None, "x")))
+        for name, answer in answers.items():
+            with self.subTest(reader=name):
+                self.assertRegex(answer or "", "not replacement-eligible: the incident's attestation is unverified")
+
+    def test_the_hook_is_unreachable_outside_the_tests(self):
+        production = []
+        for root in (HARNESS, LIVE):
+            for name in sorted(os.listdir(root)):
+                if name.endswith(".py") and not name.startswith("test_") and name not in ("a6_fixtures.py",
+                                                                                         "h5_fixtures.py"):
+                    with open(os.path.join(root, name), encoding="utf-8") as h:
+                        production.append((name, h.read()))
+        self.assertGreater(len(production), 20)
+        for name, text in production:
+            with self.subTest(module=name):
+                # No production module imports the fixtures, nor names the hook (outage_evidence defines it).
+                self.assertIsNone(re.search(r"^\s*(import|from)\s+a6_fixtures", text, re.M))
+                self.assertFalse(name != "outage_evidence.py" and "_ATTESTATION_VERIFIER" in text)
+        source = dict(production)["outage_evidence.py"]
+        self.assertEqual(source.count("_ATTESTATION_VERIFIER = "), 1)  # its definition: None
+        self.assertIn("_ATTESTATION_VERIFIER = None", source)
+        self.assertIsNone(re.search(r"os\.environ|getenv", source))  # no environment variable reaches it
+        # A fresh process (as every command line is) has no verifier, so the same perfect record is refused there.
+        proc = self.cli("-I", "-c", f"import sys; sys.path.insert(0, {HARNESS!r}); import outage_evidence as o; "
+                                    "print(o._ATTESTATION_VERIFIER)")
+        self.assertEqual(proc.stdout.strip(), "None")
+        b = self.order[0]
+        log_path = self.path("log.jsonl")
+        td.write_log(log_path, self.sched, [("started", b, None, None), ("stop", None, "external_outage", None),
+                                            ("cancelled", b, "external_outage", None)])
+        record = fx.for_attempt(schedule.load_block_log(log_path), b, run_id=self.control(b)["run_id"])
+        schedule.replace_block_verified(copy.deepcopy(self.sched), b, "x", schedule.load_block_log(log_path), record)
+        proc = self.cli(os.path.join(HARNESS, "schedule.py"), "replace-block", "--schedule",
+                        self.dump("s.json", json.dumps(self.sched, indent=2) + "\n"), "--block", b, "--reason", "x",
+                        "--block-log", log_path, "--outage-evidence", self.dump("ev.json", record))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("attestation is unverified", proc.stderr)
+
+
+class G2MergeTests(td.PerBlockStoreBase):
+    """G2 at merge: a replaced block whose record's attestation is unverified is not eligible there either."""
+
+    def test_merge_refuses_a_replacement_whose_attestation_is_unverified(self):
+        ev = copy.deepcopy(self.evidence)
+        ev[self.paired]["provenance"]["attestation"]["bundle_sha256"] = "dd" * 32
+        roots = [s.root for s in self.stores.values()]
+        with self.assertRaisesRegex(d.DispatchError, "not replacement-eligible: the incident's attestation is "
+                                                     "unverified"):
+            d.merge(schedule.schedule_bytes(self.sched), self.log_bytes, roots, self.path("m"), ev)
 
 
 if __name__ == "__main__":
