@@ -807,11 +807,10 @@ def main(argv=None):
         return 2
     try:
         verify(record, args.block, schedule.block_attempt(log, args.block))
-    except EvidenceUnreadable as exc:  # the raw incident JSON (B6): unreadable, exit 2, never a traceback
-        print(f"outage evidence: unreadable: {exc}")
-        return 2
-    except EvidenceRefused as exc:  # A6.11 (F4): malformed or contradicting: refused (exit 2), never NOT ELIGIBLE
-        print(f"outage evidence: refused: {exc}")
+    except EvidenceRefused as exc:
+        # The raw incident JSON unreadable (B6), or, A6.11 (F4), a record malformed or contradicting itself or a source
+        # it is bound to: exit 2, never NOT ELIGIBLE and never a traceback.
+        print(f"outage evidence: {'unreadable' if isinstance(exc, EvidenceUnreadable) else 'refused'}: {exc}")
         return 2
     except EvidenceError as exc:
         print(f"outage evidence: NOT ELIGIBLE: {exc}")
