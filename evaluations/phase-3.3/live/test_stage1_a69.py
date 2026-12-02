@@ -236,7 +236,8 @@ class G6StopCutSandboxTests(Base):
         b = self.paired[0]
         steps = []
         for x in self.order:
-            steps += [("started", x, None, None), ("stop", None, "operator", None), ("stopped", x, "stop", None),
+            # A6.12: a launcher's STOP, which the runner's decision establishes (an operator's is classed unknown).
+            steps += [("started", x, None, None), ("stop", None, "launcher_error", None), ("stopped", x, "stop", None),
                       ("stop_cleared", None, None, "reviewed")] if x == b else td.ran(x)
         log = self.log(steps)
         attempts = self.attempts()
@@ -244,7 +245,8 @@ class G6StopCutSandboxTests(Base):
         fx.with_runner_decisions(attempts, log, self.sched)
         rec = s1.resolve(self.sched, attempts, d.block_events(log, self.sched, None, fx.listing(log)), block_log=log, deployments=fx.listing(log))
         s = rec["summary"]
-        self.assertEqual(s["infrastructure_invalid_by_class"], {"operator": {"control": 1, "treatment": 1}})
+        self.assertEqual(s["infrastructure_invalid_by_class"],
+                         {"launcher_infrastructure": {"control": 1, "treatment": 1}})
         self.assertEqual((s["infrastructure_invalid_attempts"], s["cut_by_stop"], rec["blocks"][b]), (2, 2, "stopped"))
         self.assertEqual(s["sandbox_failures"], 1)  # the separate diagnostic
         self.assertIs(rec["stop_required"], True)  # decision 7's STOP still holds until the review
@@ -269,8 +271,9 @@ class B7StopCutClassTests(Base):
         attempts = fx.with_runner_decisions(self.attempts(), log, self.sched)
         s = s1.resolve(self.sched, attempts, events, block_log=log, deployments=fx.listing(log))["summary"]
         by_class = {c: sum(v.values()) for c, v in s["infrastructure_invalid_by_class"].items()}
+        # A6.12 (GPT round 5, finding 2): no runner decision establishes an operator's STOP, so its class is unknown.
         self.assertEqual(by_class, {"launcher_infrastructure": len(self.blocks[first]),
-                                    "operator": len(self.blocks[last])})
+                                    "unknown": len(self.blocks[last])})
 
 
 class ScopeWithProviderErrorTests(Base):
@@ -938,17 +941,23 @@ class WholeStageClosingTests(OutageStage):
         sched, log, store, scores, ev = self.relabelled(honest=True)
         attempts = si.build([(store.results(), store.root)], scores)
         first = self.blocks[self.order[0]][0]["run_id"]
-        self.assertEqual(attempts[first]["runner_decisions"], [fx.runner_decision("external_outage")])  # A6.11
+        # A6.12: a capture without the runner's decision record gives after_run's decisions without a STOP file.
+        self.assertEqual(attempts[first]["runner_options"],
+                         {"recorded": False, "decisions": [fx.runner_decision("external_outage")]})
         events = d.block_events(log, sched, ev, fx.listing(log))
-        for name, value in (("missing", None), ("malformed", [{"action": "stop"}]), ("not a list", "stop"),
-                            ("empty", [])):
+        stop = fx.runner_decision("external_outage")
+        for name, value in (("missing", None), ("malformed", {"recorded": False, "decisions": [{"action": "stop"}]}),
+                            ("a list", [stop]), ("empty", {"recorded": False, "decisions": []}),
+                            ("an int for a bool", {"recorded": 0, "decisions": [stop]}),
+                            ("two recorded", {"recorded": True, "decisions": [stop, fx.runner_decision()]}),
+                            ("an extra key", {"recorded": False, "decisions": [stop], "note": "x"})):
             with self.subTest(decision=name):
                 bad = copy.deepcopy(attempts)
                 if value is None:
-                    del bad[first]["runner_decisions"]  # attempts written before A6.11
+                    del bad[first]["runner_options"]  # attempts written before A6.12
                 else:
-                    bad[first]["runner_decisions"] = value
-                with self.assertRaisesRegex(s1.ContractError, "no well-formed runner_decisions"):
+                    bad[first]["runner_options"] = value
+                with self.assertRaisesRegex(s1.ContractError, "no well-formed runner_options"):
                     s1.resolve(sched, bad, events, outage_evidence_by_block=ev, block_log=log,
                                deployments=fx.listing(log))
         # A run with no attempt at all reads as a run without a capture, as analyze.py reads a missing capture: the
@@ -1045,14 +1054,15 @@ class B8StaleTextTests(unittest.TestCase):
 
 
 class G8ContractTests(unittest.TestCase):
-    """G8: A6.8 removed and renamed summary fields, so the record's contract is v6."""
+    """G8: A6.8 removed and renamed summary fields, so the record's contract is v6. A6.12 added the record's
+    attempts_source (GPT round 5, choice 9), so it is v7."""
 
     def test_the_contract_is_v6(self):
-        self.assertEqual(s1.CONTRACT, "STAGE1-RECORD.md v6")
+        self.assertEqual(s1.CONTRACT, "STAGE1-RECORD.md v7")
         runs = tr.pair("b1")
         attempts = {r["run_id"]: tr.ok(True) for r in runs}
         r = tr.Stage1RecordTests.resolve(self, runs, attempts, {"b1": tr.done()})
-        self.assertEqual(r["contract"], "STAGE1-RECORD.md v6")
+        self.assertEqual(r["contract"], "STAGE1-RECORD.md v7")
         for gone in ("infrastructure_invalid_rate", "infrastructure_rate_denominator"):
             self.assertNotIn(gone, r["summary"])
 
@@ -1199,7 +1209,7 @@ class ClosingRuleTests(Base):
         store.native(first, status={"valid": False, "invalid_reasons": ["launcher stopped at step 'token-leak'"]})
         fx.ended_on(store.cap(first), fx.USAGE_TRANSCRIPT)
         # A6.10 (1.3), A6.11 (F2): the exact STOP the runner gives (the token scan: exit 21).
-        self.assertEqual([x["stop_cause"] for x in d.capture_decisions(store.cap(first), first)],
+        self.assertEqual([x["stop_cause"] for x in d.capture_options(store.cap(first), first)["decisions"]],
                          ["isolation_failure"])
         self.assertIsNone(d.closing_problem(log, self.sched, b, capture))
         store.native(first)  # the launcher reached its end: the usage limit decides, never a STOP cut

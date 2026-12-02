@@ -27,7 +27,8 @@ No model, no network, no credential: everything here reads files and prints; not
         A usage limit, rate limit, outage-type error (external_outage, replaceable only with verified outage
         evidence) or unknown error that ended a session, from its stream-json transcript; "none" otherwise.
     stage1_dispatch.py after-run --exit N --capture DIR --run-id R --task T --group G [--stop-file F]
-        What the block runner does after one run: continue, cancel the block (D4) or stop the stage.
+        What the block runner does after one run: continue, cancel the block (D4) or stop the stage. A6.12: the
+        decision, the exit and whether the STOP file existed are recorded in the run's capture (runner-decision.json).
     stage1_dispatch.py merge --schedule FINAL --log F --deployments F --store DIR [--store DIR ...] --out NEW_DIR
                              [--outage-evidence F]
         One analysis store (sealed/schedule.json, sealed/block-log.jsonl, captures/) from the per-block stores, for
@@ -563,14 +564,17 @@ _API_EXIT = re.compile(r"api_checks exit (-?[0-9]+)")
 OTHER_EXIT = 3  # any exit code launch-run-cc.sh does not name (after_run: a launcher_error STOP)
 
 
+NAMED_EXITS = (0, 1, 2, 20, 21, 22)  # the exit codes launch-run-cc.sh names; any other is OTHER_EXIT to after_run
+
+
 def possible_exits(capture):
-    """A6.11 (breaker 5, F2): the launcher exits (launch-run-cc.sh) that leave this capture, which does not record
-    the exit code (part B records it): a run that reached its end (no launcher stop) exits 0 or 1, run_status.py's
-    verdict (exit 22, the Bash sandbox, leaves sandbox_failures in export-checks.json, which run_decision reads
-    itself); a launcher stop at the token scan exits 21; at a subscription auth check that ran and failed, 20; at any
-    other step 1 (die), 2 or any other code (a command that failed under `set -e`, or a signal); a run whose
-    run-status.json is missing or unreadable (the launcher writes one on every exit path it reaches) 0, 1 or any
-    other code (killed before or while writing it)."""
+    """A6.11 (breaker 5, F2): the launcher exits (launch-run-cc.sh) that leave this capture: a run that reached its end
+    (no launcher stop) exits 0 or 1, run_status.py's verdict, or, A6.12, 22 alone when the Bash sandbox could not
+    start (sandbox_failures in export-checks.json: the launcher exits 22 on exactly this, never 0 or 1); a launcher
+    stop at the token scan exits 21; at a subscription auth check that ran and failed, 20; at any other step 1 (die),
+    2 or any other code (a command that failed under `set -e`, or a signal); a run whose run-status.json is missing or
+    unreadable (the launcher writes one on every exit path it reaches) 0, 1 or any other code (killed before or while
+    writing it). A6.12: the exit the runner's decision record names must be one of these."""
     status = results_record._load(os.path.join(capture, "run-status.json"))
     if status is None:
         return (0, 1, OTHER_EXIT)
@@ -583,33 +587,103 @@ def possible_exits(capture):
         if steps == ["auth-check"] and len(api) == 1 and api[0] not in (0, 99):
             return (20,)
         return (1, 2, OTHER_EXIT)
+    checks = results_record._load(os.path.join(capture, "export-checks.json"))
+    if isinstance(checks, dict) and checks.get("sandbox_failures") not in (None, 0):
+        return (22,)
     return (0, 1)
 
 
-def capture_decisions(capture, run, stop_file=False):
-    """A6.11 (breaker 5, F2): the block runner's possible decisions for one run, computed by after_run itself over
-    the inputs its capture records (possible_exits) and the store's STOP file (`stop_file`: the STOP may have been
-    there when the run ended, or written after it, so both are read): None when the run has no capture (it never
-    started), else the list of distinct decisions. stage1_inputs.py records it for every attempt (`runner_decisions`),
-    so the resolver applies the same rule (stage1_record.closing_rule) as merge and analyze.py."""
+# A6.12 (GPT round 5, finding 1): the block runner's own record of each decision, written into the run's capture when
+# it decides (record_decision; the `after-run` command the workflow calls), and part of the capture part B attests.
+DECISION_RECORD = "runner-decision.json"
+DECISION_KIND = "aqd-phase-3.3-runner-decision"
+DECISION_SCHEMA = 1
+DECISION_RECORD_KEYS = ("kind", "schema_version", "run_id", "exit_code", "stop_file_present", "decision")
+
+
+def record_decision(exit_code, capture, run_id, task, group, stop_file_present):
+    """after_run's decision, written as the run's decision record (DECISION_RECORD) into its capture directory, with
+    the launcher's exit code and whether the STOP file existed when the runner decided. A run is decided once: an
+    existing record is never replaced. A run whose launcher left no capture directory (refused before it created
+    one) gets no record: there is nothing to bind it to. Returns the decision."""
+    decision = after_run(exit_code, capture, run_id, task, group, stop_file_present)
+    if os.path.isdir(capture):
+        record = {"kind": DECISION_KIND, "schema_version": DECISION_SCHEMA, "run_id": run_id, "exit_code": exit_code,
+                  "stop_file_present": bool(stop_file_present), "decision": decision}
+        try:
+            with open(os.path.join(capture, DECISION_RECORD), "x", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, sort_keys=True) + "\n")
+        except FileExistsError:
+            raise DispatchError(f"{run_id}: the run was already decided ({DECISION_RECORD} exists)") from None
+    return decision
+
+
+def recorded_decision(capture, run, stop_file=False):
+    """A6.12 (GPT round 5, finding 1): the decision the block runner recorded for `run` in its capture
+    (DECISION_RECORD), checked against the capture: None when the capture has no record; raises DispatchError when
+    the record is unreadable or malformed, names another run, names an exit the capture cannot have
+    (possible_exits), records a STOP file the store (`stop_file`) does not hold, or records a decision other than
+    after_run's for its own exit, capture and STOP file."""
+    path = os.path.join(capture, DECISION_RECORD)
+    if not os.path.lexists(path):
+        return None
+    raw = outage_evidence._regular_bytes(path)
+    try:
+        record = outage_evidence.loads(raw if raw is not None else b"", "the runner's decision record")
+    except outage_evidence.EvidenceError as exc:
+        raise DispatchError(f"{run['run_id']}: {exc}") from None
+    if not isinstance(record, dict) or sorted(record) != sorted(DECISION_RECORD_KEYS) \
+            or record["kind"] != DECISION_KIND or not outage_evidence.same(record["schema_version"], DECISION_SCHEMA) \
+            or not outage_evidence.same(record["run_id"], run["run_id"]) \
+            or type(record["exit_code"]) is not int or not 0 <= record["exit_code"] <= 255 \
+            or type(record["stop_file_present"]) is not bool or not stage1_record.decision_shape(record["decision"]):
+        raise DispatchError(f"{run['run_id']}: the runner's decision record is malformed or names another run")
+    code = record["exit_code"]
+    if (code if code in NAMED_EXITS else OTHER_EXIT) not in possible_exits(capture):
+        raise DispatchError(f"{run['run_id']}: the runner's decision record names exit {code}, which the launcher "
+                            f"never leaves with this capture (possible: {list(possible_exits(capture))})")
+    if record["stop_file_present"] and not stop_file:
+        raise DispatchError(f"{run['run_id']}: the runner's decision record says a STOP file existed when it decided, "
+                            "but the store holds none (STORE/sealed/STOP)")
+    expected = after_run(code, capture, run["run_id"], run["task"], run["group"], record["stop_file_present"])
+    if not outage_evidence.same(record["decision"], expected):
+        raise DispatchError(f"{run['run_id']}: the runner's decision record is not after_run's decision for its exit "
+                            f"{code}, its capture and its STOP file ({stage1_record.closing_text(expected)})")
+    return record["decision"]
+
+
+def capture_options(capture, run, stop_file=False):
+    """A6.12 (GPT round 5, finding 1): what one run's capture tells the closing rule (stage1_record.closing_rule):
+    None when the run has no capture (it never started); {"recorded": true, "decisions": [the runner's recorded
+    decision]} when the capture holds the runner's decision record (recorded_decision: raises DispatchError on one
+    that contradicts its capture); otherwise, the job lost before the runner decided, {"recorded": false,
+    "decisions": after_run's decisions over the exits that leave the capture, without a STOP file}. A STOP file the
+    store holds now is never read as one the runner saw: only the record says whether it did (A6.11's reading of
+    both is gone). stage1_inputs.py records it for every attempt (`runner_options`), so the resolver applies the
+    same rule as merge and analyze.py."""
     if not os.path.isdir(capture):
         return None
+    decision = recorded_decision(capture, run, stop_file)
+    if decision is not None:
+        return {"recorded": True, "decisions": [decision]}
     out = []
     for code in possible_exits(capture):
-        for stop in ((False, True) if stop_file else (False,)):
-            decision = after_run(code, capture, run["run_id"], run["task"], run["group"], stop)
-            if decision not in out:
-                out.append(decision)
-    return out
+        decision = after_run(code, capture, run["run_id"], run["task"], run["group"], False)
+        if decision not in out:
+            out.append(decision)
+    return {"recorded": False, "decisions": out}
 
 
 def closing_problem(log, sched, block, capture_dir, stop_file=False):
     """A6.9 (B3b, the independent review of 6932857): why block `block`'s closing entry in the log is not what its
-    runs' captures give, or None: stage1_record.closing_rule (the one rule; the resolver applies it to the decisions
-    stage1_inputs.py records) on each run's possible decisions computed from its capture directory, capture_dir(run_id),
-    and the store's STOP file (A6.11)."""
-    return stage1_record.closing_rule(log, sched, block,
-                                      lambda run: capture_decisions(capture_dir(run["run_id"]), run, stop_file))
+    runs' captures give, or None: stage1_record.closing_rule (the one rule; the resolver applies it to the options
+    stage1_inputs.py records) on each run's capture_options, from its capture directory, capture_dir(run_id), and
+    whether the store holds a STOP file (A6.12: only to check a decision record that says the runner saw one)."""
+    try:
+        return stage1_record.closing_rule(log, sched, block,
+                                          lambda run: capture_options(capture_dir(run["run_id"]), run, stop_file))
+    except DispatchError as exc:
+        return f"block {block}: {exc}"
 
 
 # ------------------------------------------------------------------ the analysis store
@@ -709,7 +783,7 @@ def merge(final_bytes, log_bytes, stores, out, outage_evidence=None, deployments
                if os.path.exists(os.path.join(store, "sealed", "STOP"))]
     if stopped:
         # A6.11 (breaker 5, F2): the runner's decision depends on a STOP file, so analyze.py reads the closings with
-        # the STOP files the per-block stores held.
+        # the STOP files the per-block stores held (A6.12: to check a decision record that says the runner saw one).
         _write_new(os.path.join(out, "sealed", "STOP"), ("STOP files of the per-block stores: " + ", ".join(stopped)
                                                         + "\n").encode("utf-8"))
     for block, (store, names) in sorted(seen.items()):
@@ -880,7 +954,9 @@ def _run(args):
         return 0
     if args.command == "after-run":
         stop = bool(args.stop_file) and os.path.exists(args.stop_file)
-        print(json.dumps(after_run(args.exit, args.capture, args.run_id, args.task, args.group, stop), sort_keys=True))
+        # A6.12: the decision is recorded in the run's capture (record_decision) before it is printed.
+        decision = record_decision(args.exit, args.capture, args.run_id, args.task, args.group, stop)
+        print(json.dumps(decision, sort_keys=True))
         return 0
     if args.command == "merge":
         evidence = _load_evidence(args.outage_evidence) if args.outage_evidence else None

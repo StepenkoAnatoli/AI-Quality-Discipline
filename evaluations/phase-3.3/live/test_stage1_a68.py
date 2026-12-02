@@ -132,9 +132,11 @@ class StopCutTests(Base):
         return b, self.log(steps)
 
     def test_each_launcher_or_operator_stop_counts_by_class(self):
+        # A6.12 (GPT round 5, finding 2): a STOP's class is the cause a runner's decision establishes; none names an
+        # operator, so an operator's STOP is classed unknown (STOP_CUT_CLASS still maps it, for a decision that would).
         expected = {"isolation_failure": "launcher_infrastructure", "auth_blocked": "launcher_infrastructure",
                     "launcher_refused": "launcher_infrastructure", "launcher_error": "launcher_infrastructure",
-                    "operator": "operator"}
+                    "operator": "unknown"}
         self.assertEqual(set(s1.STOP_CUT_CLASS), set(schedule.LAUNCHER_STOP_CAUSES))
         for cause, cls in expected.items():
             with self.subTest(cause=cause):

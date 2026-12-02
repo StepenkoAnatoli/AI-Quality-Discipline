@@ -461,7 +461,8 @@ class ExactClosingTests(Base):
         # A capture whose record is missing cannot tell why (a runner killed mid-run leaves the same): an operator
         # STOP or an interruption stands, never `completed` or a cause only a capture shows.
         os.remove(os.path.join(store.cap(first), "run-status.json"))
-        self.assertIn("missing_record", [x["block_cause"] for x in d.capture_decisions(store.cap(first), first)])
+        self.assertIn("missing_record", [x["block_cause"]
+                                         for x in d.capture_options(store.cap(first), first)["decisions"]])
         for steps, ok in ((self.closing("operator", "stopped"), True),
                           (self.closing("operator_cancel", "cancelled", "operator_cancel"), True),
                           (self.closing("sandbox_failure", "cancelled", "sandbox_failure"), False)):

@@ -112,29 +112,47 @@ def runner_decision(cause=None):
     return {"action": "stop", "block_event": "cancelled", "block_cause": cause, "stop_cause": cause}
 
 
+def recorded(decision):
+    """A6.12: what stage1_inputs.py records for a run whose capture holds the runner's decision record."""
+    return {"recorded": True, "decisions": [decision]}
+
+
+def stopped(stop_cause):
+    """after_run's decision that stops the block under a STOP with `stop_cause`."""
+    return {"action": "stop", "block_event": "stopped", "block_cause": "stop", "stop_cause": stop_cause}
+
+
 def with_runner_decisions(attempts, log, sched):
-    """The attempts (stage1_record.resolve's input) with the runner decision stage1_inputs.py records from captures
-    that agree with the log's closing entries (A6.9, B3b): every run of a completed or STOP-cut block continued; a
-    cancelled block's first run decided its cause, and its later runs never started. An attempt that already carries
-    a decision keeps it. Tests of the closing rule itself build real captures instead. A6.10 (1.4): each attempt also
-    gets the capture_record stage1_inputs.py rebuilds from a capture that agrees with its results entry (a copy of
-    it), unless it has one."""
+    """The attempts (stage1_record.resolve's input) with what stage1_inputs.py records from captures that agree with
+    the log's closing entries (A6.9, B3b; A6.12: each capture holding the runner's decision record): every run of a
+    completed block continued; a cancelled block's first run decided its cause, and its later runs never started; a
+    block a launcher STOP cut was stopped by its first run's decision, and one an operator's STOP cut (no runner
+    decision names an operator) has no run the runner decided, so its class is unknown (A6.12). An attempt that
+    already carries runner options keeps them. Tests of the closing rule itself build real captures instead. A6.10
+    (1.4): each attempt also gets the capture_record stage1_inputs.py rebuilds from a capture that agrees with its
+    results entry (a copy of it), unless it has one."""
     for entry in attempts.values():
         if isinstance(entry, dict) and "capture_record" not in entry:
             entry["capture_record"] = copy.deepcopy(entry.get("results"))
     for block, (state, cause) in log["state"].items():
         runs = sorted((r for r in sched["runs"] if r["block"] == block), key=lambda r: r["order"])
+        stop = log["stop_cut"].get(block) if state == "stopped" else None
         for i, run in enumerate(runs):
             entry = attempts.get(run["run_id"])
-            if not isinstance(entry, dict) or "runner_decisions" in entry:
+            if not isinstance(entry, dict) or "runner_options" in entry:
                 continue
-            if state == "cancelled":  # A6.11: the runner's possible decisions, a list (null: no capture)
-                entry["runner_decisions"] = [runner_decision(cause)] if i == 0 else None
-            elif state in ("completed", "stopped"):
-                entry["runner_decisions"] = [runner_decision()]
+            if state == "cancelled":
+                entry["runner_options"] = recorded(runner_decision(cause)) if i == 0 else None
+            elif state == "completed":
+                entry["runner_options"] = recorded(runner_decision())
+            elif state == "stopped" and stop in LAUNCHER_STOPS:
+                entry["runner_options"] = recorded(stopped(stop)) if i == 0 else None
             else:
-                entry["runner_decisions"] = None
+                entry["runner_options"] = None
     return attempts
+
+
+LAUNCHER_STOPS = ("isolation_failure", "auth_blocked", "launcher_refused", "launcher_error")
 
 
 def provenance(provider, incident_id, raw, fetched, bundle=ATTESTATION_BUNDLE, host=None, **over):

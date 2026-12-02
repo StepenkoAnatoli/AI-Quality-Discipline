@@ -323,7 +323,9 @@ class RunnerClosingMatrixTests(a610.Base):
     STOP file. One matrix: each launcher exit (0, 1, 20, 21, 22, any other), with and without a STOP file, and each run
     outcome (clean, killed, a limit, an outage, a sandbox failure, a missing or a cut-short record). The log after_run
     writes is accepted by merge, analyze.py and the Stage 1 record, and an operator STOP in place of a cause the
-    capture proves is refused by all three."""
+    capture proves is refused by all three. A6.12 (GPT round 5, finding 1): each case carries the decision record the
+    runner writes (stage1_dispatch.record_decision), for each exit the capture can come from and the STOP file as the
+    runner saw it (the launcher writes its own on exits 20, 21 and 22), and every relabelling is refused."""
 
     KILLED, TIMEOUT_REASON = a610.ExactClosingTests.KILLED, a610.ExactClosingTests.TIMEOUT_REASON
     OTHER = 3  # an exit code the launcher does not name (stage1_dispatch.OTHER_EXIT; after_run: launcher_error)
@@ -388,28 +390,43 @@ class RunnerClosingMatrixTests(a610.Base):
                     continue  # the launcher writes run-status.json on the paths that exit 20, 21 and 22
                 if code == 20 and outcome != "clean":
                     continue  # the subscription auth check fails before the session
-                for stop in ((False, True) if code in (0, 1) else (False,)):
+                for stop in ((True,) if code in (20, 21, 22) else (False, True)):  # 20, 21, 22: the launcher's STOP
                     yield outcome, code, stop
 
+    @staticmethod
+    def decide(store, run, code, stop):
+        """The runner's decision for `run`, recorded in its capture as the block runner records it (A6.12)."""
+        path = os.path.join(store.cap(run), d.DECISION_RECORD)
+        if os.path.exists(path):
+            os.remove(path)
+        return d.record_decision(code, store.cap(run), run["run_id"], run["task"], run["group"], stop)
+
     def prepare(self, outcome, code, stop):
-        """Shape block A's first run in the whole store and in A's own store, as the launcher leaves it."""
+        """Shape block A's first run in the whole store and in A's own store, as the launcher leaves it, with the STOP
+        file and the runner's decision record; None when the launcher never leaves that capture on that exit."""
         for store in (self.whole, self.stores[self.a]):
             self.shape(store, outcome, code)
+        if (code if code in d.NAMED_EXITS else d.OTHER_EXIT) not in d.possible_exits(self.whole.cap(self.first)):
+            return None
+        decisions = []
+        for store in (self.whole, self.stores[self.a]):
             stop_path = os.path.join(store.root, "sealed", "STOP")
             if stop:
                 with open(stop_path, "w") as h:
                     h.write("STOP\n")
             elif os.path.exists(stop_path):
                 os.remove(stop_path)
-        decision = d.after_run(code, self.whole.cap(self.first), self.first["run_id"], self.first["task"],
-                               self.first["group"], stop)
-        for store in (self.whole, self.stores[self.a]):
+            decisions.append(self.decide(store, self.first, code, stop))
             for run in self.later:  # the runner spends A's later runs only when the first continues
-                if decision["action"] == "continue":
+                if decisions[-1]["action"] == "continue":
                     store.native(run)
+                    self.decide(store, run, 0, stop)
                 elif os.path.isdir(store.cap(run)):
                     shutil.rmtree(store.cap(run))
-        return decision
+        self.assertEqual(decisions[0], decisions[1])
+        self.assertEqual(decisions[0], d.after_run(code, self.whole.cap(self.first), self.first["run_id"],
+                                                   self.first["task"], self.first["group"], stop))
+        return decisions[0]
 
     def steps(self, decision):
         a = self.a
@@ -455,7 +472,7 @@ class RunnerClosingMatrixTests(a610.Base):
     def test_analyze_reads_the_merged_stores_stop_file(self):
         # Exit 1 with a STOP file and a session the timeout killed while retrying: after_run stops the block under a
         # launcher_error STOP. merge carries the per-block store's STOP file into the merged store, where analyze.py
-        # reads it; without it, the merged store would allow only `cancelled timeout`.
+        # reads it; without it, the runner's decision record (which says it saw one) is refused (A6.12).
         decision = self.prepare("killed", 1, True)
         self.assertEqual((decision["block_event"], decision["stop_cause"]), ("stopped", "launcher_error"))
         log = self.log(self.steps(decision))
@@ -468,26 +485,31 @@ class RunnerClosingMatrixTests(a610.Base):
         self.assertTrue(os.path.exists(os.path.join(out, "sealed", "STOP")))
         analyze.resolve_slots(self.sched, os.path.join(out, "captures"), self.scores, log, {}, fx.listing(log))
         os.remove(os.path.join(out, "sealed", "STOP"))
-        with self.assertRaisesRegex(analyze.AnalysisError, "timeout"):
+        with self.assertRaisesRegex(analyze.AnalysisError, "STOP file existed when it decided"):
             analyze.resolve_slots(self.sched, os.path.join(out, "captures"), self.scores, log, {}, fx.listing(log))
 
-    def test_every_closing_the_runner_writes_is_accepted_and_no_proven_cause_becomes_an_operator_stop(self):
-        relabels = 0
+    def test_every_closing_the_runner_writes_is_accepted_and_no_relabelling_is(self):
+        cases = 0
         for outcome, code, stop in self.cases():
             decision = self.prepare(outcome, code, stop)
+            if decision is None:
+                continue
+            cases += 1
             with self.subTest(outcome=outcome, exit=code, stop_file=stop, decision=decision):
                 self.assertEqual(self.readers(self.steps(decision)), {"analyze": None, "record": None, "merge": None})
-            possible = d.capture_decisions(self.whole.cap(self.first), self.first, stop)
-            if any(x["action"] == "continue" or x["block_cause"] == "missing_record" for x in possible):
-                continue  # the capture cannot tell an operator's STOP from the runner's here
-            relabels += 1
-            operator = self.steps({"action": "stop", "block_event": "stopped", "block_cause": "stop",
-                                   "stop_cause": "operator"})
-            with self.subTest(outcome=outcome, exit=code, stop_file=stop, relabelled="stop operator"):
-                answers = self.readers(operator)
-                self.assertEqual([k for k, v in answers.items() if v is None], [], answers)
-        self.assertGreater(relabels, 20)
-
+            # A6.12: the runner's record establishes every closing, so no other closing stands: an operator's STOP in
+            # place of its decision (after both runs continued, the STOP written after them: GPT's case), or the
+            # runner's own decision with another STOP file than the one it saw.
+            relabels = [{"action": "stop", "block_event": "stopped", "block_cause": "stop", "stop_cause": "operator"}]
+            other = d.after_run(code, self.whole.cap(self.first), self.first["run_id"], self.first["task"],
+                                self.first["group"], not stop)
+            if other != decision:
+                relabels.append(other)
+            for relabel in relabels:
+                with self.subTest(outcome=outcome, exit=code, stop_file=stop, relabelled=relabel):
+                    answers = self.readers(self.steps(relabel))
+                    self.assertEqual([k for k, v in answers.items() if v is None], [], answers)
+        self.assertEqual(cases, 49)  # the combinations the launcher can leave (possible_exits)
 
 class AttemptsFromTheStoresTests(a610.Base):
     """F3: the resolver trusted attempts.json: editing a run's `results` and `capture_record` alike (its runner
