@@ -173,6 +173,10 @@ class EvidenceTests(Base):
         for name, (record, attempt) in cases.items():
             with self.subTest(case=name):
                 block = b + "-R" if name == "a replacement block" else b
+                if name == "raw JSON that is not JSON":  # A6.10 (1.1): unreadable is refused, never just not eligible
+                    with self.assertRaises(oe.EvidenceUnreadable):
+                        oe.eligible(record, block, attempt)
+                    continue
                 self.assertFalse(oe.eligible(record, block, attempt))
 
     def test_the_command_line(self):

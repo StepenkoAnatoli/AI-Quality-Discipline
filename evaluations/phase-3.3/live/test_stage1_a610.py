@@ -140,9 +140,11 @@ class UnreadableEvidenceRefusesTests(td.PerBlockStoreBase):
             for reader, answer in answers.items():
                 with self.subTest(kind=kind, reader=reader):
                     self.assertRegex(answer or "", "unreadable")
+        record, attempt = self.bad(UNREADABLE["a repeated key"])[self.calib], schedule.block_attempt(self.log, self.calib)
         with self.assertRaises(oe.EvidenceUnreadable):  # the verifier, before any other check
-            oe.verify(self.bad(UNREADABLE["a repeated key"])[self.calib], self.calib,
-                      schedule.block_attempt(self.log, self.calib))
+            oe.verify(record, self.calib, attempt)
+        with self.assertRaises(oe.EvidenceUnreadable):  # the audit: its helper too, never just False
+            oe.eligible(record, self.calib, attempt)
 
     def files(self, text):
         """The command lines' inputs, with the outage evidence file's text as given."""

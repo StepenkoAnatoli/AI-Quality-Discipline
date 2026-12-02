@@ -632,8 +632,12 @@ def _dispatch_shows_the_error(dispatch, block, err, error_at, attempt):
 
 
 def eligible(record, block, attempt):
+    """True when verify accepts the record, False when it finds it not eligible. A6.10 (GPT round 4, 1.1, the audit):
+    an unreadable record raises EvidenceUnreadable, as it does from verify; it is never just False."""
     try:
         verify(record, block, attempt)
+    except EvidenceUnreadable:
+        raise
     except EvidenceError:
         return False
     return True
