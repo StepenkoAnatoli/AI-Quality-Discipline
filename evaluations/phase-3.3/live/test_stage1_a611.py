@@ -452,6 +452,25 @@ class RunnerClosingMatrixTests(a610.Base):
                                      self.path(f"merged-{len(os.listdir(self.tmp))}"), ev, deployments=listing))
         return out
 
+    def test_analyze_reads_the_merged_stores_stop_file(self):
+        # Exit 1 with a STOP file and a session the timeout killed while retrying: after_run stops the block under a
+        # launcher_error STOP. merge carries the per-block store's STOP file into the merged store, where analyze.py
+        # reads it; without it, the merged store would allow only `cancelled timeout`.
+        decision = self.prepare("killed", 1, True)
+        self.assertEqual((decision["block_event"], decision["stop_cause"]), ("stopped", "launcher_error"))
+        log = self.log(self.steps(decision))
+        for store in self.stores.values():
+            with open(os.path.join(store.root, "sealed", schedule.BLOCK_LOG_NAME), "wb") as h:
+                h.write(self.log_bytes)
+        out = self.path("merged-stop")
+        d.merge(schedule.schedule_bytes(self.sched), self.log_bytes, [s.root for s in self.stores.values()], out, {},
+                deployments=fx.listing(log))
+        self.assertTrue(os.path.exists(os.path.join(out, "sealed", "STOP")))
+        analyze.resolve_slots(self.sched, os.path.join(out, "captures"), self.scores, log, {}, fx.listing(log))
+        os.remove(os.path.join(out, "sealed", "STOP"))
+        with self.assertRaisesRegex(analyze.AnalysisError, "timeout"):
+            analyze.resolve_slots(self.sched, os.path.join(out, "captures"), self.scores, log, {}, fx.listing(log))
+
     def test_every_closing_the_runner_writes_is_accepted_and_no_proven_cause_becomes_an_operator_stop(self):
         relabels = 0
         for outcome, code, stop in self.cases():
