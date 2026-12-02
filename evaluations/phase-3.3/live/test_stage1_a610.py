@@ -148,6 +148,16 @@ class UnreadableEvidenceRefusesTests(td.PerBlockStoreBase):
         with self.assertRaises(oe.EvidenceUnreadable):  # the audit: its helper too, never just False
             oe.eligible(record, self.calib, attempt)
 
+    def test_unreadable_is_refused_whatever_else_the_record_fails(self):
+        # The raw incident is read before any other rule: an unreadable one is refused even when a rule the verifier
+        # checks earlier (here: a rate limit is not an outage-type error) would also find the record not eligible.
+        ev = self.bad(UNREADABLE["a repeated key"])
+        ev[self.calib]["run_error"]["error_type"] = "rate_limit_error"
+        with self.assertRaises(oe.EvidenceUnreadable):
+            schedule.eligibility_problem(self.log, ev, self.calib, self.sched)
+        with self.assertRaisesRegex(schedule.BlockLogError, "unreadable"):
+            schedule.final_block_states(self.log, self.sched, ev, fx.listing(self.log))
+
     def files(self, text):
         """The command lines' inputs, with the outage evidence file's text as given."""
         paths = {"ev": self.path(f"ev-{len(os.listdir(self.tmp))}.json")}
