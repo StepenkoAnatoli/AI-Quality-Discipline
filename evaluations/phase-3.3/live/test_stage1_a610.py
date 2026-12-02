@@ -421,6 +421,37 @@ class ExactClosingTests(Base):
                                     "block under a isolation_failure STOP")
         self.assert_accepted(self.readers(self.closing("isolation_failure", "stopped"), token_leak))
 
+    def test_the_exact_launcher_causes_and_where_the_capture_cannot_tell(self):
+        a = self.order[0]
+        first = self.blocks[a][0]
+        scores = self.path("scores-l")
+        os.makedirs(scores)
+        store = ts.Stage1Store(self.tmp, "launcher", self.sched, scores,
+                               skip={r["run_id"] for r in self.blocks[a][1:]})
+        capture = lambda rid: os.path.join(store.root, "captures", rid)  # noqa: E731
+        for reasons, decision in (
+                (["launcher stopped at step 'token-leak'"], "isolation_failure"),
+                (["api_checks exit 3", "launcher stopped at step 'auth-check'"], "auth_blocked"),
+                (["api_checks exit 99", "launcher stopped at step 'auth-check'"], s1.LAUNCHER_UNKNOWN),  # never ran
+                (["launcher stopped at step 'verify-pre'"], s1.LAUNCHER_UNKNOWN)):
+            with self.subTest(reasons=reasons):
+                store.native(first, status={"valid": False, "invalid_reasons": reasons})
+                got = d.capture_decision(store.cap(first), first)
+                self.assertEqual(got if isinstance(got, str) else got["stop_cause"], decision)
+                if decision == "auth_blocked":
+                    for stop, ok in (("auth_blocked", True), ("launcher_error", False), ("operator", False)):
+                        log = self.log(self.closing(stop, "stopped"))
+                        self.assertEqual(d.closing_problem(log, self.sched, a, capture) is None, ok, stop)
+        # A capture whose record is missing cannot tell why (a runner killed mid-run leaves the same): an operator
+        # STOP or an interruption stands, never `completed` or a cause only a capture shows.
+        os.remove(os.path.join(store.cap(first), "run-status.json"))
+        self.assertEqual(d.capture_decision(store.cap(first), first)["block_cause"], "missing_record")
+        for steps, ok in ((self.closing("operator", "stopped"), True),
+                          (self.closing("operator_cancel", "cancelled", "operator_cancel"), True),
+                          (self.closing("sandbox_failure", "cancelled", "sandbox_failure"), False)):
+            with self.subTest(closing=steps[2]):
+                self.assertEqual(d.closing_problem(self.log(steps), self.sched, a, capture) is None, ok)
+
     def test_where_the_capture_cannot_tell_the_operator_stop_stands(self):
         # The block's first run captured and continuing, the next never started (the STOP came between them): the
         # operator STOP stands, as before; the capture cannot tell otherwise.
@@ -529,6 +560,20 @@ class TerminalErrorTests(Base):
         forged["cited_run"]["terminal_error"] = fx.terminal("2026-12-01T10:04:00Z")
         oe.verify(forged, self.order[0], attempt)  # the fixtures' test-only attestation hook is set here
         self.assertRegex(oe.claim_problem(forged, oe.capture_facts(cap)), "terminal_error")
+
+    def test_the_terminal_error_is_the_last_retry_and_its_claim_has_its_shape(self):
+        two = fx.outage_transcript("2026-12-01T10:05:00Z").replace(
+            '{"type": "system", "subtype": "api_retry"',
+            '{"type": "system", "subtype": "api_retry", "error": "overloaded", "error_type": "api_error", '
+            '"error_status": 500, "request_id": "req_early", "timestamp": "2026-12-01T10:02:00Z"}\n'
+            '{"type": "system", "subtype": "api_retry"', 1)
+        cap = self.capture(two)
+        self.assertEqual(oe.capture_facts(cap)["terminal_error"], fx.terminal("2026-12-01T10:05:00Z"))
+        attempt = fx.attempt(start="2026-12-01T10:00:00Z", end="2026-12-01T10:20:00Z")
+        record = self.record(cap, "2026-12-01T10:05:00Z")
+        record["cited_run"]["terminal_error"] = {"utc": "2026-12-01T10:05:00Z"}
+        with self.assertRaisesRegex(oe.EvidenceError, "terminal_error is not null or an object"):
+            oe.verify(record, self.order[0], attempt)
 
     def test_a_capture_that_does_not_establish_the_error_is_never_eligible(self):
         attempt = fx.attempt(start="2026-12-01T10:00:00Z", end="2026-12-01T10:20:00Z")
