@@ -1819,3 +1819,154 @@ Every test fails at `d0c8dc0` (the A6.7 head). `d0c8dc0` also refused the struct
 **Broken on purpose (`PYTHONDONTWRITEBYTECODE=1`, the whole live suite, each rule broken alone in a copy of the worktree):** 103 rules, A6.9's 78 and 25 for A6.10: 1.6 (1), 1.1 (4), 1.4 (6), 1.3 (5), 1.2 (3), 1.5 (5) and the schema (1). Eight of A6.9's rules were moved to the code that now holds them (the one reader's recursion message, the session's limits, the closing rule, the decision `stage1_inputs.py` records, the stray deployment). While the rules were written, four had no test that reached them alone (the blocked auth check, a missing record's flexibility, the last retry, the claim's `terminal_error` shape); each got one before the run.
 - **The pass:** 102 of the 103 caught, the 78 of A6.9 among them. The survivor was the order of 1.1 (the raw incident read before any other rule): the verifier still read it later, and no test had an unreadable incident beside a rule checked earlier. It got that test (`test_unreadable_is_refused_whatever_else_the_record_fails`), and is caught. A test can only add refusals, so the other 102 stay caught.
 - The mutation script and its lists stay in the builder's scratch directory; they are not committed to the repository.
+
+**A6.11 Fixes from the independent review of e0d6b6b (breaker 5), and the owner's decision on timeouts (2026-12-02)**
+
+**How they were found:** an independent breaker reviewed `a0915fc..e0d6b6b` and found eight problems (F1 blocking) and four notes it had not proven; the orchestrator reproduced all eight at `e0d6b6b`. Each fix below is its own commit, with a regression test in `live/test_stage1_a611.py` (17 tests in 11 classes). 15 of them fail or error at `e0d6b6b` (checked by running the file against a copy of that commit). The other 2 pass there: a positive control (a session that ended on an error still counts a limit anywhere in it) and F8's test of the readability order, which `e0d6b6b` already kept and which catches the breaker's mutant of it. No Stage 1 run exists, so no outcome is known.
+
+**The owner's decision, verbatim (2026-12-02).** The question: "Should an earlier, recovered usage or rate limit also turn a timed-out run (normally a scored failure) into a resource constraint (not scored, counts toward the 10% burden, stage pauses)?" Answer: "No, timeouts stay scored (Recommended)". The option read: "The limit rule covers sessions that end on an error, as you decided. A run killed by the timeout is still scored as an outcome, unless it was killed while still retrying, which stays an interruption as before. This keeps the pre-registered meaning of a timeout."
+
+**Contract and schemas:** the resolver's attempts carry `runner_decisions`, the list of the block runner's possible decisions for the run (null for a run without a capture), in place of A6.9's single `runner_decision` (F2). For a Stage 1 schedule, `stage1_record.py` takes `--dispatch RESULTS STORE` (once per dispatch) and `--scores`, and refuses `--attempts` (F3). The outage evidence record stays schema 3. `CONTRACT` stays "STAGE1-RECORD.md v6" and the record's schema stays `aqd-phase-3.3-stage1-record-v2`: the record's output is unchanged.
+
+**The owner's decision: timeouts stay scored (the breaker's m11).** `classify_session` reads every `api_retry` of a session only when the session ended on an error result. A session the timeout killed (no result event) keeps A6.9's rule. If it was still retrying at the kill, it is an interruption (`timeout`), or a resource constraint when those last retries are limits. Otherwise it is a scored timeout, even after an earlier limit it recovered from. The breaker's m11 mutant is now the intended behaviour. **Test:** `TimeoutsStayScoredTests` (m11's case: a killed session with an earlier recovered limit and no trailing retry is a scored timeout; still retrying, `timeout`; trailing limits, that limit; a session that ended on an error still counts a limit anywhere in it). A6.10's test of a killed session now expects `timeout`.
+
+**F1, blocking: type-strict comparisons.**
+- **The defect:** `stage1_inputs.py` (`rebuilt != res`) and the resolver (`_check_capture_records`) compared with Python's `==`, where `1 == True` and `0 == False`, while `stage1_record.run_cause` reads `recorded is not True`. An honest entry changed to `"recorded": 1`, `"arm_matches": 1` or a control's `"loaded": 0` passed both, its block was set aside as infrastructure (burden +2), and `analyze.py` counted the run.
+- **The fix:** `outage_evidence.same` is type-strict equality: the canonical JSON of both sides, with sorted keys; values that are not JSON are never the same. It is used wherever a value rebuilt from a source, or recorded, is compared with one supplied: the rebuilt results entry and `stop_file` (`stage1_inputs.py`), `capture_record` (the resolver), the claim against the capture (`claim_problem`), the run's error against the terminal error, the window against the block attempt, and the dispatch record's deployment ID against the listing.
+- **The audit:** every other comparison of a supplied value in the readers was read. Each compares with a value already checked as a string (a string never equals a non-string: blocks, environments, kinds, times read by `_utc`), reads a boolean with `is True` or `is False`, checks `type(x) is int` first (`_int`), or is followed by the type-strict rebuild of the whole entry (`check_against_store`'s comparison with `run-status.json`). The timeout is F7's.
+- **Tests:** `TypeStrictTests` (the breaker's three edits, refused by `stage1_inputs.py` and by the resolver's own check; the claim, the deployment ID, and pairs such as 1 and True, 0 and False, 529 and 529.0).
+
+**F2: the closings the runner writes are the ones accepted.**
+- **The defect:** A6.10's closing rule used a hand-written table, and it refused logs the runner writes. (a) Exit 0 or 1 with a STOP file present, and a run-level infrastructure run or a killed session: `after_run` gives `stopped` under a `launcher_error` STOP, but the recompute ignored the STOP file and gave `cancelled unknown_error` or `cancelled timeout` (a regression from `a0915fc`). (b) Exit 1 from the launcher's `die` after the session (step `stop`), with the session ending on a rate limit: `after_run` gives `cancelled rate_limit`, but the table allowed only `cancelled unknown_error` or a launcher STOP.
+- **The fix:** the closings a capture allows are `after_run`'s own decisions over the inputs the capture records (`stage1_dispatch.capture_decisions`). These are the launcher exits that leave such a capture (`possible_exits`), and the store's STOP file: both with and without it when the store holds one, since the STOP may have been written after the run.
+  - A run that reached its end exits 0 or 1.
+  - A launcher stop at the token scan exits 21; at a subscription auth check that ran and failed, 20; at any other step 1, 2 or any other code.
+  - A missing or unreadable `run-status.json` leaves 0, 1 or any other code.
+  `LAUNCHER_UNKNOWN` and `LAUNCHER_CLOSINGS` are gone. `stage1_inputs.py` records the list for each attempt (`runner_decisions`), and `merge`, `analyze.py` and the resolver apply the one rule (`stage1_record.closing_rule`), each with the store's STOP file. `merge` writes a `sealed/STOP` into the merged store when any per-block store held one, and `analyze.py` reads that file.
+- **Tests:** `RunnerClosingMatrixTests`. The matrix covers each launcher exit (0, 1, 20, 21, 22, any other), with and without a STOP file, and seven run outcomes (clean, killed, a limit, an outage, a sandbox failure, a missing record, a record cut short). The log `after_run` writes is accepted by `merge`, `analyze.py` and the Stage 1 record; an operator STOP in place of a cause the capture proves is refused by all three.
+
+**F3: the Stage 1 record is built from its stores.**
+- **The defect:** the resolver trusted `attempts.json`. Editing a run's `results` and `capture_record` alike (the unrecorded form) gave `stage1_record.py` exit 0, with the block infrastructure-invalid and burden 2, while `analyze.py` counted the run. `runner_decision` and `capture` had the same exposure.
+- **The fix:** for a Stage 1 schedule, `stage1_record.py` builds the attempts itself from the stores (`stage1_inputs.build`, with every check of A6.9 and A6.10), and refuses an attempts file.
+- **Tests:** `AttemptsFromTheStoresTests` (the breaker's edit: `--attempts` refused, writing nothing; the stores without `--scores` refused; with them, the block resolves and no attempt is infrastructure-invalid).
+
+**F4: a contradiction is a refusal, never a verdict.**
+- **The defect:** any readable edit of a field nothing checked still gave `not_eligible`, so the operator could choose "not replaced" against owner decision 5. With the test-only attestation hook, an eligible record of a block a GitHub outage kept from starting, with `dispatch.run_attempt` 2, `workflow_run_id` 0 or an earlier `completed_utc`, made `not_replaced not_eligible` accepted. The same held for a CLI record whose `run_error` differs from its claim.
+- **The fix:** `outage_evidence.EvidenceRefused` (a subclass of `EvidenceError`, and the parent of `EvidenceUnreadable`) is a record that is malformed, or contradicts itself or a source it is bound to. Every reader refuses it, exactly as A6.10 refuses an unreadable record: `eligibility_problem` lets it through, and `check_replacement_verdicts` and `replace-block` refuse ("refused, never a not_eligible verdict"). `verify` runs every consistency check before it raises the first reason a record is not eligible. So a contradiction is refused even beside a fact that does not qualify, and only a record with no contradiction is `not_eligible`. A record citing a run that is not the block's is refused (its claim would otherwise be compared with no capture). `verify`'s command line exits 2 on a refusal, and 1 (NOT ELIGIBLE) only for a consistent record.
+- **Refused (each is a malformed record, or a contradiction with the record itself or a bound source):**
+  - **The record's shape:**
+    - not an object, or keys other than the record's;
+    - another kind or schema;
+    - another block's record;
+    - the `run_error`, `incident` (when not null), `window`, `cited_run`, `dispatch`, `provenance` or attestation keys;
+    - an unknown source;
+    - an error type that is not a non-blank string, or an HTTP status that is not null or an integer;
+    - a request ID that is not null or a non-blank string;
+    - a time that is not `YYYY-MM-DDTHH:MM:SSZ` or not a real instant;
+    - the claim's digests, causes, times or `terminal_error` of the wrong form;
+    - an unreadable raw incident or status-page time.
+  - **The block log:**
+    - a run named for a block that never started, or none for one that started;
+    - a dispatch record for a block that started;
+    - a window that is not the block's attempt;
+    - an error outside that attempt.
+  - **The schedule:** a cited run that is not one of the block's runs.
+  - **The cited run's claim** (itself bound to the capture by `claim_problem` wherever the capture is read; a difference there is refused, as before):
+    - a claim for a record that names no run;
+    - for a CLI source, an error outside the run's own session, or not its actual terminal error (type, HTTP status, request ID and time).
+  - **The dispatch's GitHub record:**
+    - missing or malformed for a block that never started;
+    - another environment;
+    - an ID that is not a positive integer;
+    - a run attempt other than 1;
+    - a failure that is not the cited error;
+    - an error outside the dispatch's own interval;
+    - created before the block was due;
+    - not the listing's deployment (ID and `created_at`), as before.
+  - **The raw incident:**
+    - an unknown provider;
+    - a component that is not a non-blank string;
+    - a `raw_json` that is not text, or that is not the cited incident;
+    - a component it does not list;
+    - a start or end that is not its own.
+  - **The fetch:**
+    - no provenance for a cited incident, or a provenance for a null one;
+    - a request URL that is not the official per-incident API URL on an allowed host;
+    - fetched before the attempt closed or after the verdict;
+    - a digest that is not the raw JSON's;
+    - an attestation reference of the wrong form.
+  - **The attestation:** verification that ran and failed (part B: any reason `attestation_problem` gives other than `UNVERIFIED_ATTESTATION`).
+- **`not_eligible` (a consistent record whose facts do not qualify), and why each is consistent with owner decision 5, "nobody chooses whether an eligible block is replaced":**
+  - **The log closes the block with another cause, or the block is a replacement.** `verify` decides this from the block log and the schedule before it reads the record, so the record cannot choose it. The closing is bound to the captures (the closing rule), and the schedule is sealed.
+  - **A null incident (no matching incident).** It needs a null provenance too, and every other field must still agree with its sources. In part A every record is not eligible anyway. In part B the evidence job writes every record, a null incident included, and the attestation covers the whole record (part-B requirement 1), so a record edited to a null incident fails verification and is refused.
+  - **The error is not an outage-type error.** The error must equal the claim's terminal error (CLI: bound to the capture) or the dispatch record's failure (GitHub: archived and attested in part B). Changing it alone is a contradiction, refused; changing it everywhere means changing the capture, which `claim_problem` refuses, or the attested archive.
+  - **The incident is outside the error, of the other provider, or of a component the run does not depend on.** Each field must be the raw JSON's, whose digest the fetch records and the attestation covers. A changed field without a changed raw JSON is refused here; a changed raw JSON fails the attestation (part B).
+  - **The cited run has no record, its record shows another cause, its transcript another end, its claim no digest or no session times, or its capture does not establish the terminal error.** The claim must equal the run's capture wherever the capture is read: `merge`, `analyze.py` and the resolver refuse any difference. The run must be the block's.
+  - **A GitHub source for a block that started.** No field the harness records shows such a failure yet (A6.9, B2). It is not eligible whatever the record says, so the record cannot choose it.
+  - **No verifier exists (part A).** `attestation_problem`'s contract has two cases. `UNVERIFIED_ATTESTATION` means no verifier exists: in part A, every record is not eligible. Any other reason is a verification that ran and failed: in part B, refused. In part A every verdict is therefore `not_eligible`, and nobody chooses it.
+- **Tests:** `RefusedNeverAVerdictTests`.
+  - The breaker's three `dispatch` edits are refused by `verify`, `final_block_states` and `verify`'s command line (exit 2). The honest record gives `replaced` with the hook, and exit 1 on the command line, where no verifier exists.
+  - A CLI record whose `run_error` (request ID, type, HTTP status or time) is not its claim's is refused by `final_block_states`, the resolver, `analyze.py` and the gate.
+  - A consistent record whose error is not an outage, and a null incident, stay `not_eligible`; with a retried dispatch, or with a fetch of no incident, they are refused.
+  - A record citing another block's run is refused by every reader.
+  - With no verifier, a record is not eligible; with a verifier that fails, it is refused; with one that passes, it is eligible.
+
+**F5: a `run-status.json` cut short is no record.** A runner killed while writing it leaves a file that is not JSON. `after_run` cancels the block with `missing_record`, and the resolver and `merge` read the run as no record, but `analyze.py` refused it as malformed JSON. `analyze.py` now reads a Stage 1 `run-status.json` that cannot be read as a JSON object as no record (`_stage1_has_record`), in its three places. **Test:** `TruncatedRecordTests` (the runner's log for a record cut short is accepted by `analyze.py`, the Stage 1 record and `merge`; `analyze.py` counts no run of the block, and the resolver sets it aside as infrastructure-invalid).
+
+**F6: no exception escapes.** Three exceptions escaped every handler as tracebacks:
+- a lone surrogate in the raw incident (`"\ud800"`), which raised `UnicodeEncodeError` when hashed;
+- a status-page time with no UTC instant (`9999-12-31T23:59:59-01:00`), which raised `OverflowError`;
+- the same time as a deployment's `created_at`.
+
+`verify` exited 1, its NOT ELIGIBLE code. Now the one reader (`loads`) refuses text not encodable as UTF-8, and an out-of-range time is `EvidenceUnreadable`, which the deployment check already catches. Every command refuses with its own code, never a traceback: `verify` 2, `replace-block` 1, `block-events` 1, `merge` 1, `stage1_record.py` 2, `analyze.py` 3. **Test:** `EscapingExceptionsTests` (each input on each command line, as a table; the listing's `created_at` in `final_block_states`, the gate and `analyze.py`).
+
+**F7: one `run-record.json` check.** `analyze.py` compared the timeout with `!= 2700`, so 2700.0 passed, and checked the run's identity. The Stage 1 record required the integer and never checked identity. Both now apply `run_status.scheduled_run_record_problem`: the record is an object, its `run_id`, `task`, `group` and `model` are the schedule's (type-strict), and its `timeout_seconds` is exactly the integer 2700 (`run_status.pre_registered_timeout`, which `stage1_record.check_timeout` uses too). `analyze.py` applies it to every recorded Stage 1 run that has the file, valid or not, as the Stage 1 record does. **Test:** `OneRunRecordCheckTests` (2700.0, `true`, another model and another task: refused by both).
+
+**F8: two untested rules.** m11 is the owner's decision above (`TimeoutsStayScoredTests`). For m14, `ReadabilityFirstTests` gives an unreadable raw incident beside a wrong kind, schema, block or key set: each is `EvidenceUnreadable`, so reading the incident after those checks is caught.
+
+**The breaker's notes:**
+- **(a) Letter case.** GitHub environment names are case-insensitive, so `AQD-Stage1-B03` is `aqd-stage1-B03`'s environment. `check_deployment_history` and the gate's filter now match the prefix and the block name in any letter case. A deployment in another case counts for that block (a second one breaks single use) and is never a stranger's. **Test:** `EnvironmentCaseTests`.
+- **(b) A non-object evidence file.** `analyze.py` refused it, while the other readers read it as no evidence. Every reader of the {block: record} file now reads it with `outage_evidence.load_by_block`, which refuses it as unreadable. **Test:** `NonObjectEvidenceTests` (`[]`, `1`, `"x"`, `null` on `block-events`, `merge`, `stage1_record.py` and `analyze.py`).
+- **(c) A dispatch the gate refuses.** If such a dispatch left a deployment in a later block's environment during a STOP, a stage ending under that STOP would be refused in final mode (no deployment to a block outside the log). That is a refusal, so nothing is chosen, but part B must not create one (part-B requirement 2).
+- **The fourth note** (A6.10's 1.6 also covered killed sessions) is the owner's decision above.
+
+**Corrections of earlier text (the text itself is unchanged):**
+- A6.9, the contract (line 1621): the resolver's attempts carry `runner_decisions` (a list), not `runner_decision` (F2).
+- A6.9, design choice 9 (line 1706), and "Not done" (line 1722), with A6.10's correction of them (line 1801): a readable record that is malformed or contradicts itself or a bound source is refused, not `not_eligible` (F4). Only a consistent record is `not_eligible`.
+- A6.10, 1.6 (line 1762): "reads every `api_retry` of a session that ended on an error or was killed" is corrected. A killed session keeps A6.9's rules; only one that ended on an error is read whole (the owner's decision).
+- A6.10, 1.1's audit (line 1767): "an unreadable `run-status.json` ... is classed the same way by every reader ..., so readers cannot disagree on it" was wrong. `analyze.py` refused a `run-status.json` cut short, which the resolver and `merge` read as no record. Now all three read it as no record (F5).
+- A6.10, 1.3 (line 1777): the description of exit 1 was wrong. On exit 0 or 1 the runner decides from the capture (`run_decision`), not "`cancelled unknown_error` (exit 1, the launcher's `die`)". The checks run in this order: a sandbox failure, then a missing record; then the session's own limit or outage; then a STOP file present, which gives `stopped` under `launcher_error`; then any other ending the session establishes. `unknown_error` comes only for run-level infrastructure with nothing more specific. `LAUNCHER_UNKNOWN` and the "three closings" table are replaced by `after_run` over the launcher exits and the STOP file (F2).
+- A6.10, 1.4 (line 1782): the resolver's own check of `capture_record` stays for the library call. The command line no longer reads attempts for a Stage 1 schedule: it builds them from the stores (F3).
+- A6.10, design choice 3 (line 1806): "any of the runner's three closings" is now `after_run`'s decisions for exits 1, 2 and any other code, where exit 1 gives the capture's own decision. A timeout logged without a capture is still accepted.
+- A6.10, design choice 6 (line 1809): a `raw_json` that is not a string is refused, not a shape failure that gives `not_eligible` (F4).
+- A6.10, part-B requirement 2 (line 1814): once the launcher records its exit code, `possible_exits` is that code alone.
+
+**Design choices the owner's decisions do not settle (for review):**
+1. **The launcher's exit paths (F2).** `possible_exits` encodes `launch-run-cc.sh`'s exit codes for the captures they leave. Part B records the code, and the set becomes that one code.
+2. **Both STOP states (F2).** A store with a STOP file allows the decisions with and without it, since the capture does not record whether the STOP existed when the run ended. The STOP is per store; `merge` carries it into the merged store, and `analyze.py` reads the store's own `sealed/STOP`.
+3. **A missing record stays flexible** (A6.10, design choice 4): any interruption, never `completed` and never a cause only a capture shows.
+4. **The command line builds the attempts (F3).** The library function `resolve()` still takes attempts in-process (the tests, and callers that built them with `stage1_inputs.build`); no command line hands it a file.
+5. **Contradiction before fact (F4).** Every consistency check runs before any reason a record is not eligible. Two facts come first because the record is not read for them: the log's cause and a replacement block.
+6. **A GitHub error and the session (F4).** Only a CLI-sourced error is checked against its run's session and terminal error. A GitHub error for a block that started is not eligible anyway, and an honest one may fall outside the session.
+7. **An unknown provider is refused; the other known provider is not eligible (F4).** The record names it consistently, but it is not the error's.
+8. **Letter case (note a).** Any case of the prefix and block name is the same environment, so a stray deployment is never ignored.
+9. **A non-object evidence file is refused (note b)** by every reader, never read as no evidence.
+
+**Part-B requirements recorded here (they add to A6.9's and A6.10's):**
+1. **The whole record is attested (F4).** The evidence job writes every outage evidence record, one with a null incident included, and the attestation covers the whole record, not only `raw_json`. A field changed after signing fails verification, which `attestation_problem` reports as a failure (refused), never as unverified.
+2. **A refused dispatch creates no deployment (note c).** A dispatch the gate refuses never creates a deployment for the block's environment: the gate job has no environment, and the block's job, which has it, depends on the gate job.
+3. **The launcher's exit code** (A6.10's requirement 2) also narrows `possible_exits` to the recorded code (F2).
+
+**Not done, or open:**
+- In part A a consistent record that no local source contradicts can still be written by hand, a null incident for example. In part A every record is not eligible anyway (no verifier exists); part-B requirement 1 closes it.
+- A missing or unreadable record still allows any interruption (design choice 3).
+- The owner, as repository administrator, can still rewrite the log, the evidence or the workflow (A6.6 item 11).
+
+**Tests:** `live/test_stage1_a611.py`, 17 tests in 11 classes, named by finding above. Existing tests changed where a rule changed:
+- A6.10's killed-session test (the owner's decision);
+- the record fixtures' `run-record.json`, which now carries the identity fields (F7);
+- the closing tests of A6.9 and A6.10 and the schedule tests, which now use `runner_decisions` and `capture_decisions`, with A6.10's messages (F2);
+- the command-line tests of the Stage 1 record, which pass `--dispatch` and `--scores` and check that `--attempts` is refused (F3);
+- A6's evidence test, A6.7's tests and an A6.9 listing test (F4). Three A6.7 cases are now refused rather than not eligible: the late start, the error before its session and the raw time without a zone. `verify`'s command line exits 2 for a malformed record. A6's not-outage cases use consistent records, and the same edit of `run_error` alone is refused.
+
+The live suite has 538 tests (521 at `e0d6b6b`); it passes with no skipped test.

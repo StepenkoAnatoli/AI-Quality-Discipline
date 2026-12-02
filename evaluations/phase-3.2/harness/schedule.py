@@ -1142,7 +1142,8 @@ def check_replacement_verdicts(log, evidence, schedule=None):
     `not_replaced cap_reached` when it is eligible and the cap is reached, and `not_replaced not_eligible` otherwise.
     A6: a replaced block's evidence verifies. A6.9 (B3a, the independent review of 6932857): every block closed by
     an external outage has its evidence record, and a missing one refuses the log ("evidence missing"); only a record
-    that fails verification gives not_eligible. Otherwise leaving an eligible block's record out would turn its
+    that fails verification gives not_eligible (A6.11, breaker 5, F4: only a consistent one; a record that is
+    malformed or contradicts itself or a source it is bound to is refused, as an unreadable one is). Otherwise leaving an eligible block's record out would turn its
     verdict into not_eligible and move the cap to a later block: the operator would choose. "No matching incident" is
     a record whose incident is null."""
     evidence = evidence if isinstance(evidence, dict) else {}

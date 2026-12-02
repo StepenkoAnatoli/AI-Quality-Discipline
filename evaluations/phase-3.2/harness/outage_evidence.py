@@ -26,7 +26,8 @@ The record (kind "aqd-phase-3.3-outage-evidence", schema_version 3 since A6.10; 
                 raw_json being the incident JSON exactly as fetched (its provenance: below); started_utc and
                 resolved_utc are the raw times at whole-second precision (floored: a status page gives milliseconds)
     window      {start_utc, end_utc}: the block attempt's own interval, exactly as its block log records it
-    provenance  (schema 2, A6.9, G2) null (no signed fetch: not eligible) or {request_url, fetched_utc,
+    provenance  (schema 2, A6.9, G2) null with a null incident (A6.11: a cited incident with no signed fetch is
+                refused, as a fetch of no incident is) or {request_url, fetched_utc,
                 response_sha256 (of the exact archived response bytes, the raw JSON), attestation {bundle_sha256,
                 workflow_run_id, workflow_path, workflow_commit}}: part B's gated job fetches the incident, archives
                 the response, and GitHub signs an artifact attestation tying the file to that job run
@@ -76,6 +77,9 @@ Eligible only if ALL hold (deterministic; the same record always gives the same 
       as EvidenceUnreadable (the command's exit 2), never as a parser error or a traceback. A6.10 (GPT round 4,
       1.1): verify reads the raw incident first (check_readable), and every reader refuses an unreadable one: it is
       never a reason a block is not eligible, so corrupting the evidence never makes a verdict not_eligible.
+      A6.11 (breaker 5, F4): neither does a record that is malformed, or contradicts itself or a source it is bound
+      to (EvidenceRefused): every consistency check runs before any reason a record is not eligible, and only a
+      consistent record whose facts do not qualify is not eligible.
 
 NOT VERIFIED against the live status pages: the component names, the status hosts, the per-incident API path and
 the incident JSON shape (Atlassian Statuspage v2: {"incident": {"id", "started_at", "resolved_at", "components":
@@ -323,7 +327,7 @@ def capture_facts(capture):
 def claim_problem(record, facts):
     """Where the cited run's capture is available (facts: capture_facts of it), why the record's cited_run claim
     differs from it, or None. A record that makes no claim (not an object, or cited_run not an object) claims nothing
-    here; the verifier finds it not eligible."""
+    here; the verifier refuses it (A6.11) when it names a run."""
     claim = record.get("cited_run") if isinstance(record, dict) else None
     if not isinstance(claim, dict):
         return None

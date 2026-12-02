@@ -116,6 +116,14 @@ Amendment A6.10 (STAGE1-RECORD.md §12; GPT's review of a0915fc, round 4):
     against its capture; attempts without it are refused (1.4);
   * an unreadable outage evidence record (its raw incident too) is refused, never a not_eligible verdict (1.1).
 
+Amendment A6.11 (STAGE1-RECORD.md §12; the independent review of e0d6b6b, breaker 5):
+  * for a Stage 1 schedule the record is built from its stores (--dispatch RESULTS STORE, --scores) through
+    stage1_inputs.build, never from an attempts file (F3);
+  * the closings a capture allows are the block runner's own decisions over the launcher exits that leave it and
+    the store's STOP file (`runner_decisions`, F2), and values are compared type-strictly (F1);
+  * an outage evidence record that is malformed or contradicts itself or a source it is bound to is refused, never
+    a not_eligible verdict (F4); run-record.json has one check, shared with analyze.py (F7).
+
 The output holds treatment results, so under STAGE0-SOLO.md §2.5 it is produced only at analysis time; task
 authors see only the control-only calibration feedback. Exit 0 when written, 2 when refused (an input breaks the
 contract; no partial record is written).
