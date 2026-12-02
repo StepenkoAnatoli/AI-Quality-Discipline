@@ -52,6 +52,7 @@ analysis covers (OpenCode runs under the new rule, native runs under the old one
 they read `validity_mode` and check the fields against it (scope_outcome()).
 """
 import argparse
+import datetime
 import json
 import os
 import re
@@ -224,7 +225,15 @@ def build_status(capture, group, started, ended, api_exit, driver_exit, step, in
     }
     if mode is not None:  # the Phase 3.2 (OpenCode) record gets no new field: it stays byte-identical
         status.update(validity_mode=mode, scope_violation=scope, outcome_reasons=outcome_reasons)
+        # A6.9 (STAGE1-RECORD.md section 12, B2): the session's own start and end, written on the runner: a Stage 1
+        # replacement's outage evidence is bound to them (outage_evidence.capture_facts), never only to the block
+        # log's times, which the operator writes.
+        status.update(session_started_utc=_utc(started), session_ended_utc=_utc(ended))
     return status
+
+
+def _utc(epoch):
+    return datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def post_report_problem(post, task):

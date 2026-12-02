@@ -164,7 +164,7 @@ class EvidenceTests(Base):
             "another block": (fx.evidence(self.order[1]), att),
             "an extra key": (dict(good, note="x"), att),
             "another kind": (dict(good, kind="aqd-phase-3.3-stage1-record"), att),
-            "another schema": (dict(good, schema_version=2), att),
+            "another schema": (dict(good, schema_version=1), att),  # A6.9: schema 2 carries the cited-run claim
             "a boolean schema": (dict(good, schema_version=True), att),
             "not a record": ([], att),
             "no attempt": (good, None),
@@ -251,6 +251,7 @@ class EligibilityTests(Base):
         events = d.block_events(final, sched, ev)
         attempts = {cited["run_id"]: tr.stamp_v2(tr.invalid(fx.PROVIDER_REASON))}
         attempts[cited["run_id"]]["results"].update(run_id=cited["run_id"], task=cited["task"], group=cited["group"])
+        fx.with_capture_facts(attempts, ev)  # A6.9: what stage1_inputs.py reads from a capture that agrees
         with self.assertRaisesRegex(s1.ContractError, "needs the block log"):
             s1.resolve(sched, copy.deepcopy(attempts), events, outage_evidence_by_block=ev)
         with self.assertRaisesRegex(s1.ContractError, "not replacement-eligible"):
@@ -270,10 +271,18 @@ class EligibilityTests(Base):
             analyze.resolve_slots(sched, captures, scores, final)
         with self.assertRaisesRegex(analyze.AnalysisError, "its cited run"):  # A6.7: no record of its error
             analyze.resolve_slots(sched, captures, scores, final, ev)
-        os.makedirs(os.path.join(captures, cited["run_id"]))
-        with open(os.path.join(captures, cited["run_id"], "run-status.json"), "w") as h:
-            json.dump({"valid": False, "invalid_reasons": [fx.PROVIDER_REASON]}, h)
-        analyze.resolve_slots(sched, captures, scores, final, ev)
+        cap = os.path.join(captures, cited["run_id"])
+        os.makedirs(os.path.join(cap, "driver"))
+        att = schedule.block_attempt(final, b1)
+        with open(os.path.join(cap, "run-status.json"), "w") as h:
+            json.dump(dict({"valid": False, "invalid_reasons": [fx.PROVIDER_REASON]},
+                           **fx.session((att["start_utc"], att["end_utc"]))), h)
+        with self.assertRaisesRegex(analyze.AnalysisError, "its cited run"):  # A6.9: the claim is not the capture
+            analyze.resolve_slots(sched, captures, scores, final, ev)
+        with open(os.path.join(cap, "driver", "transcript.ndjson"), "w") as h:
+            h.write(fx.OUTAGE_TRANSCRIPT)
+        analyze.resolve_slots(sched, captures, scores, final, {b1: fx.for_attempt(log, b1, run_id=cited["run_id"],
+                                                                                  capture=cap)})
 
     def test_clearing_a_stop_never_makes_a_block_eligible(self):
         b1 = self.order[0]

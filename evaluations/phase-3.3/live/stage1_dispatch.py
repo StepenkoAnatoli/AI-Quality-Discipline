@@ -434,67 +434,20 @@ def check_dispatch(block, approval, sched, log_at_approval, log_now, deployments
 
 # ------------------------------------------------------------------ usage-limit detection and the block runner
 
-# NOT VERIFIED against the real CLI: these are the shapes the mock emits and the error names test_cc_adapter.py uses
-# for api_retry events; part B checks them against the pinned CLI. Only CLI-authored signals count: a result event
-# with is_error true, and api_retry events. A successful result is never a limit, whatever its text says: that text
-# is the agent's own, and the agent (or the task) must not choose which blocks count (the review of 835fc62, 2). An unrecognised session-ending error stays a run-level provider error, which the resolver
-# already makes infrastructure (block_invalidated:provider_error): a miss changes the cause's label and whether the
-# runner skips the block's second run, never whether a run counts.
-USAGE_PATTERNS = (re.compile(r"usage limit", re.I), re.compile(r"hit your (?:usage )?limit", re.I),
-                  re.compile(r"out of (?:extra )?usage", re.I))
-RATE_ERRORS = ("rate_limit", "rate_limit_error", "too_many_requests")
-OUTAGE_ERRORS = ("overloaded", "overloaded_error", "server_error", "api_error", "service_unavailable",
-                 "internal_server_error")
-# A6.7 (the independent review of 977bf6e, finding 6): a timeout is no evidence of an outage; a session that ended on
-# one is an interruption (unknown_error), never replaceable.
-UNKNOWN_ERRORS = ("timeout",)
-
-
-def _retry_cause(error):
-    error = str(error).lower()
-    if error in RATE_ERRORS:
-        return "rate_limit"
-    if error in OUTAGE_ERRORS:
-        return "external_outage"
-    if error in UNKNOWN_ERRORS:
-        return "unknown_error"
-    return None
-
-
-def classify_session(transcript):
-    """usage_limit, rate_limit or external_outage (an outage-type error; whether it is a VERIFIED outage is
-    outage_evidence.verify's question, A6) when the transcript shows the session ENDED on one, unknown_error when it
-    ended on a timeout or the transcript has a malformed line (A6.7: never read as clean or as an outage); otherwise
-    None (a clean end, a recovered retry, or an error this does not recognise).
-
-    A6.9 (B1, the independent review of 6932857):
-      * a session with NO result event was killed (the launcher's 2700 s timeout) and never ended by itself: with
-        trailing retries it is `timeout`, an interruption the owner's policy never replaces, whatever the retries
-        were (cc_adapter records the run invalid, "timed out while retrying provider errors", which
-        stage1_record.run_cause classes run_invalid); without them it is a valid timeout outcome (None);
-      * a resource constraint decides over an outage: any usage-limit or rate-limit retry after the last turn, or
-        such a result text, makes the session a resource constraint, never an external_outage, whatever came last."""
-    if not os.path.isfile(transcript):
-        return None
-    events, bad = cc_adapter.read_events(transcript, allow_truncated_tail=True)
-    if bad:
-        return "unknown_error"
-    result = next((e for e in reversed(events) if e.get("type") == "result"), None)
-    last_turn = max((i for i, e in enumerate(events) if e.get("type") == "assistant"), default=-1)
-    trailing = [str(e.get("error")) for i, e in enumerate(events)
-                if i > last_turn and e.get("type") == "system" and e.get("subtype") == "api_retry"]
-    text = result.get("result") if isinstance(result, dict) and isinstance(result.get("result"), str) else ""
-    if result is not None and (result.get("is_error") is not True or cc_adapter.result_outcome(result) is not None):
-        return None  # a clean end, a turn limit, or a result the CLI did not mark as an error
-    if any(p.search(t) for p in USAGE_PATTERNS for t in [text] + trailing):
-        return "usage_limit"
-    if re.search(r"rate.?limit", text, re.I) or any(_retry_cause(t) == "rate_limit" for t in trailing):
-        return "rate_limit"
-    if result is None:
-        return "timeout" if trailing else None
-    if re.search(r"overloaded|service unavailable|internal server error", text, re.I):
-        return "external_outage"
-    return _retry_cause(trailing[-1]) if trailing else None
+# The session classification is outage_evidence's (A6.9: moved there so that analyze.py, the gate, merge and the
+# resolver read a cited run's transcript with the same function as the block runner). These names stay here for the
+# callers and tests that use them. An unrecognised session-ending error stays a run-level provider error, which the
+# resolver already makes infrastructure (block_invalidated:provider_error): a miss changes the cause's label and
+# whether the runner skips the block's second run, never whether a run counts.
+USAGE_PATTERNS = outage_evidence.USAGE_PATTERNS
+RATE_ERRORS = outage_evidence.RATE_ERRORS
+OUTAGE_ERRORS = outage_evidence.OUTAGE_ERRORS
+UNKNOWN_ERRORS = outage_evidence.UNKNOWN_ERRORS
+_retry_cause = outage_evidence._retry_cause
+classify_session = outage_evidence.classify_session
+# Module-level names: merge's and check_dispatch's own parameter `outage_evidence` (the records) shadows the module.
+_capture_facts = outage_evidence.capture_facts
+_claim_problem = outage_evidence.claim_problem
 
 
 def _stop_cancel(cause):
@@ -599,18 +552,6 @@ def check_store_log(store, sub, final_log, final):
         raise DispatchError(f"{store}: {exc}") from None
 
 
-def evidence_transcript_problem(record, transcript):
-    """A6.7 (the independent review of 977bf6e, finding 2): where the cited run's transcript exists, its own
-    classification must agree with the evidence: a CLI-sourced outage is a session that ended on an outage-type error
-    (classify_session: external_outage). None when it agrees (or the evidence is GitHub's); a reason otherwise."""
-    if record["run_error"]["source"] != "cli":
-        return None
-    cause = classify_session(transcript)
-    if cause != "external_outage":
-        return f"the cited run's transcript shows {cause or 'no session-ending error'}, not an outage-type error"
-    return None
-
-
 def merge(final_bytes, log_bytes, stores, out, outage_evidence=None):
     """One analysis store for analyze.py from the per-block stores: their captures, the final Stage 1 schedule and
     the final block log. Refused: a store whose block schedule was not cut from a version of the final schedule
@@ -618,7 +559,10 @@ def merge(final_bytes, log_bytes, stores, out, outage_evidence=None):
     own block log is missing, malformed, not a prefix of the final log or silent on its block (check_store_log), two
     stores of one block, a capture outside its store's block, a block the log shows dispatched without a store, a store of a
     block the log never started, or an output directory that exists. A6.7: with a replacement in the log, the outage
-    evidence must verify against the log, and a CLI-sourced record must agree with its cited run's transcript."""
+    evidence must verify against the log. A6.9 (B1, G4): every replacement verdict is recomputed with the one
+    eligibility check (schedule.check_replacement_verdicts), and each outage-closed block's evidence claim about its
+    cited run must equal that run's capture here (outage_evidence.claim_problem: its record, its transcript, their
+    digests, its session times)."""
     sched = load_stage1(final_bytes)
     try:
         log = schedule.parse_block_log(log_bytes)
@@ -653,13 +597,13 @@ def merge(final_bytes, log_bytes, stores, out, outage_evidence=None):
         schedule.check_replacement_verdicts(log, outage_evidence, sched)
     except schedule.BlockLogError as exc:
         raise DispatchError(f"block log: {exc}") from None
-    for block in sorted(log["replaced"]):
-        record = outage_evidence[block]
-        if record["run_id"] is not None:
-            transcript = os.path.join(seen[block][0], "captures", record["run_id"], "driver", "transcript.ndjson")
-            problem = evidence_transcript_problem(record, transcript)
+    for block in schedule.verdict_blocks(log):
+        cited = schedule.cited_run_of((outage_evidence or {}).get(block), block, sched)
+        if cited is not None and block in seen:
+            problem = _claim_problem(outage_evidence[block],
+                                     _capture_facts(os.path.join(seen[block][0], "captures", cited)))
             if problem:
-                raise DispatchError(f"block {block} was replaced, but {problem}")
+                raise DispatchError(f"block {block}: {problem}")
     if os.path.lexists(out):
         raise DispatchError("the output directory exists")
     os.makedirs(os.path.join(out, "sealed"), mode=0o700)

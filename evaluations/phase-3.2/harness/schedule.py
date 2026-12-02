@@ -1086,6 +1086,22 @@ def evidence_run_problem(record, block, schedule):
     return None
 
 
+def verdict_blocks(log):
+    """The blocks the log gives a replacement verdict (`replaced` or `not_replaced`), in the log's order: once the
+    stage is finished, every block closed by an external outage (A6.8)."""
+    return [e["block"] for e in log["entries"] if e["event"] in ("replaced", "not_replaced")]
+
+
+def cited_run_of(record, block, schedule):
+    """The run an outage evidence record cites, when it is one of `block`'s runs (so its capture is the one the
+    record's claim is compared with: outage_evidence.claim_problem); None otherwise (no run, or not the block's, which
+    eligibility_problem finds not eligible)."""
+    run_id = record.get("run_id") if isinstance(record, dict) else None
+    if not isinstance(run_id, str) or evidence_run_problem(record, block, schedule):
+        return None
+    return run_id
+
+
 def eligibility_problem(log, evidence, block, schedule=None):
     """None when `block` is replacement-eligible: closed by an external outage in the log, its outage evidence record
     (evidence: {block: record}) verifying against its attempt there, and its cited run one of the block's (when the

@@ -15,9 +15,11 @@ HARNESS = os.path.abspath(os.path.join(LIVE, "..", "..", "phase-3.2", "harness")
 sys.path.insert(0, LIVE)
 sys.path.insert(0, HARNESS)
 import a6_fixtures as fx  # noqa: E402
+import analyze  # noqa: E402
 import outage_evidence as oe  # noqa: E402
 import schedule  # noqa: E402
 import stage1_dispatch as d  # noqa: E402
+import stage1_inputs as si  # noqa: E402
 import stage1_record as s1  # noqa: E402
 import test_stage1_dispatch as td  # noqa: E402  (its fixtures; its tests are not re-run from here)
 import test_stage1_record as tr  # noqa: E402
@@ -325,6 +327,113 @@ class B4AnalyzeNeedsTheLogTests(Base):
         proc = self.cli(*cmd, "--out", self.path("r1.json"), "--block-log", log_path)
         self.assertEqual(proc.returncode, 0)
         self.assertTrue(proc.stdout.startswith("INCOMPLETE: 26 valid, 2 invalid"), proc.stdout)
+
+
+class OutageStage(Base):
+    """A whole Stage 1 store whose first block was cancelled by an external outage; its cited control run's capture
+    is written as given; the verdict, then every other block, follow in the log (and the replacement block when the
+    verdict is `replaced`)."""
+
+    def stage(self, verdict, transcript=fx.OUTAGE_TRANSCRIPT, reasons=(fx.PROVIDER_REASON,), claim=None):
+        b = self.order[0]
+        cited = self.control(b)
+        lost = {r["run_id"] for r in self.blocks[b] if r["group"] == "treatment"}
+        sched = copy.deepcopy(self.sched)
+        if verdict[0] == "replaced":
+            schedule.add_block_replacement(sched, b, "outage")
+        head = [("started", b, None, None), ("stop", None, "external_outage", None),
+                ("cancelled", b, "external_outage", None), verdict, ("stop_cleared", None, None, "reviewed")]
+        rest = [x for x in self.order[1:]] + ([b + "-R"] if verdict[0] == "replaced" else [])
+        log = self.log(head + [s for x in rest for s in td.ran(x)], sched)
+        scores = self.path(f"scores-{len(os.listdir(self.tmp))}")
+        os.makedirs(scores)
+        store = ts.Stage1Store(self.tmp, f"store-{len(os.listdir(self.tmp))}", sched, scores, skip=lost)
+        att = schedule.block_attempt(log, b)
+        store.native(cited, status=dict({"valid": not reasons, "invalid_reasons": list(reasons), "timed_out": True},
+                                        **fx.session((att["start_utc"], att["end_utc"]))))
+        path = os.path.join(store.cap(cited), "driver", "transcript.ndjson")
+        if transcript is None:
+            os.remove(path)
+        else:
+            with open(path, "w") as h:
+                h.write(transcript)
+        ev = fx.for_attempt(log, b, run_id=cited["run_id"], capture=store.cap(cited))
+        if claim is not None:
+            ev["cited_run"].update(claim)
+        self.b, self.cited, self.lost = b, cited, lost
+        return sched, log, store, scores, {b: ev}, head
+
+    def readers(self, sched, log, store, scores, ev, head):
+        """Each reader's answer on one stage: None when it accepts it, else the refusal's text."""
+        out = {}
+
+        def ask(name, fn):
+            try:
+                fn()
+                out[name] = None
+            except (ValueError, analyze.AnalysisError) as exc:
+                out[name] = str(exc)
+        ask("final_block_states", lambda: schedule.final_block_states(log, sched, ev))
+        ask("resolver", lambda: s1.resolve(sched, si.build([(store.results(), store.root)], scores),
+                                           d.block_events(log, sched, ev), outage_evidence_by_block=ev,
+                                           block_log=log))
+        ask("analyze", lambda: analyze.resolve_slots(sched, os.path.join(store.root, "captures"), scores, log, ev))
+        approval = td.filled(d.build_approval(sched, td.pins(), td.fake_delivery()))
+        deps = [td.deployment("aqd-stage1-" + x, i) for i, x in enumerate(self.order[:2], start=1)]
+        reasons = d.check_dispatch(self.order[1], approval, sched, self.write([], sched), self.write(head, sched),
+                                   deps, outage_evidence=ev)
+        out["gate"] = "; ".join(reasons) or None
+        return out
+
+
+class B1OneEligibilityTests(OutageStage):
+    """B1 / G4: one eligibility computation everywhere, which includes the cited run's own record and its transcript.
+    The gate decides from the record's claim about its cited run; every reader that sees the capture checks the claim
+    against it. Breaker r1: the run killed by the timeout while still retrying overloads deadlocked the stage."""
+
+    TIMEOUT_REASON = "provider, billing or session error (infrastructure failure)"
+    KILLED = "".join(json.dumps(e) + "\n" for e in (
+        {"type": "system", "subtype": "init"}, {"type": "assistant", "message": {"content": []}},
+        {"type": "system", "subtype": "api_retry", "error": "overloaded"},
+        {"type": "system", "subtype": "api_retry", "error": "overloaded"}))
+
+    def test_the_honest_timeout_case_resolves_the_same_way_everywhere(self):
+        verdict = ("not_replaced", self.order[0], "not_eligible", None)
+        answers = self.readers(*self.stage(verdict, self.KILLED, (self.TIMEOUT_REASON,)))
+        self.assertEqual(answers, {"final_block_states": None, "resolver": None, "analyze": None, "gate": None})
+        # `replaced` is refused by every reader, the gate included: no verdict pleases one and not another.
+        answers = self.readers(*self.stage(("replaced", self.order[0], None, "x"), self.KILLED,
+                                           (self.TIMEOUT_REASON,)))
+        for name, answer in answers.items():
+            with self.subTest(reader=name):
+                self.assertRegex(answer or "", "not replacement-eligible")
+
+    def test_cli_evidence_citing_a_clean_run_is_never_eligible(self):
+        clean = '{"type": "result", "subtype": "success", "is_error": false, "result": "done"}\n'
+        sched, log, store, scores, ev, head = self.stage(("not_replaced", self.order[0], "not_eligible", None),
+                                                         clean, ())
+        self.assertEqual(ev[self.b]["cited_run"]["recorded_cause"], "not_infrastructure")
+        with self.assertRaisesRegex(ValueError, "not replacement-eligible: its cited run's own record"):
+            schedule.replace_block_verified(copy.deepcopy(self.sched), self.b, "x", log, ev[self.b])
+        # A claim that the clean run ended on the provider error is refused wherever the capture is read.
+        false = {"recorded_cause": "provider_error", "session_end": "external_outage"}
+        answers = self.readers(*self.stage(("replaced", self.order[0], None, "x"), clean, (), claim=false))
+        self.assertIsNone(answers["gate"])  # the gate cannot see the capture: it decides from the claim
+        for name in ("resolver", "analyze"):
+            with self.subTest(reader=name):
+                self.assertRegex(answers[name] or "", "does not match the run's capture")
+
+    def test_analyze_checks_the_cited_runs_transcript(self):
+        # G4: analyze.py read the cited run's run-status.json but not its transcript, so a direct analyze.py run
+        # accepted a replacement whose transcript was missing or clean.
+        clean = '{"type": "result", "subtype": "success", "is_error": false, "result": "done"}\n'
+        for name, transcript in (("missing", None), ("clean", clean)):
+            with self.subTest(transcript=name):
+                sched, log, store, scores, ev, head = self.stage(("replaced", self.order[0], None, "x"), transcript,
+                                                                 claim={"session_end": "external_outage",
+                                                                        "transcript_sha256": "b2" * 32})
+                with self.assertRaisesRegex(analyze.AnalysisError, "does not match the run's capture"):
+                    analyze.resolve_slots(sched, os.path.join(store.root, "captures"), scores, log, ev)
 
 
 if __name__ == "__main__":

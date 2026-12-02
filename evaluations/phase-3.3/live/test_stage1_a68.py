@@ -58,7 +58,8 @@ class Base(unittest.TestCase):
         return out
 
     def resolve(self, sched, log, evidence=None, cited=(), skip=()):
-        return s1.resolve(sched, self.attempts(sched, cited, skip), d.block_events(log, sched, evidence),
+        attempts = fx.with_capture_facts(self.attempts(sched, cited, skip), evidence)  # A6.9: captures that agree
+        return s1.resolve(sched, attempts, d.block_events(log, sched, evidence),
                           outage_evidence_by_block=evidence, block_log=log)
 
 

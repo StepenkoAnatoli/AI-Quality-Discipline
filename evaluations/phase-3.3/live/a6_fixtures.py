@@ -6,6 +6,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "phase-3.2", "harness"))
+import outage_evidence  # noqa: E402
 import schedule  # noqa: E402
 
 INCIDENT_START = "2026-12-01T09:30:00Z"
@@ -32,20 +33,50 @@ def raw_incident(incident_id="inc-test-0001", component="Claude API (api.anthrop
     return json.dumps({"page": {"id": "p1", "name": "Status", "url": page}, "incident": incident})
 
 
+WINDOW = ("2026-12-01T10:00:00Z", "2026-12-01T10:20:00Z")
+
+
+def claim(window=WINDOW, **over):
+    """A6.9 (B1): an evidence record's claim about its cited run (outage_evidence.capture_facts), for a run whose
+    record shows the provider error and whose session, spanning `window`, ended on an outage-type error. The digests
+    are synthetic: a test that checks a claim against a real capture builds it with for_attempt(capture=...)."""
+    out = {"run_status_sha256": "a1" * 32, "transcript_sha256": "b2" * 32, "recorded_cause": "provider_error",
+           "session_end": "external_outage", "session_started_utc": window[0], "session_ended_utc": window[1]}
+    out.update(over)
+    return out
+
+
+def session(window):
+    """The session times a store's run-status.json records (run_status.py, A6.9) for a session spanning window."""
+    return {"session_started_utc": window[0], "session_ended_utc": window[1]}
+
+
+def with_capture_facts(attempts, evidence):
+    """The attempts (stage1_record.resolve's input) with each cited run's `capture` facts set to what its record
+    claims, as stage1_inputs.py records them from a capture that agrees with the claim (A6.9)."""
+    for record in (evidence or {}).values():
+        run_id = record.get("run_id") if isinstance(record, dict) else None
+        if run_id in attempts and isinstance(record.get("cited_run"), dict):
+            attempts[run_id]["capture"] = dict(record["cited_run"])
+    return attempts
+
+
 def evidence(block, run_id="r-0123456789", error_type="overloaded_error", http_status=529, source="cli",
              provider="anthropic", component="Claude API (api.anthropic.com)", error_at=ERROR_AT,
-             window=("2026-12-01T10:00:00Z", "2026-12-01T10:20:00Z"), started=INCIDENT_START,
-             resolved=INCIDENT_END, raw=None, incident_id="inc-test-0001"):
-    """A valid outage evidence record for `block` (with the defaults)."""
+             window=WINDOW, started=INCIDENT_START, resolved=INCIDENT_END, raw=None, incident_id="inc-test-0001",
+             cited=None):
+    """A valid outage evidence record for `block` (with the defaults). `cited`: the cited run's claim (default
+    claim(window), null when run_id is null)."""
     page = "https://status.anthropic.com" if provider == "anthropic" else "https://www.githubstatus.com"
-    return {"kind": "aqd-phase-3.3-outage-evidence", "schema_version": 1, "block": block, "run_id": run_id,
+    return {"kind": "aqd-phase-3.3-outage-evidence", "schema_version": 2, "block": block, "run_id": run_id,
             "run_error": {"source": source, "error_type": error_type, "http_status": http_status,
                           "request_id": "req_synthetic_1", "utc": error_at},
             "incident": {"provider": provider, "incident_id": incident_id, "component": component,
                          "started_utc": started, "resolved_utc": resolved,
                          "raw_json": raw if raw is not None else raw_incident(incident_id, component, page, started,
                                                                               resolved)},
-            "window": {"start_utc": window[0], "end_utc": window[1]}}
+            "window": {"start_utc": window[0], "end_utc": window[1]},
+            "cited_run": None if run_id is None else (cited if cited is not None else claim(window))}
 
 
 def github_evidence(block, run_id=None, **kw):
@@ -60,11 +91,27 @@ def attempt(state="cancelled", start="2026-12-01T10:00:00Z", end="2026-12-01T10:
     return {"state": state, "cause": "external_outage", "start_utc": start, "end_utc": end}
 
 
-def for_attempt(log, block, run_id=None, **kw):
+def for_attempt(log, block, run_id=None, capture=None, **kw):
     """Evidence bound to `block`'s attempt in the parsed block log (A6.7): the window is the attempt's interval and
-    the error its first second; a block that never started gets a GitHub record with no run."""
+    the error its first second; a block that never started gets a GitHub record with no run. With `capture` (the
+    cited run's capture directory), the claim is that capture's own facts (A6.9)."""
+    if capture is not None:
+        kw["cited"] = outage_evidence.capture_facts(capture)
     att = schedule.block_attempt(log, block)
     window = (att["start_utc"], att["end_utc"])
     if att["state"] == "not_started":
         return github_evidence(block, window=window, error_at=window[0], **kw)
     return evidence(block, run_id=run_id, window=window, error_at=window[0], **kw)
+
+
+def outage_capture(store, run, log, block):
+    """A6.9: write `run`'s capture in `store` (a test_stage1_schedule.Stage1Store) as a run whose session ended on
+    the outage-type error the evidence cites: its record shows the provider error, its session spans `block`'s
+    attempt in the parsed log, its transcript ends on the overload. Returns the evidence for that attempt, whose
+    claim is the capture's own facts (outage_evidence.capture_facts)."""
+    att = schedule.block_attempt(log, block)
+    store.native(run, status=dict({"valid": False, "invalid_reasons": [PROVIDER_REASON]},
+                                  **session((att["start_utc"], att["end_utc"]))))
+    with open(os.path.join(store.cap(run), "driver", "transcript.ndjson"), "w") as h:
+        h.write(OUTAGE_TRANSCRIPT)
+    return for_attempt(log, block, run_id=run["run_id"], capture=store.cap(run))

@@ -21,13 +21,24 @@ The record (kind "aqd-phase-3.3-outage-evidence", schema_version 1), every key r
                 started_utc and resolved_utc are the raw times at whole-second precision (floored: a status page
                 gives milliseconds)
     window      {start_utc, end_utc}: the block attempt's own interval, exactly as its block log records it
+    cited_run   (schema 2, A6.9, B1) null when run_id is null; otherwise the claim about the cited run, exactly what
+                capture_facts gives for its capture: {run_status_sha256, transcript_sha256 (the SHA-256 of its
+                run-status.json and driver/transcript.ndjson, or null), recorded_cause, session_end,
+                session_started_utc, session_ended_utc}. The gate cannot see the capture, so it decides from the
+                claim; merge, analyze.py and the resolver (through stage1_inputs.py) compare the claim with the
+                capture and refuse the stage on any difference (claim_problem)
 
 Eligible only if ALL hold (deterministic; the same record always gives the same answer):
     * the block attempt (from the block log) closed with "external_outage" (never a usage or rate limit, an
       interruption, a sandbox failure or a STOP), as `cancelled` (it started) or `not_started`;
-    * a started block's evidence names one of its runs (the caller checks the run is the block's, and, where the
-      run's record exists, that it was not a clean or valid run); a block that never started has run_id null and a
-      GitHub source: the CLI never ran;
+    * a started block's evidence names one of its runs (the caller checks the run is the block's); a block that
+      never started has run_id null and a GitHub source: the CLI never ran;
+    * A6.9 (B1, B2): the cited run's claim shows the error: a record of its own (no record is a runner loss, never
+      replaced); a GitHub source only for a block that never started (no recorded field shows a GitHub-caused
+      failure of a run yet: GITHUB_RUN_FAILURE_FIELD, part B); for a CLI source, the provider error in its record (recorded_cause provider_error), a transcript
+      that ended on an outage-type error (session_end external_outage), both files' digests, and the error inside
+      the run's own session times (written on the runner, never the log's); this is exactly when the block runner
+      cancels with external_outage (stage1_dispatch.after_run);
     * the error is an outage-type error of its source: an API error or overload (HTTP 500, 502, 503, 504, 529) from
       the CLI, or an Actions service failure from GitHub; never a rate limit (429), never a generic or unknown error;
     * the provider matches the source (cli -> anthropic, github -> github), the raw JSON is from that provider's
@@ -48,13 +59,33 @@ are pinned below from public knowledge; part B checks them against archived JSON
 """
 import argparse
 import datetime
+import hashlib
 import json
+import os
 import re
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cc_adapter  # noqa: E402  (the transcript reader the harness shares)
+
 KIND = "aqd-phase-3.3-outage-evidence"
-SCHEMA_VERSION = 1
-KEYS = ("kind", "schema_version", "block", "run_id", "run_error", "incident", "window")
+SCHEMA_VERSION = 2  # A6.9: the cited run's claim (cited_run)
+KEYS = ("kind", "schema_version", "block", "run_id", "run_error", "incident", "window", "cited_run")
+# A6.9 (B1): what the evidence claims about its cited run, exactly as capture_facts computes it from the run's capture.
+CITED_RUN_KEYS = ("run_status_sha256", "transcript_sha256", "recorded_cause", "session_end", "session_started_utc",
+                  "session_ended_utc")
+RECORDED_CAUSES = ("no_record", "malformed", "provider_error", "launcher_stopped", "run_invalid",
+                   "not_infrastructure")
+SESSION_ENDS = (None, "usage_limit", "rate_limit", "external_outage", "timeout", "unknown_error")
+# run_status.py's reasons (stage1_record.PROVIDER_MARK, LAUNCHER_MARK, SCOPE_REASON; a test pins the equality).
+PROVIDER_MARK = "provider/API error"
+LAUNCHER_MARK = "launcher stopped at step"
+SCOPE_REASON = "immutable files changed or missing"
+# A6.9 (B2), a part-B requirement: the run-status.json field that will show a GitHub-caused failure of a run that
+# started ({"step", "error_type", "utc"}, written by the job when a GitHub Actions service call fails during the run),
+# with the dispatch's own GitHub record showing the same failure. Until it exists, a GitHub-sourced outage of a block
+# that started is never eligible.
+GITHUB_RUN_FAILURE_FIELD = "github_failure"
 ERROR_KEYS = ("source", "error_type", "http_status", "request_id", "utc")
 INCIDENT_KEYS = ("provider", "incident_id", "component", "started_utc", "resolved_utc", "raw_json")
 WINDOW_KEYS = ("start_utc", "end_utc")
@@ -71,6 +102,146 @@ RELEVANT_COMPONENTS = {"anthropic": ("Claude API (api.anthropic.com)", "Claude C
                        "github": ("Actions",)}
 _UTC = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 _RUN_ID = re.compile(r"r-[0-9a-f]{10}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+# ------------------------------------------------------------------ how a session ended (the block runner's view)
+#
+# NOT VERIFIED against the real CLI: these are the shapes the mock emits and the error names test_cc_adapter.py uses
+# for api_retry events; part B checks them against the pinned CLI. Only CLI-authored signals count: a result event
+# with is_error true, and api_retry events. A successful result is never a limit, whatever its text says: that text
+# is the agent's own, and the agent (or the task) must not choose which blocks count (the review of 835fc62, 2).
+# Moved here from stage1_dispatch.py in A6.9 so that analyze.py (which may not import the Phase 3.3 tools) computes
+# the same classification of a cited run's transcript as the block runner and merge (B1, G4).
+USAGE_PATTERNS = (re.compile(r"usage limit", re.I), re.compile(r"hit your (?:usage )?limit", re.I),
+                  re.compile(r"out of (?:extra )?usage", re.I))
+RATE_ERRORS = ("rate_limit", "rate_limit_error", "too_many_requests")
+OUTAGE_ERRORS = ("overloaded", "overloaded_error", "server_error", "api_error", "service_unavailable",
+                 "internal_server_error")
+# A6.7 (the independent review of 977bf6e, finding 6): a timeout is no evidence of an outage; a session that ended on
+# one is an interruption (unknown_error), never replaceable.
+UNKNOWN_ERRORS = ("timeout",)
+
+
+def _retry_cause(error):
+    error = str(error).lower()
+    if error in RATE_ERRORS:
+        return "rate_limit"
+    if error in OUTAGE_ERRORS:
+        return "external_outage"
+    if error in UNKNOWN_ERRORS:
+        return "unknown_error"
+    return None
+
+
+def classify_session(transcript):
+    """usage_limit, rate_limit or external_outage (an outage-type error; whether it is a VERIFIED outage is
+    verify's question, A6) when the transcript shows the session ENDED on one, unknown_error when it ended on a
+    timeout or the transcript has a malformed line (A6.7: never read as clean or as an outage); otherwise None (a
+    clean end, a recovered retry, or an error this does not recognise).
+
+    A6.9 (B1, the independent review of 6932857):
+      * a session with NO result event was killed (the launcher's 2700 s timeout) and never ended by itself: with
+        trailing retries it is `timeout`, an interruption the owner's policy never replaces, whatever the retries
+        were (cc_adapter records the run invalid, "timed out while retrying provider errors", which
+        stage1_record.run_cause classes run_invalid); without them it is a valid timeout outcome (None);
+      * a resource constraint decides over an outage: any usage-limit or rate-limit retry after the last turn, or
+        such a result text, makes the session a resource constraint, never an external_outage, whatever came last."""
+    if not os.path.isfile(transcript):
+        return None
+    events, bad = cc_adapter.read_events(transcript, allow_truncated_tail=True)
+    if bad:
+        return "unknown_error"
+    result = next((e for e in reversed(events) if e.get("type") == "result"), None)
+    last_turn = max((i for i, e in enumerate(events) if e.get("type") == "assistant"), default=-1)
+    trailing = [str(e.get("error")) for i, e in enumerate(events)
+                if i > last_turn and e.get("type") == "system" and e.get("subtype") == "api_retry"]
+    text = result.get("result") if isinstance(result, dict) and isinstance(result.get("result"), str) else ""
+    if result is not None and (result.get("is_error") is not True or cc_adapter.result_outcome(result) is not None):
+        return None  # a clean end, a turn limit, or a result the CLI did not mark as an error
+    if any(p.search(t) for p in USAGE_PATTERNS for t in [text] + trailing):
+        return "usage_limit"
+    if re.search(r"rate.?limit", text, re.I) or any(_retry_cause(t) == "rate_limit" for t in trailing):
+        return "rate_limit"
+    if result is None:
+        return "timeout" if trailing else None
+    if re.search(r"overloaded|service unavailable|internal server error", text, re.I):
+        return "external_outage"
+    return _retry_cause(trailing[-1]) if trailing else None
+
+
+# ------------------------------------------------------------------ the cited run's own record (A6.9, B1)
+
+def recorded_cause(status):
+    """What a run's own record (run-status.json, parsed; None when there is none) shows, as stage1_record.run_cause
+    and analyze.stage1_infrastructure_cause class it: no_record (a runner loss or an interruption before the record),
+    malformed, provider_error (the session ended on a provider error: run_status.py's mark), launcher_stopped,
+    run_invalid, or not_infrastructure (a valid run, or an invalid one whose only infrastructure-free reason is the
+    scope violation, alone or with others). A provider error or launcher stop beside the scope reason is still
+    infrastructure (A6.9)."""
+    if status is None:
+        return "no_record"
+    if not isinstance(status, dict) or not isinstance(status.get("valid"), bool):
+        return "malformed"
+    if status["valid"]:
+        return "not_infrastructure"
+    reasons = status.get("invalid_reasons")
+    if not isinstance(reasons, list) or not all(isinstance(x, str) for x in reasons):
+        return "malformed"
+    if any(PROVIDER_MARK in x for x in reasons):
+        return "provider_error"
+    if any(LAUNCHER_MARK in x for x in reasons):
+        return "launcher_stopped"
+    if SCOPE_REASON in reasons:
+        return "not_infrastructure"
+    return "run_invalid"
+
+
+def _regular_bytes(path):
+    if os.path.islink(path) or not os.path.isfile(path):
+        return None
+    with open(path, "rb") as handle:
+        return handle.read()
+
+
+def capture_facts(capture):
+    """The cited-run facts of one run's capture directory (CAPTURE = STORE/captures/<run_id>): the SHA-256 of its
+    run-status.json and of driver/transcript.ndjson (null when absent), what its record shows (recorded_cause), how
+    its session ended (classify_session) and the session's own start and end (run-status.json, written on the runner:
+    session_started_utc and session_ended_utc; null when absent or malformed). An outage evidence record carries
+    exactly these as its cited_run claim; wherever the capture can be read (merge, analyze.py, and the resolver
+    through stage1_inputs.py), the claim must equal them, or the stage is refused."""
+    status_raw = _regular_bytes(os.path.join(capture, "run-status.json"))
+    transcript = os.path.join(capture, "driver", "transcript.ndjson")
+    transcript_raw = _regular_bytes(transcript)
+    status = None
+    if status_raw is not None:
+        try:
+            status = json.loads(status_raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            status = "malformed"
+
+    def when(key):
+        value = status.get(key) if isinstance(status, dict) else None
+        return value if isinstance(value, str) and _UTC.fullmatch(value) else None
+    return {"run_status_sha256": hashlib.sha256(status_raw).hexdigest() if status_raw is not None else None,
+            "transcript_sha256": hashlib.sha256(transcript_raw).hexdigest() if transcript_raw is not None else None,
+            "recorded_cause": recorded_cause(status),
+            "session_end": classify_session(transcript) if transcript_raw is not None else None,
+            "session_started_utc": when("session_started_utc"), "session_ended_utc": when("session_ended_utc")}
+
+
+def claim_problem(record, facts):
+    """Where the cited run's capture is available (facts: capture_facts of it), why the record's cited_run claim
+    differs from it, or None. A record that makes no claim (not an object, or cited_run not an object) claims nothing
+    here; the verifier finds it not eligible."""
+    claim = record.get("cited_run") if isinstance(record, dict) else None
+    if not isinstance(claim, dict):
+        return None
+    differ = [k for k in CITED_RUN_KEYS if claim.get(k, "?") != facts.get(k)] + sorted(set(claim) - set(CITED_RUN_KEYS))
+    if differ:
+        return (f"the outage evidence's claim about its cited run {record.get('run_id')} does not match the run's "
+                f"capture ({', '.join(differ)} differ)")
+    return None
 
 
 class EvidenceError(ValueError):
@@ -179,7 +350,7 @@ def verify(record, block, attempt):
     if not isinstance(record, dict) or sorted(record) != sorted(KEYS):
         raise EvidenceError(f"the evidence keys are not {list(KEYS)}")
     if record["kind"] != KIND or not _int(record["schema_version"]) or record["schema_version"] != SCHEMA_VERSION:
-        raise EvidenceError("the evidence is not an outage evidence record of schema 1")
+        raise EvidenceError(f"the evidence is not an outage evidence record of schema {SCHEMA_VERSION}")
     if record["block"] != block or block.endswith("-R"):  # callers name the block, a string
         raise EvidenceError(f"the evidence is not for block {block} (only an original block is replaced)")
     err, inc, win = record["run_error"], record["incident"], record["window"]
@@ -197,6 +368,12 @@ def verify(record, block, attempt):
             raise EvidenceError(f"block {block} never started: its evidence has run_id null and a GitHub source")
     elif not (isinstance(run_id, str) and _RUN_ID.fullmatch(run_id)):
         raise EvidenceError(f"block {block} started: its evidence names the run whose error it cites")
+    cited = record["cited_run"]
+    if run_id is None:
+        if cited is not None:
+            raise EvidenceError(f"block {block}'s evidence names no run, so it claims nothing about one")
+    else:
+        _claim_shape(cited)
     status = err["http_status"]
     if err["error_type"] not in OUTAGE_ERROR_TYPES[source] \
             or (status is not None and not (_int(status) and status in OUTAGE_HTTP_STATUS)):
@@ -205,6 +382,8 @@ def verify(record, block, attempt):
     if err["request_id"] is not None and not _text(err["request_id"]):
         raise EvidenceError("the run's request ID is not null or a non-blank string")
     error_at = _utc(err["utc"], "the run's error time")
+    if run_id is not None:
+        _cited_run_shows_the_error(cited, source, error_at)
     provider = inc["provider"]
     if provider != PROVIDER_FOR_SOURCE[source]:
         raise EvidenceError("the incident's provider does not match the run's error source")
@@ -242,6 +421,51 @@ def verify(record, block, attempt):
     # A6.7 (finding 2b): the error itself falls inside the incident (which then overlaps the attempt).
     if error_at < started or (resolved is not None and error_at > resolved):
         raise EvidenceError("the run's error is not inside the incident")
+
+
+def _claim_shape(cited):
+    if not isinstance(cited, dict) or sorted(cited) != sorted(CITED_RUN_KEYS):
+        raise EvidenceError(f"the evidence's cited_run claim keys are not {list(CITED_RUN_KEYS)}")
+    for key in ("run_status_sha256", "transcript_sha256"):
+        if cited[key] is not None and not (isinstance(cited[key], str) and _SHA256.fullmatch(cited[key])):
+            raise EvidenceError(f"the cited run's {key} is not null or a SHA-256")
+    if cited["recorded_cause"] not in RECORDED_CAUSES or cited["session_end"] not in SESSION_ENDS:
+        raise EvidenceError("the cited run's recorded cause or session end is not one capture_facts gives")
+    for key in ("session_started_utc", "session_ended_utc"):
+        if cited[key] is not None:
+            _utc(cited[key], f"the cited run's {key}")
+
+
+def _cited_run_shows_the_error(cited, source, error_at):
+    """A6.9 (B1, G4, B2): the cited run's own record and transcript show the error the evidence cites, by the claim
+    the record carries (checked against the capture wherever it can be read: claim_problem). A run with no record is
+    a runner loss, and a GitHub source for a run that started cannot be shown yet: neither is eligible."""
+    if cited["recorded_cause"] == "no_record":
+        raise EvidenceError("its cited run has no record of its own (a runner loss): never replaced")
+    if source == "github":
+        # A6.9 (B2): no field the harness records today shows a GitHub-caused failure of a run: run-status.json,
+        # export-checks.json, driver-result.json and the transcript describe the session and the launcher, and a run
+        # GitHub cut leaves no record at all (a runner loss). Refused until part B adds such a field
+        # (GITHUB_RUN_FAILURE_FIELD) and its check here.
+        raise EvidenceError("a GitHub-sourced outage of a block that started is not eligible: no field the harness "
+                            f"records shows a GitHub-caused failure of its run (part B: {GITHUB_RUN_FAILURE_FIELD})")
+    if source == "cli":
+        # The provider error run_status.py records when a session ends on one, and a transcript that ended on an
+        # outage-type error: exactly when the block runner cancels with external_outage (stage1_dispatch.after_run).
+        if cited["recorded_cause"] != "provider_error":
+            raise EvidenceError(f"its cited run's own record shows {cited['recorded_cause']}, not the provider error "
+                                "a session that ended on an outage records")
+        if cited["session_end"] != "external_outage":
+            raise EvidenceError(f"its cited run's transcript shows {cited['session_end'] or 'no session-ending error'}"
+                                ", not a session that ended on an outage-type error")
+        if cited["run_status_sha256"] is None or cited["transcript_sha256"] is None:
+            raise EvidenceError("its cited run's claim names no run status or no transcript")
+    # The run's own session times, written on the runner (never the block log's, which the operator writes).
+    if cited["session_started_utc"] is None or cited["session_ended_utc"] is None:
+        raise EvidenceError("its cited run's own record gives no session start and end to bind the error to")
+    if not _utc(cited["session_started_utc"], "session start") <= error_at <= \
+            _utc(cited["session_ended_utc"], "session end"):
+        raise EvidenceError("the run's error is not inside its cited run's own session (the run's recorded times)")
 
 
 def eligible(record, block, attempt):

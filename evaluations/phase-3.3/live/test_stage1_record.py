@@ -123,6 +123,7 @@ class Stage1RecordTests(unittest.TestCase):
                 for k in ("run_id", "task", "group"):
                     entry["results"].setdefault(k, by_id[run_id][k])
                 stamp_v2(entry)
+            a6_fixtures.with_capture_facts(entries, ev)  # A6.9: a capture that agrees with the record's claim
             return s1.resolve(sched, entries, log_events if events is None else events,
                               outage_evidence_by_block=evidence, block_log=block_log)
         log_events = stage1_dispatch.block_events(log, sched, ev) if evidence else None

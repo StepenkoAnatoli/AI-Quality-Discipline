@@ -14,7 +14,7 @@ started. Every other store is read exactly as before.
 
 One --dispatch per dispatch: the results record that results_record.py (schema v3) wrote for it, with --bundle set to
 the ENCRYPTED bundle, and the decrypted operator store it describes. The output is the --attempts input of
-stage1_record.py: {run_id: {"results", "score", "review", "invocation", "dispatch"}}.
+stage1_record.py: {run_id: {"results", "score", "review", "invocation", "dispatch", "capture"}}.
 
 Where each part comes from, field names taken from the code that writes them:
   results     the run's entry in the results record, unchanged. An unrecorded entry (no run-status.json) is passed
@@ -33,7 +33,10 @@ Where each part comes from, field names taken from the code that writes them:
               stays unattributed. null when the file is absent;
   invocation  inspect_invocation.inspect_run on the run's transcript (load timing), with disagrees_with_harness
               against the results record; {"missing": true} without a transcript;
-  dispatch    schedule_sha256, bundle_sha256, runner_image and stop_file of the results record (H6).
+  dispatch    schedule_sha256, bundle_sha256, runner_image and stop_file of the results record (H6);
+  capture     A6.9 (B1): outage_evidence.capture_facts of the run's capture directory (its run-status.json and
+              transcript digests, recorded cause, how its session ended, its session times), against which
+              stage1_record.py checks an outage evidence record's claim about its cited run.
 
 Fail closed. Refused, nothing written (exit 2): a results record that is not schema v3, has no 64-hex schedule or
 ENCRYPTED-bundle hash, has no boolean stop_file (never defaulted; the GPT review of PR #21, finding 5), or does not
@@ -61,6 +64,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "..", "phase-3.2", "harness"))
 import analyze  # noqa: E402
 import inspect_invocation  # noqa: E402
+import outage_evidence  # noqa: E402
 import results_record  # noqa: E402
 import run_status  # noqa: E402
 import schedule  # noqa: E402
@@ -244,7 +248,7 @@ def build(dispatches, scores_dir, final_log=None, final_schedule=None):
                 invocation["disagrees_with_harness"] = (res.get("invoked") is not invocation["called"]
                                                         or res.get("loaded") is not invocation["loaded"])
             attempts[run_id] = {"results": res, "score": score, "review": review, "invocation": invocation,
-                                "dispatch": dispatch}
+                                "dispatch": dispatch, "capture": outage_evidence.capture_facts(cap)}
     for name in sorted(os.listdir(scores_dir)):
         if name not in blind_ids and os.path.exists(os.path.join(scores_dir, name, "score.json")):
             raise ContractError(f"score directory {name} is not a scheduled blind id of these dispatches")

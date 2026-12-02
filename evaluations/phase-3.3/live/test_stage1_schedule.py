@@ -657,8 +657,8 @@ class Stage1EndToEndTests(unittest.TestCase):
                                                        self.cut, lost=self.lost, replaced=(self.cut, self.lost)))
         # A6.7: the evidence is bound to each block's attempt in the log, and the cited run's own record shows the
         # provider error the session ended on.
-        self.store.native(self.cut_runs[0], status={"valid": False, "invalid_reasons": [a6_fixtures.PROVIDER_REASON]})
-        self.evidence = {self.cut: a6_fixtures.for_attempt(self.log, self.cut, run_id=self.cut_runs[0]["run_id"]),
+        # A6.9: the record's claim about its cited run is that run's own capture.
+        self.evidence = {self.cut: a6_fixtures.outage_capture(self.store, self.cut_runs[0], self.log, self.cut),
                          self.lost: a6_fixtures.for_attempt(self.log, self.lost)}
 
     def record(self, events=None):

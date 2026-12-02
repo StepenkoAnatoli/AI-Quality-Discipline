@@ -135,7 +135,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import difficulty  # noqa: E402
-import outage_evidence  # noqa: E402
+import outage_evidence as outage_evidence_py  # noqa: E402
 import run_status  # noqa: E402
 import schedule as schedule_py  # noqa: E402
 
@@ -170,7 +170,7 @@ def _load_evidence(path):
     """The outage evidence ({block: record}) through its one reader (outage_evidence.load; A6.9, B6): a repeated
     key, an over-long integer or nesting too deep is refused, never read the last-wins way."""
     try:
-        data = outage_evidence.load(path)
+        data = outage_evidence_py.load(path)
     except (OSError, ValueError) as exc:
         raise AnalysisError(f"{path}: unreadable outage evidence ({exc})")
     if not isinstance(data, dict):
@@ -397,20 +397,13 @@ def stage1_infrastructure_cause(status):
     (`run_invalid`) unless the scope reason is among its reasons (an agent failure, or unattributed with other
     reasons, there). A valid run is not, here: the resolver's other infrastructure causes (`sandbox_failure` from the
     placeholders, `arm_mismatch` from the results record) and the block log's are not in run-status.json."""
-    if status is None:
-        return "no_record"
-    if status.get("valid") is not False:
+    if status is not None and status.get("valid") is not False:
         return None
-    reasons = status.get("invalid_reasons")
-    if not isinstance(reasons, list) or not all(isinstance(x, str) for x in reasons):
-        return None  # record_malformed there: unattributed, never infrastructure
-    if any(PROVIDER_MARK in x for x in reasons):  # A6.9: with or without the scope reason beside it
-        return "provider_error"
-    if any(LAUNCHER_MARK in x for x in reasons):
-        return "launcher_stopped"
-    if run_status.SCOPE_REASON in reasons:
-        return None
-    return "run_invalid"
+    # A6.9: the cited-run eligibility check's own function (outage_evidence.recorded_cause), so the block rule here
+    # and the claim's recorded_cause never class one record two ways. A malformed reason list is record_malformed
+    # there: unattributed, never infrastructure.
+    cause = outage_evidence_py.recorded_cause(status)
+    return None if cause in ("malformed", "not_infrastructure") else cause
 
 
 def _stage1_block_infrastructure(schedule, captures):
@@ -439,19 +432,17 @@ def _stage1_log_cancelled(schedule, captures, block_log, outage_evidence=None):
         states = schedule_py.final_block_states(block_log, schedule, outage_evidence)
     except schedule_py.BlockLogError as exc:
         raise AnalysisError(f"block log: {exc}")
-    for block in sorted(block_log["replaced"]):
-        # A6.7 (the independent review of 977bf6e, finding 2c): the cited run's own record shows its error. A CLI
-        # error is the provider error run_status.py records when a session ends on one; any cited run is
-        # infrastructure (stage1_infrastructure_cause), never a valid run.
-        record = outage_evidence[block]
-        cited = record["run_id"]
-        if cited is None:
-            continue  # a block that never started: outage_evidence.verify allows only a GitHub outage there
-        path = os.path.join(captures, cited, "run-status.json")
-        cause = stage1_infrastructure_cause(_read_status(path, cited)[0] if os.path.exists(path) else None)
-        if cause is None or (record["run_error"]["source"] == "cli" and cause != "provider_error"):
-            raise AnalysisError(f"block {block} was replaced, but its cited run {cited} is recorded as "
-                                f"{cause or 'valid'}, not the run's own outage error")
+    for block in schedule_py.verdict_blocks(block_log):
+        # A6.9 (B1, G4): the verdicts above were recomputed by the one eligibility check, from each record's claim
+        # about its cited run; here, where the capture is, the claim must equal the run's own record, its
+        # transcript (as the block runner classes it), their digests and its session times.
+        record = (outage_evidence or {}).get(block)
+        cited = schedule_py.cited_run_of(record, block, schedule)
+        if cited is not None:
+            problem = outage_evidence_py.claim_problem(record, outage_evidence_py.capture_facts(
+                os.path.join(captures, cited)))
+            if problem:
+                raise AnalysisError(f"block {block}: {problem}")
     out = {}
     for block, (state, cause) in states.items():
         if state == "not_started":

@@ -584,6 +584,33 @@ def _log_events(block_log, schedule, evidence):
         raise ContractError(f"block log: {exc}") from None
 
 
+def _check_claims(block_log, schedule, evidence, attempts):
+    """A6.9 (B1, G4): the verdicts were recomputed (by _log_events) with the one eligibility check, from each outage
+    evidence record's claim about its cited run. Here the claim must equal what stage1_inputs.py read from that
+    run's capture (the attempt's `capture`: outage_evidence.capture_facts), and the capture's recorded cause must be
+    the one the run's results entry shows (both from the same run-status.json). Any difference refuses the stage."""
+    for block in schedule_py.verdict_blocks(block_log):
+        record = evidence.get(block)
+        cited = schedule_py.cited_run_of(record, block, schedule)
+        if cited is None or not isinstance(record.get("cited_run"), dict):
+            continue
+        entry = attempts.get(cited) if isinstance(attempts.get(cited), dict) else {}
+        facts = entry.get("capture")
+        if not isinstance(facts, dict):
+            raise ContractError(f"block {block}: its cited run {cited} has no capture facts in the attempts "
+                                "(stage1_inputs.py records them), so the evidence's claim cannot be checked")
+        problem = outage_evidence.claim_problem(record, facts)
+        results = entry.get("results")
+        shown = outage_evidence.recorded_cause(
+            {"valid": results.get("valid"), "invalid_reasons": results.get("invalid_reasons")}
+            if isinstance(results, dict) and results.get("recorded") is True else None)
+        if problem is None and facts.get("recorded_cause") != shown:
+            problem = (f"its cited run {cited}'s capture shows {facts.get('recorded_cause')}, but its results entry "
+                       f"shows {shown}")
+        if problem:
+            raise ContractError(f"block {block}: {problem}")
+
+
 def resolve(schedule, attempts, block_events, sandbox_reviews=None, outage_evidence_by_block=None, block_log=None):
     """block_log: the parsed final block log (schedule.parse_block_log). A6.7: when given, the block events must be
     exactly the log's; a schedule with a replacement block needs it, since the outage evidence is bound to the
@@ -615,22 +642,8 @@ def resolve(schedule, attempts, block_events, sandbox_reviews=None, outage_evide
         block_out[block] = status
         for r in recs:
             attempt_out[r["run_id"]] = r
-    for original in replacement:
-        # A6 ("Adopt consensus"): eligibility is derived, never supplied. _log_events verified the evidence against
-        # the block attempt in the log (an external outage, its window, its cited run one of the block's).
-        # A6.7 (finding 2c): the cited run's own record must show the error: a CLI error is the provider error
-        # run_status.py records when the session ends on one; any cited run is infrastructure, never clean or valid.
-        record = evidence[original]
-        cited = record["run_id"]
-        if cited is None:
-            continue  # a block that never started (outage_evidence.verify: a GitHub outage before any run)
-        before = attempt_out[cited]["outcome_before_block_rule"]
-        expected = ("infrastructure", "provider_error") if record["run_error"]["source"] == "cli" \
-            else ("infrastructure", before["cause"])
-        if (before["class"], before["cause"]) != expected:
-            raise ContractError(f"block {original} was replaced but is not replacement-eligible: its cited run "
-                                f"{cited} is recorded as {before['class']}/{before['cause']}, not the run's own "
-                                "outage error")
+    if block_log is not None:
+        _check_claims(block_log, schedule, evidence, attempts)
 
     slots = []
     for block, members in blocks.items():

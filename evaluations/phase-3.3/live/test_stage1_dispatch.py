@@ -662,12 +662,10 @@ class PerBlockStoreBase(Base):
         self.log = schedule.parse_block_log(self.log_bytes)
         # A6: the replacement of the paired block is eligible only with its verified outage evidence, bound to its
         # attempt in the log (A6.7), and the cited run's own record shows the provider error.
+        # A6.9: the record's claim about its cited run is that run's own capture (record, transcript, session times).
         cited = self.blocks[self.paired][0]
-        self.stores[self.paired].native(cited, status={"valid": False,
-                                                       "invalid_reasons": [a6_fixtures.PROVIDER_REASON]})
-        with open(os.path.join(self.stores[self.paired].cap(cited), "driver", "transcript.ndjson"), "w") as h:
-            h.write(a6_fixtures.OUTAGE_TRANSCRIPT)  # the session ended on the outage-type error the evidence cites
-        self.evidence = {self.paired: a6_fixtures.for_attempt(self.log, self.paired, run_id=cited["run_id"])}
+        self.evidence = {self.paired: a6_fixtures.outage_capture(self.stores[self.paired], cited, self.log,
+                                                                 self.paired)}
 
     def give_log(self, store, block, data=None):
         with open(os.path.join(store.root, "sealed", schedule.BLOCK_LOG_NAME), "wb") as h:
