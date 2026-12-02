@@ -313,8 +313,8 @@ class BlockLogTests(Base):
                                                          run_id=self.blocks[self.paired][0]["run_id"]),
                     self.calib: a6_fixtures.for_attempt(log, self.calib)}
         with self.assertRaisesRegex(d.DispatchError, "evidence missing"):
-            d.block_events(log, self.sched)  # A6: no replacement without its verified evidence (A6.9: refused)
-        events = d.block_events(log, self.sched, evidence)
+            d.block_events(log, self.sched, None, a6_fixtures.listing(log))  # A6: no replacement without its verified evidence (A6.9: refused)
+        events = d.block_events(log, self.sched, evidence, a6_fixtures.listing(log))
         self.assertEqual(events[self.paired], {"state": "cancelled", "cause": "external_outage"})
         self.assertEqual(events[self.calib], {"state": "not_started", "cause": "external_outage"})
         self.assertEqual(events[last], {"state": "cancelled", "cause": "sandbox_failure"})
@@ -465,11 +465,11 @@ class BlockLogTests(Base):
                            self.sched)
         stopped = schedule.parse_block_log(write_log(self.path("e"), self.sched, ran(self.order[0])
                                                      + [("stop", None, "operator", None)]))
-        events = d.block_events(stopped, self.sched)
+        events = d.block_events(stopped, self.sched, None, a6_fixtures.listing(stopped))
         self.assertEqual(events[self.order[-1]], {"state": "not_started", "cause": "stop"})
         schedule.add_block_replacement(self.sched, self.calib, "x")
         with self.assertRaisesRegex(d.DispatchError, "no `replaced` entry"):
-            d.block_events(stopped, self.sched)
+            d.block_events(stopped, self.sched, None, a6_fixtures.listing(stopped))
 
     def test_the_cli_appends_checks_and_writes_events(self):
         sched_path = self.path("stage1.json")
@@ -497,22 +497,43 @@ class BlockLogTests(Base):
             h.write(b"x")
         self.assertEqual(run("log-check", "--log", log, "--prefix", early).returncode, 1)
         out = self.path("events.json")
-        self.assertEqual(run("block-events", "--log", log, "--schedule", sched_path, "--out", out).returncode, 1)
+        deps = self.path("deployments.json")  # A6.9 (B5): the archived listing (here, as the final log implies it)
+        with open(deps, "w") as h:
+            json.dump(a6_fixtures.listing(schedule.load_block_log(log)), h)
+        self.assertEqual(run("block-events", "--log", log, "--schedule", sched_path, "--out", out, "--deployments",
+                             deps).returncode, 1)
         self.assertEqual(run("log", "--log", log, "--event", "not_started", "--block", self.order[-1], "--cause",
                              "external_outage").returncode, 0)
         # A6.7: until its STOP line is there, the block is not resolved.
-        self.assertEqual(run("block-events", "--log", log, "--schedule", sched_path, "--out", out).returncode, 1)
+        self.assertEqual(run("block-events", "--log", log, "--schedule", sched_path, "--out", out, "--deployments",
+                             deps).returncode, 1)
         self.assertEqual(run("log", "--log", log, "--event", "stop", "--cause", "external_outage").returncode, 0)
         # A6.8: nor until its replacement verdict is there.
-        self.assertEqual(run("block-events", "--log", log, "--schedule", sched_path, "--out", out).returncode, 1)
+        self.assertEqual(run("block-events", "--log", log, "--schedule", sched_path, "--out", out, "--deployments",
+                             deps).returncode, 1)
         self.assertEqual(run("log", "--log", log, "--event", "not_replaced", "--block", self.order[-1], "--cause",
                              "not_eligible").returncode, 0)
         # A6.9 (B3a): never without the block's outage evidence record (here no incident matched it).
-        self.assertEqual(run("block-events", "--log", log, "--schedule", sched_path, "--out", out).returncode, 1)
+        self.assertEqual(run("block-events", "--log", log, "--schedule", sched_path, "--out", out, "--deployments",
+                             deps).returncode, 1)
         ev = self.path("ev.json")
         with open(ev, "w") as h:
             json.dump({self.order[-1]: a6_fixtures.no_incident(schedule.load_block_log(log), self.order[-1])}, h)
-        proc = run("block-events", "--log", log, "--schedule", sched_path, "--out", out, "--outage-evidence", ev)
+        refused = run("block-events", "--log", log, "--schedule", sched_path, "--out", out, "--outage-evidence", ev,
+                      "--deployments", deps)  # the not_started block's deployment is not in the listing
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("holds 0 deployments", refused.stderr)
+        final = a6_fixtures.listing(schedule.load_block_log(log))
+        with open(deps, "w") as h:  # a deployment to an environment no block of the log ever started
+            json.dump(final + [a6_fixtures.deployment("aqd-stage1-" + self.order[0] + "-R", 999)], h)
+        refused = run("block-events", "--log", log, "--schedule", sched_path, "--out", out, "--outage-evidence", ev,
+                      "--deployments", deps)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("never started", refused.stderr)
+        with open(deps, "w") as h:
+            json.dump(final, h)
+        proc = run("block-events", "--log", log, "--schedule", sched_path, "--out", out, "--outage-evidence", ev,
+                   "--deployments", deps)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         with open(out, encoding="utf-8") as h:
             self.assertEqual(len(json.load(h)), 16)
@@ -708,8 +729,8 @@ class PerBlockStoreTests(PerBlockStoreBase):
                                  sorted(r["run_id"] for r in self.sched["runs"] if r["block"] == block))
 
     def test_the_resolver_reads_the_per_block_stores_and_the_block_log(self):
-        rec = s1.resolve(self.sched, self.attempts(), d.block_events(self.log, self.sched, self.evidence),
-                         outage_evidence_by_block=self.evidence, block_log=self.log)
+        rec = s1.resolve(self.sched, self.attempts(), d.block_events(self.log, self.sched, self.evidence, a6_fixtures.listing(self.log)),
+                         outage_evidence_by_block=self.evidence, block_log=self.log, deployments=a6_fixtures.listing(self.log))
         self.assertEqual(len(rec["slots"]), 28)
         self.assertEqual(rec["blocks"][self.paired], "infrastructure_invalid")
         self.assertEqual(rec["blocks"][self.calib], "infrastructure_invalid")
@@ -737,14 +758,13 @@ class PerBlockStoreTests(PerBlockStoreBase):
     def test_merge_gives_analyze_the_resolvers_slots(self):
         out = self.path("merged")
         final = schedule.schedule_bytes(self.sched)
-        summary = d.merge(final, self.log_bytes, [s.root for s in self.stores.values()], out, self.evidence)
+        summary = d.merge(final, self.log_bytes, [s.root for s in self.stores.values()], out, self.evidence, deployments=a6_fixtures.listing(schedule.parse_block_log(self.log_bytes)))
         self.assertEqual(len(summary["blocks"]), len(self.stores))
         with open(os.path.join(out, "sealed", "schedule.json"), "rb") as h:
             self.assertEqual(h.read(), final)
-        rec = s1.resolve(self.sched, self.attempts(), d.block_events(self.log, self.sched, self.evidence),
-                         outage_evidence_by_block=self.evidence, block_log=self.log)
-        rows, problems = analyze.resolve_slots(self.sched, os.path.join(out, "captures"), self.scores, self.log,
-                                               self.evidence)
+        rec = s1.resolve(self.sched, self.attempts(), d.block_events(self.log, self.sched, self.evidence, a6_fixtures.listing(self.log)),
+                         outage_evidence_by_block=self.evidence, block_log=self.log, deployments=a6_fixtures.listing(self.log))
+        rows, problems = analyze.resolve_slots(self.sched, os.path.join(out, "captures"), self.scores, self.log, self.evidence, a6_fixtures.listing(self.log))
         self.assertEqual(sorted(r["run_id"] for r in rows),
                          sorted(x["resolving_attempt"] for x in rec["slots"] if x["counted"]))
         self.assertEqual(len(rows) + len(problems), 28)
@@ -765,7 +785,7 @@ class PerBlockStoreTests(PerBlockStoreBase):
         for name, stores in cases.items():
             with self.subTest(case=name):
                 with self.assertRaises(d.DispatchError):
-                    d.merge(final, self.log_bytes, stores, self.path(f"m-{abs(hash(name))}"), self.evidence)
+                    d.merge(final, self.log_bytes, stores, self.path(f"m-{abs(hash(name))}"), self.evidence, deployments=a6_fixtures.listing(schedule.parse_block_log(self.log_bytes)))
         # The same block, cut from a schedule version the final one does not extend (another replacement appended).
         b = next(x for x in self.order if x not in (self.paired, self.calib))
         v = self.first_version()
@@ -773,20 +793,20 @@ class PerBlockStoreTests(PerBlockStoreBase):
         alt = ts.Stage1Store(self.tmp, "alt", schedule.make_block_schedule(v, b), self.path("scores5"))
         with self.assertRaisesRegex(d.DispatchError, "earlier version"):
             d.merge(final, self.log_bytes, [s.root for k, s in self.stores.items() if k != b] + [alt.root],
-                    self.path("m-version"))
+                    self.path("m-version"), deployments=a6_fixtures.listing(schedule.parse_block_log(self.log_bytes)))
         stray = os.path.join(roots[0], "captures", "r-0000000000")
         os.makedirs(stray)
         with self.assertRaisesRegex(d.DispatchError, "captures outside"):
-            d.merge(final, self.log_bytes, roots, self.path("m-stray"), self.evidence)
+            d.merge(final, self.log_bytes, roots, self.path("m-stray"), self.evidence, deployments=a6_fixtures.listing(schedule.parse_block_log(self.log_bytes)))
         shutil.rmtree(stray)
         os.makedirs(self.path("exists"))
         with self.assertRaisesRegex(d.DispatchError, "exists"):
-            d.merge(final, self.log_bytes, roots, self.path("exists"), self.evidence)
+            d.merge(final, self.log_bytes, roots, self.path("exists"), self.evidence, deployments=a6_fixtures.listing(schedule.parse_block_log(self.log_bytes)))
         unstarted = ts.Stage1Store(self.tmp, "unstarted", schedule.make_block_schedule(self.first_version(),
                                                                                          self.calib),
                                    self.path("scores4"))
         with self.assertRaisesRegex(d.DispatchError, "never started"):
-            d.merge(final, self.log_bytes, roots + [unstarted.root], self.path("m-unstarted"), self.evidence)
+            d.merge(final, self.log_bytes, roots + [unstarted.root], self.path("m-unstarted"), self.evidence, deployments=a6_fixtures.listing(schedule.parse_block_log(self.log_bytes)))
 
 
 class AnalyzeAgreesTests(Base):
@@ -816,8 +836,8 @@ class AnalyzeAgreesTests(Base):
 
     def agree(self, log):
         attempts = si.build([(self.store.results(), self.store.root)], self.scores)
-        rec = s1.resolve(self.sched, attempts, d.block_events(log, self.sched), block_log=log)
-        rows, problems = analyze.resolve_slots(self.sched, self.captures, self.scores, log)
+        rec = s1.resolve(self.sched, attempts, d.block_events(log, self.sched, None, a6_fixtures.listing(log)), block_log=log, deployments=a6_fixtures.listing(log))
+        rows, problems = analyze.resolve_slots(self.sched, self.captures, self.scores, log, None, a6_fixtures.listing(log))
         self.assertEqual(sorted(r["run_id"] for r in rows),
                          sorted(x["resolving_attempt"] for x in rec["slots"] if x["counted"]))
         plan = {"plan": {}, "rubric_sha256": "00" * 32,
@@ -852,7 +872,7 @@ class AnalyzeAgreesTests(Base):
 
     def test_a_completed_log_changes_nothing(self):
         log = self.log_for({})
-        rows, problems = analyze.resolve_slots(self.sched, self.captures, self.scores, log)
+        rows, problems = analyze.resolve_slots(self.sched, self.captures, self.scores, log, None, a6_fixtures.listing(log))
         self.assertEqual((len(rows), problems), (28, []))
         with self.assertRaisesRegex(analyze.AnalysisError, "final block log"):  # A6.9 (B4): never without it
             analyze.resolve_slots(self.sched, self.captures, self.scores)
@@ -863,11 +883,11 @@ class AnalyzeAgreesTests(Base):
         log = schedule.parse_block_log(write_log(self.path("ns"), self.sched, steps))
         ev = {self.paired: a6_fixtures.no_incident(log, self.paired)}  # A6.9 (B3a): its record is there
         with self.assertRaisesRegex(analyze.AnalysisError, "not started"):
-            analyze.resolve_slots(self.sched, self.captures, self.scores, log, ev)
+            analyze.resolve_slots(self.sched, self.captures, self.scores, log, ev, a6_fixtures.listing(log))
         attempts = si.build([(self.store.results(), self.store.root)], self.scores)
         with self.assertRaisesRegex(s1.ContractError, "not started"):
-            s1.resolve(self.sched, attempts, d.block_events(log, self.sched, ev), outage_evidence_by_block=ev,
-                       block_log=log)
+            s1.resolve(self.sched, attempts, d.block_events(log, self.sched, ev, a6_fixtures.listing(log)), outage_evidence_by_block=ev,
+                       block_log=log, deployments=a6_fixtures.listing(log))
 
     def test_analyze_reads_the_block_log_from_the_flag_or_next_to_the_schedule(self):
         a6_fixtures.ended_on(self.store.cap(self.blocks[self.paired][-1]), a6_fixtures.USAGE_TRANSCRIPT)  # A6.9 (B3b)
@@ -882,6 +902,13 @@ class AnalyzeAgreesTests(Base):
         plain = subprocess.run(cmd, capture_output=True, text=True)
         self.assertEqual(plain.returncode, 3, plain.stdout)  # A6.9 (B4): a Stage 1 schedule needs its block log
         self.assertIn("final block log", plain.stdout)
+        deps = self.path("deployments.json")
+        with open(deps, "w") as h:
+            json.dump(a6_fixtures.listing(schedule.load_block_log(log_path)), h)
+        no_listing = subprocess.run(cmd + ["--block-log", log_path], capture_output=True, text=True)
+        self.assertEqual(no_listing.returncode, 3)  # A6.9 (B5): the archived deployment listing is required
+        self.assertIn("deployment listing is required", no_listing.stdout)
+        cmd += ["--deployments", deps]
         flagged = subprocess.run(cmd + ["--block-log", log_path], capture_output=True, text=True)
         self.assertIn("block attempt cancelled: usage_limit (block log)", flagged.stdout)
         shutil.copy(log_path, os.path.join(os.path.dirname(self.store.schedule_path), schedule.BLOCK_LOG_NAME))
@@ -894,7 +921,7 @@ class AnalyzeAgreesTests(Base):
         log = self.log_for({})
         p32 = schedule.make_schedule("ab" * 8, [MODEL], ["NEW-02"], 1, counterbalance=True)
         with self.assertRaisesRegex(analyze.AnalysisError, "Stage 1 schedule only"):
-            analyze.resolve_slots(p32, self.path("no-captures"), self.path("no-scores"), log)
+            analyze.resolve_slots(p32, self.path("no-captures"), self.path("no-scores"), log, None, a6_fixtures.listing(log))
 
 
 # ------------------------------------------------------------------ the Stage 1 approval
@@ -1456,9 +1483,9 @@ class ReviewOf835fc62Tests(Base):
         steps = [e for b in self.order for e in ran(b)]
         log = schedule.parse_block_log(write_log(self.path("l1"), sched, steps))
         with self.assertRaisesRegex(analyze.AnalysisError, "no `replaced` entry"):
-            analyze.resolve_slots(sched, os.path.join(store.root, "captures"), scores, log)
+            analyze.resolve_slots(sched, os.path.join(store.root, "captures"), scores, log, None, a6_fixtures.listing(log))
         with self.assertRaisesRegex(d.DispatchError, "no `replaced` entry"):
-            d.block_events(log, sched)
+            d.block_events(log, sched, None, a6_fixtures.listing(log))
         with self.assertRaisesRegex(schedule.BlockLogError, "no `replaced` entry"):
             schedule.check_block_log_against(log, sched)
         # A block left open, and a block never closed without a STOP.
@@ -1473,9 +1500,9 @@ class ReviewOf835fc62Tests(Base):
             with self.subTest(case=name):
                 log = schedule.parse_block_log(write_log(self.path(name), self.sched, steps))
                 with self.assertRaisesRegex(analyze.AnalysisError, message):
-                    analyze.resolve_slots(self.sched, caps, scores2, log)
+                    analyze.resolve_slots(self.sched, caps, scores2, log, None, a6_fixtures.listing(log))
                 with self.assertRaisesRegex(d.DispatchError, message):
-                    d.block_events(log, self.sched)
+                    d.block_events(log, self.sched, None, a6_fixtures.listing(log))
 
     def test_4_a_dispatch_refused_before_its_first_run_has_an_honest_path_and_is_never_replaced(self):
         b1 = self.order[0]
@@ -1722,7 +1749,7 @@ class GptRound1Of02c8ac8Tests(PerBlockStoreBase):
                     self.give_log(store, target, data)
                 with self.assertRaises(d.DispatchError):
                     d.merge(final, self.log_bytes, [s.root for s in self.stores.values()],
-                            self.path(f"m-{abs(hash(name))}"))
+                            self.path(f"m-{abs(hash(name))}"), deployments=a6_fixtures.listing(schedule.parse_block_log(self.log_bytes)))
                 with self.assertRaises(s1.ContractError):
                     self.attempts()
                 self.give_log(store, target)
@@ -1735,7 +1762,7 @@ class GptRound1Of02c8ac8Tests(PerBlockStoreBase):
         os.symlink(copy_path, path)
         with self.assertRaises(d.DispatchError):
             d.merge(final, self.log_bytes, [s.root for s in self.stores.values()], self.path("m-link"),
-                    self.evidence)
+                    self.evidence, deployments=a6_fixtures.listing(schedule.parse_block_log(self.log_bytes)))
         with self.assertRaises(s1.ContractError):
             self.attempts()
         os.remove(path)
@@ -1754,7 +1781,7 @@ class GptRound1Of02c8ac8Tests(PerBlockStoreBase):
             h.write(good_sealed)
         out = self.path("m-ok")
         d.merge(final, self.log_bytes, [s.root for s in self.stores.values()], out,
-                self.evidence)  # every valid prefix passes
+                self.evidence, deployments=a6_fixtures.listing(schedule.parse_block_log(self.log_bytes)))  # every valid prefix passes
         self.assertEqual(len(self.attempts()), 29)  # every run but the never-dispatched calibration block's
         with self.assertRaisesRegex(s1.ContractError, "needs --stage1-schedule and --block-log"):
             si.build([(s.results(), s.root) for s in self.stores.values()], self.scores)
@@ -1797,7 +1824,7 @@ class GptRound2OfA0b9564Tests(PerBlockStoreBase):
                     write_log(self.path(f"ns-{cause}"), self.plain, cut + [("not_started", b2, cause, None)])
         # The stage ends under the STOP: B02 has no entry and resolves as kept from starting by it, never replaceable.
         ended = schedule.parse_block_log(write_log(self.path("ended"), self.plain, cut))
-        events = d.block_events(ended, self.plain)
+        events = d.block_events(ended, self.plain, None, a6_fixtures.listing(ended))
         self.assertEqual(events[b2], {"state": "not_started", "cause": "stop"})
         self.assertEqual(events[b1], {"state": "cancelled", "cause": "stop", "stop_cause": "operator"})
         with self.assertRaises(d.DispatchError):  # B02 cannot be logged replaced (it is not closed)
@@ -1819,7 +1846,7 @@ class GptRound2OfA0b9564Tests(PerBlockStoreBase):
         with self.assertRaisesRegex(s1.ContractError, "not cut from the final Stage 1 schedule"):
             si.build([(s.results(), s.root) for s in stores], self.scores, self.log_bytes, self.sched)
         with self.assertRaises(d.DispatchError):
-            d.merge(schedule.schedule_bytes(self.sched), self.log_bytes, [s.root for s in stores], self.path("m"))
+            d.merge(schedule.schedule_bytes(self.sched), self.log_bytes, [s.root for s in stores], self.path("m"), deployments=a6_fixtures.listing(schedule.parse_block_log(self.log_bytes)))
         # The final log alone is not enough, and the final schedule must be a valid Stage 1 schedule.
         mine = [(s.results(), s.root) for s in self.stores.values()]
         with self.assertRaisesRegex(s1.ContractError, "needs --stage1-schedule and --block-log"):

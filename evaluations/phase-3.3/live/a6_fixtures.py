@@ -198,3 +198,24 @@ def ended_on(capture, transcript):
     recomputed from its capture is the cause the block log closes the block with."""
     with open(os.path.join(capture, "driver", "transcript.ndjson"), "w") as h:
         h.write(transcript)
+
+
+def deployment(env, i, created="2026-12-02T09:00:00Z"):
+    """The shape of one entry of GitHub REST "List deployments" (fields as the API documents them; values fake)."""
+    return {"url": f"https://api.github.com/repos/o/r/deployments/{i}", "id": i, "node_id": f"DE_{i}",
+            "sha": "a" * 40, "ref": "main", "task": "deploy", "payload": {}, "original_environment": env,
+            "environment": env, "description": None, "creator": {"login": "someone", "type": "User"},
+            "created_at": created, "updated_at": created,
+            "statuses_url": f"https://api.github.com/repos/o/r/deployments/{i}/statuses",
+            "repository_url": "https://api.github.com/repos/o/r", "transient_environment": False,
+            "production_environment": False}
+
+
+def listing(log, extra=()):
+    """A6.9 (B5): the archived deployment listing a parsed final block log implies: one deployment per block the log
+    shows started or logged not_started, created when its attempt began (as dispatch_record has it), plus `extra`."""
+    out = []
+    for block in sorted(log["state"]):
+        start = schedule.block_attempt(log, block)["start_utc"] or "2026-12-01T10:00:00Z"
+        out.append(deployment("aqd-stage1-" + block, deployment_id(block), start))
+    return out + list(extra)

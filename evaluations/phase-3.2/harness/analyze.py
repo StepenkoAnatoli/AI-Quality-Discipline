@@ -126,6 +126,9 @@ Replacement policy (A6, STAGE1-RECORD.md section 12): a Stage 1 schedule with a
 replacement block is read only with the block log and the outage evidence
 (--outage-evidence), and every replacement must be eligible
 (schedule.final_block_states: an external outage whose evidence verifies).
+A6.9 (B5): a Stage 1 schedule also needs the archived deployment listing
+(--deployments): every aqd-stage1-* deployment belongs to a block the log shows
+started or not_started (schedule.check_deployments).
 """
 import argparse
 import itertools
@@ -177,6 +180,17 @@ def _load_evidence(path):
         raise AnalysisError(f"{path}: unreadable outage evidence ({exc})")
     if not isinstance(data, dict):
         raise AnalysisError(f"{path}: expected a JSON object")
+    return data
+
+
+def _load_list(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError) as exc:
+        raise AnalysisError(f"{path}: unreadable or malformed JSON ({exc})")
+    if not isinstance(data, list):
+        raise AnalysisError(f"{path}: expected a JSON list")
     return data
 
 
@@ -424,14 +438,14 @@ def _stage1_block_infrastructure(schedule, captures):
     return out
 
 
-def _stage1_log_cancelled(schedule, captures, block_log, outage_evidence=None):
+def _stage1_log_cancelled(schedule, captures, block_log, outage_evidence=None, deployments=None):
     """{block: cause} for each Stage 1 block attempt the block log (schedule.parse_block_log) shows cancelled, or
     cut by STOP (cause "stop"). The states are schedule.final_block_states, which the resolver's block events also
     come from, so a log the resolver cannot read (replacements other than the schedule's, a block still open, a block
     never closed without a STOP) is refused here too (the review of 835fc62, 3). A recorded run of a block the log
     shows not started (or STOP kept from starting) is refused."""
     try:
-        states = schedule_py.final_block_states(block_log, schedule, outage_evidence)
+        states = schedule_py.final_block_states(block_log, schedule, outage_evidence, deployments)
     except schedule_py.BlockLogError as exc:
         raise AnalysisError(f"block log: {exc}")
     # A6.9 (B3b): each closed block's closing entry is the block runner's decision recomputed from its runs' captures,
@@ -477,7 +491,7 @@ def _stage1_closing_check():
     return stage1_dispatch.closing_problem
 
 
-def resolve_slots(schedule, captures, scores_dir, block_log=None, outage_evidence=None):
+def resolve_slots(schedule, captures, scores_dir, block_log=None, outage_evidence=None, deployments=None):
     """Return (rows, problems): rows are the valid slots; problems every other slot, with its status. block_log is a
     parsed block log (schedule.parse_block_log) or None (H4; None changes nothing)."""
     runs = schedule.get("runs") or []
@@ -496,7 +510,7 @@ def resolve_slots(schedule, captures, scores_dir, block_log=None, outage_evidenc
         # eligibility could not be verified. A missing file never changes the analysis; it refuses it.
         raise AnalysisError("a Stage 1 schedule is analysed with its final block log (--block-log, or block-log.jsonl "
                             "next to the schedule; A6.9): without it a cancelled block would count")
-    log_cancelled = _stage1_log_cancelled(schedule, captures, block_log, outage_evidence) \
+    log_cancelled = _stage1_log_cancelled(schedule, captures, block_log, outage_evidence, deployments) \
         if block_log is not None else {}
     slots = {}
     for run in sorted(runs, key=lambda r: r["order"]):
@@ -797,6 +811,8 @@ def main(argv=None):
     p.add_argument("--block-log", help="the Stage 1 block log (H4); default: block-log.jsonl next to --schedule, "
                                        "if it exists")
     p.add_argument("--outage-evidence", help="outage evidence records keyed by replaced block (A6)")
+    p.add_argument("--deployments", help="the archived deployment listing, every page (A6.9): required for a Stage 1 "
+                                         "schedule")
     args = p.parse_args(argv)
     if args.calibration_feedback and not args.difficulty_plan:
         print("analyze.py: ERROR: --calibration-feedback needs --difficulty-plan")
@@ -811,7 +827,9 @@ def main(argv=None):
         except (OSError, schedule_py.BlockLogError) as exc:
             raise AnalysisError(f"block log: {exc}")
         evidence = _load_evidence(args.outage_evidence) if args.outage_evidence else None
-        rows, problems = resolve_slots(_load(args.schedule), args.captures, args.scores, block_log, evidence)
+        deployments = _load_list(args.deployments) if args.deployments else None
+        rows, problems = resolve_slots(_load(args.schedule), args.captures, args.scores, block_log, evidence,
+                                       deployments)
         report = analyse(rows, problems)
         feedback = None
         if loaded is not None:

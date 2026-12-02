@@ -1151,12 +1151,60 @@ def check_replacement_verdicts(log, evidence, schedule=None):
         replaced += entry["event"] == "replaced"
 
 
-def final_block_states(log, schedule, evidence=None):
+STAGE1_ENV_PREFIX = outage_evidence.STAGE1_ENV_PREFIX  # aqd-stage1-<block>
+
+
+def check_deployments(log, schedule, deployments, evidence=None):
+    """A6.9 (B5, the independent review of 6932857): the archived GitHub deployment listing of the whole repository
+    (every page, as "List deployments" returns it; the shape check_dispatch takes) against the final block log.
+    Every aqd-stage1-* deployment belongs to a block of the schedule that the log shows started, or logged
+    not_started (a dispatch that died before its first run), so a dispatched block can never be left out of the log
+    (read as kept from starting by a STOP, outside the burden). Conversely each block the log shows started or
+    not_started holds exactly one deployment (single use). A not_started block's outage evidence names that
+    deployment in its dispatch record (its ID and created_at, GitHub's time). Raises BlockLogError."""
+    if not isinstance(deployments, list) or not all(isinstance(d, dict) for d in deployments):
+        raise BlockLogError("the archived deployment listing is required for a Stage 1 stage (a list of GitHub "
+                            "deployments; A6.9): without it a dispatched block could be left out of the log")
+    full = schedule.get("stage1_schedule") if schedule.get("kind") == STAGE1_BLOCK_KIND else schedule
+    blocks = {r["block"] for r in full["runs"]}
+    by_block = {}
+    for dep in deployments:
+        env = dep.get("environment")
+        if not isinstance(env, str) or not env.startswith(STAGE1_ENV_PREFIX):
+            continue
+        block = env[len(STAGE1_ENV_PREFIX):]
+        if block not in blocks or block not in log["state"]:
+            raise BlockLogError(f"the deployment listing holds a deployment to {env}, but the block log never "
+                                "started that block nor logged it not_started (a dispatched block left out of the "
+                                "log, or an environment the schedule does not have)")
+        by_block.setdefault(block, []).append(dep)
+    for block in sorted(log["state"]):
+        if len(by_block.get(block, [])) != 1:
+            raise BlockLogError(f"block {block} is in the block log, but its environment holds "
+                                f"{len(by_block.get(block, []))} deployments in the listing (exactly one: single use)")
+    for block, (state, _) in sorted(log["state"].items()):
+        record = (evidence or {}).get(block) if isinstance(evidence, dict) else None
+        dispatch = record.get("dispatch") if isinstance(record, dict) else None
+        if state != "not_started" or not isinstance(dispatch, dict):
+            continue
+        dep = by_block[block][0]
+        try:
+            created = outage_evidence._status_time(dep.get("created_at"), "deployment created_at")
+        except outage_evidence.EvidenceError:
+            created = None
+        if dispatch.get("deployment_id") != dep.get("id") or created is None \
+                or dispatch.get("created_utc") != created.strftime("%Y-%m-%dT%H:%M:%SZ"):
+            raise BlockLogError(f"block {block}'s outage evidence names a dispatch that is not its deployment in the "
+                                "listing (its ID and created_at, GitHub's own time)")
+
+
+def final_block_states(log, schedule, evidence=None, deployments=None):
     """{block: (state, cause)} for every block of a finished Stage 1 stage, read from its final block log: what
     stage1_record.py and analyze.py both read (the review of 835fc62, 3). Refused: a log of another schedule or
     whose replacements are not exactly the schedule's; a block still open; a block with no entry while no STOP holds
     (it must be logged not_started); a replacement whose outage evidence does not verify (A6). With a STOP in force,
-    a block with no entry was kept from starting by it."""
+    a block with no entry was kept from starting by it. A6.9 (B5): the archived deployment listing is required and
+    must agree with the log (check_deployments)."""
     check_block_log_against(log, schedule)
     check_replacement_verdicts(log, evidence, schedule)
     if log["open"] is not None:
@@ -1178,16 +1226,17 @@ def final_block_states(log, schedule, evidence=None):
                 raise BlockLogError(f"block {block} has no entry and no STOP holds: log it (not_started) first")
             state, cause = "not_started", "stop"
         out[block] = (state, cause)
+    check_deployments(log, schedule, deployments, evidence)
     return out
 
 
-def block_events_from_log(log, schedule, evidence=None):
+def block_events_from_log(log, schedule, evidence=None, deployments=None):
     """The resolver's block events from the final block log: {block: {"state", "cause"?, "stop_cause"?}} for every
     block of the schedule, from final_block_states. A block cut by STOP is the resolver's `cancelled` with cause
     `stop` and the cause of the STOP that cut it (A6.8: it counts in the invalid-attempt burden, classed by it).
     Shared by stage1_dispatch.py block-events and stage1_record.py --block-log (A6.7). Raises BlockLogError."""
     events = {}
-    for block, (state, cause) in final_block_states(log, schedule, evidence).items():
+    for block, (state, cause) in final_block_states(log, schedule, evidence, deployments).items():
         if state == "stopped":
             events[block] = {"state": "cancelled", "cause": "stop", "stop_cause": log["stop_cut"][block]}
         else:

@@ -17,8 +17,8 @@ No model, no network, no credential: everything here reads files and prints; not
         Append one entry to a block log (schedule.parse_block_log rules; the file is created by `opened`).
     stage1_dispatch.py log-check --log F [--schedule F] [--prefix F ...]
         Check a block log, against a schedule, and that each older copy (--prefix) is a byte prefix of it.
-    stage1_dispatch.py block-events --log F --schedule F --out NEW_FILE [--outage-evidence F]
-        The --blocks input of stage1_record.py, from the final block log.
+    stage1_dispatch.py block-events --log F --schedule F --deployments F --out NEW_FILE [--outage-evidence F]
+        The --blocks input of stage1_record.py, from the final block log and the archived deployment listing.
     stage1_dispatch.py check-dispatch --block B --approval F --approval-sha256 H --schedule F --skill F
                                       --log-at-approval F --log-now F --deployments F [--block-schedule F]
                                       [--outage-evidence F]
@@ -28,7 +28,8 @@ No model, no network, no credential: everything here reads files and prints; not
         evidence) or unknown error that ended a session, from its stream-json transcript; "none" otherwise.
     stage1_dispatch.py after-run --exit N --capture DIR --run-id R --task T --group G [--stop-file F]
         What the block runner does after one run: continue, cancel the block (D4) or stop the stage.
-    stage1_dispatch.py merge --schedule FINAL --log F --store DIR [--store DIR ...] --out NEW_DIR [--outage-evidence F]
+    stage1_dispatch.py merge --schedule FINAL --log F --deployments F --store DIR [--store DIR ...] --out NEW_DIR
+                             [--outage-evidence F]
         One analysis store (sealed/schedule.json, sealed/block-log.jsonl, captures/) from the per-block stores, for
         analyze.py. stage1_inputs.py reads the per-block stores directly (one --dispatch each).
 
@@ -318,11 +319,12 @@ def check_prefix(older, newer):
         raise DispatchError("an earlier copy of the block log is not a prefix of the later one (it was edited)")
 
 
-def block_events(log, sched, outage_evidence=None):
+def block_events(log, sched, outage_evidence=None, deployments=None):
     """The --blocks input of stage1_record.py from the final block log (schedule.block_events_from_log, which the
-    resolver's --block-log also reads): a block cut by STOP is `cancelled` with cause `stop` and its STOP's cause."""
+    resolver's --block-log also reads): a block cut by STOP is `cancelled` with cause `stop` and its STOP's cause.
+    A6.9 (B5): with the archived deployment listing, which must agree with the log."""
     try:
-        return schedule.block_events_from_log(log, sched, outage_evidence)
+        return schedule.block_events_from_log(log, sched, outage_evidence, deployments)
     except schedule.BlockLogError as exc:
         raise DispatchError(str(exc)) from None
 
@@ -621,7 +623,7 @@ def check_store_log(store, sub, final_log, final):
         raise DispatchError(f"{store}: {exc}") from None
 
 
-def merge(final_bytes, log_bytes, stores, out, outage_evidence=None):
+def merge(final_bytes, log_bytes, stores, out, outage_evidence=None, deployments=None):
     """One analysis store for analyze.py from the per-block stores: their captures, the final Stage 1 schedule and
     the final block log. Refused: a store whose block schedule was not cut from a version of the final schedule
     (the same seed and design, its runs a prefix of the final runs, its block's runs the final ones), a store whose
@@ -632,7 +634,9 @@ def merge(final_bytes, log_bytes, stores, out, outage_evidence=None):
     recomputed from its runs' captures (closing_problem). A6.9 (B1, G4): every replacement verdict is recomputed with the one
     eligibility check (schedule.check_replacement_verdicts), and each outage-closed block's evidence claim about its
     cited run must equal that run's capture here (outage_evidence.claim_problem: its record, its transcript, their
-    digests, its session times)."""
+    digests, its session times). A6.9 (B5, G5): the stage is read with schedule.final_block_states, as every reader
+    reads it: a verdict still due, a block still open, and an archived deployment listing (required) that does not
+    agree with the log are refused."""
     sched = load_stage1(final_bytes)
     try:
         log = schedule.parse_block_log(log_bytes)
@@ -670,7 +674,7 @@ def merge(final_bytes, log_bytes, stores, out, outage_evidence=None):
         if problem:
             raise DispatchError(f"block log: {problem}")
     try:
-        schedule.check_replacement_verdicts(log, outage_evidence, sched)
+        schedule.final_block_states(log, sched, outage_evidence, deployments)  # the verdicts, the listing (B5)
     except schedule.BlockLogError as exc:
         raise DispatchError(f"block log: {exc}") from None
     for block in schedule.verdict_blocks(log):
@@ -744,6 +748,7 @@ def main(argv=None):
     s = sub.add_parser("block-events")
     for name in ("--log", "--schedule", "--out"):
         s.add_argument(name, required=True)
+    s.add_argument("--deployments", required=True, help="the archived deployment listing, every page (A6.9)")
     s.add_argument("--outage-evidence", help="outage evidence records keyed by replaced block (A6)")
     s = sub.add_parser("check-dispatch")
     for name in ("--block", "--approval", "--approval-sha256", "--schedule", "--skill", "--log-at-approval",
@@ -762,6 +767,7 @@ def main(argv=None):
     s = sub.add_parser("merge")
     for name in ("--schedule", "--log", "--out"):
         s.add_argument(name, required=True)
+    s.add_argument("--deployments", required=True, help="the archived deployment listing, every page (A6.9)")
     s.add_argument("--store", action="append", required=True)
     s.add_argument("--outage-evidence", help="outage evidence records keyed by replaced block (A6, A6.7)")
     args = p.parse_args(argv)
@@ -825,7 +831,8 @@ def _run(args):
     if args.command == "block-events":
         sched = load_stage1(_read(args.schedule))
         evidence = _load_evidence(args.outage_evidence) if args.outage_evidence else None
-        events = block_events(schedule.parse_block_log(_read(args.log)), sched, evidence)
+        events = block_events(schedule.parse_block_log(_read(args.log)), sched, evidence,
+                              _load_json_file(args.deployments, "the deployment listing"))
         _write_new(args.out, (json.dumps(events, indent=2, sort_keys=True) + "\n").encode("utf-8"))
         print(f"[stage1-dispatch] block events for {len(events)} blocks written")
         return 0
@@ -855,7 +862,8 @@ def _run(args):
         return 0
     if args.command == "merge":
         evidence = _load_evidence(args.outage_evidence) if args.outage_evidence else None
-        summary = merge(_read(args.schedule), _read(args.log), args.store, args.out, evidence)
+        summary = merge(_read(args.schedule), _read(args.log), args.store, args.out, evidence,
+                        _load_json_file(args.deployments, "the deployment listing"))
         print(f"[stage1-dispatch] merged {len(summary['blocks'])} block store(s), {summary['captures']} capture(s)")
         return 0
     raise AssertionError(args.command)

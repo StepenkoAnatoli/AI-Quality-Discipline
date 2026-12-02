@@ -59,8 +59,8 @@ class Base(unittest.TestCase):
 
     def resolve(self, sched, log, evidence=None, cited=(), skip=()):
         attempts = fx.with_capture_facts(self.attempts(sched, cited, skip), evidence)  # A6.9: captures that agree
-        return s1.resolve(sched, attempts, d.block_events(log, sched, evidence),
-                          outage_evidence_by_block=evidence, block_log=log)
+        return s1.resolve(sched, attempts, d.block_events(log, sched, evidence, fx.listing(log)),
+                          outage_evidence_by_block=evidence, block_log=log, deployments=fx.listing(log))
 
 
 class BurdenTests(Base):
@@ -136,7 +136,7 @@ class StopCutTests(Base):
         for cause, cls in expected.items():
             with self.subTest(cause=cause):
                 b, log = self.stage(cause)
-                events = d.block_events(log, self.sched)
+                events = d.block_events(log, self.sched, None, fx.listing(log))
                 self.assertEqual(events[b], {"state": "cancelled", "cause": "stop", "stop_cause": cause})
                 s = self.resolve(self.sched, log)["summary"]
                 self.assertEqual((s["infrastructure_invalid_attempts"], s["cut_by_stop"]), (2, 2))
@@ -204,7 +204,7 @@ class VerdictTests(Base):
                 self.assertEqual(log["due"], b1)
                 self.assertEqual(schedule.blocks_held_back(log, self.order), set(self.order))
                 with self.assertRaisesRegex(schedule.BlockLogError, "verdict is missing"):
-                    schedule.final_block_states(log, self.sched)
+                    schedule.final_block_states(log, self.sched, None, fx.listing(log))
                 approval = td.filled(d.build_approval(self.sched, td.pins(), td.fake_delivery()))
                 deps = [td.deployment("aqd-stage1-" + x, i) for i, x in enumerate((b1, b2), start=1)]
                 reasons = d.check_dispatch(b2, approval, self.sched, td.write_log(self.path(f"l0-{name}"),
@@ -240,16 +240,16 @@ class VerdictTests(Base):
         rest = [s for x in self.order[3:] for s in td.ran(x)] + [s for x in (a, b) for s in td.ran(x + "-R")]
         log = self.log(two + self.closed(c, ("not_replaced", c, "cap_reached", None)) + rest, sched)
         ev = {x: fx.for_attempt(log, x, run_id=self.control(x)["run_id"]) for x in (a, b, c)}
-        schedule.final_block_states(log, sched, ev)  # c is eligible, and the cap is reached
+        schedule.final_block_states(log, sched, ev, fx.listing(log))  # c is eligible, and the cap is reached
         with self.assertRaisesRegex(schedule.BlockLogError, "give not_replaced not_eligible"):  # c: no incident
             schedule.final_block_states(log, sched, dict(ev, **{c: fx.no_incident(log, c, run_id=self.control(c)[
-                "run_id"])}))
+                "run_id"])}), fx.listing(log))
         with self.assertRaisesRegex(schedule.BlockLogError, "evidence missing"):  # A6.9 (B3a): never not_eligible
-            schedule.final_block_states(log, sched, {x: ev[x] for x in (a, b)})
+            schedule.final_block_states(log, sched, {x: ev[x] for x in (a, b)}, fx.listing(log))
         wrong = self.log(two + self.closed(c, td.verdict(c)) + rest, sched)
         ev_wrong = {x: fx.for_attempt(wrong, x, run_id=self.control(x)["run_id"]) for x in (a, b, c)}
         with self.assertRaisesRegex(schedule.BlockLogError, "give not_replaced cap_reached"):
-            schedule.final_block_states(wrong, sched, ev_wrong)
+            schedule.final_block_states(wrong, sched, ev_wrong, fx.listing(wrong))
 
     def stage(self, verdict, replaced):
         """B01 closed by an external outage with `verdict`, every other block run; with its replacement if any."""
@@ -282,13 +282,13 @@ class VerdictTests(Base):
                 elif not with_evidence:
                     ev = {b: fx.no_incident(log, b, run_id=self.control(b)["run_id"])}
                 with self.assertRaisesRegex(schedule.BlockLogError, message):
-                    schedule.final_block_states(log, sched, ev)
+                    schedule.final_block_states(log, sched, ev, fx.listing(log))
                 with self.assertRaisesRegex(d.DispatchError, message):
-                    d.block_events(log, sched, ev)
+                    d.block_events(log, sched, ev, fx.listing(log))
                 with self.assertRaisesRegex(s1.ContractError, message):
-                    s1.resolve(sched, {}, {}, outage_evidence_by_block=ev, block_log=log)
+                    s1.resolve(sched, {}, {}, outage_evidence_by_block=ev, block_log=log, deployments=fx.listing(log))
                 with self.assertRaisesRegex(analyze.AnalysisError, message):
-                    analyze.resolve_slots(sched, captures, scores, log, ev)
+                    analyze.resolve_slots(sched, captures, scores, log, ev, fx.listing(log))
                 approval = td.filled(d.build_approval(sched, td.pins(), td.fake_delivery()))
                 deps = [td.deployment("aqd-stage1-" + x, i) for i, x in enumerate(self.order, start=1)]
                 reasons = d.check_dispatch(self.order[-1], approval, sched, td.write_log(self.path(f"g-{name}"),
@@ -299,9 +299,9 @@ class VerdictTests(Base):
         # No matching incident (A6.9: a record whose incident is null) only ever gives not replaced; with the
         # evidence, replaced.
         b, sched, log, ev = self.stage(td.verdict(b), False)
-        schedule.final_block_states(log, sched, {b: fx.no_incident(log, b, run_id=self.control(b)["run_id"])})
+        schedule.final_block_states(log, sched, {b: fx.no_incident(log, b, run_id=self.control(b)["run_id"])}, fx.listing(log))
         b, sched, log, ev = self.stage(td.verdict(b, True), True)
-        schedule.final_block_states(log, sched, ev)
+        schedule.final_block_states(log, sched, ev, fx.listing(log))
 
     def test_a_replacement_block_is_never_replaced(self):
         a = self.order[0]
@@ -314,7 +314,7 @@ class VerdictTests(Base):
         log = self.log(steps + self.closed(r, td.verdict(r)), sched)
         ev = {a: fx.for_attempt(log, a, run_id=self.control(a)["run_id"]),
               r: fx.for_attempt(log, r, run_id=next(x["run_id"] for x in sched["runs"] if x["block"] == r))}
-        self.assertEqual(schedule.final_block_states(log, sched, ev)[r], ("cancelled", "external_outage"))
+        self.assertEqual(schedule.final_block_states(log, sched, ev, fx.listing(log))[r], ("cancelled", "external_outage"))
 
 
 if __name__ == "__main__":

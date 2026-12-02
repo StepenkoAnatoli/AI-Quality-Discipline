@@ -242,25 +242,25 @@ class EligibilityTests(Base):
                              (ev, True)):
             with self.subTest(final_states=ok):
                 if ok:
-                    schedule.final_block_states(final, sched, evidence)
+                    schedule.final_block_states(final, sched, evidence, fx.listing(final))
                 else:  # A6.9 (B3a): no record is refused as missing
                     with self.assertRaisesRegex(schedule.BlockLogError, "not replacement-eligible|evidence missing"):
-                        schedule.final_block_states(final, sched, evidence)
+                        schedule.final_block_states(final, sched, evidence, fx.listing(final))
         # The resolver: no log, no evidence, or evidence citing another block's run, is refused; the cited run's own
         # record shows the provider error (A6.7).
         runs = [r for r in sched["runs"]]
-        events = d.block_events(final, sched, ev)
+        events = d.block_events(final, sched, ev, fx.listing(final))
         attempts = {cited["run_id"]: tr.stamp_v2(tr.invalid(fx.PROVIDER_REASON))}
         attempts[cited["run_id"]]["results"].update(run_id=cited["run_id"], task=cited["task"], group=cited["group"])
         fx.with_capture_facts(attempts, ev)  # A6.9: what stage1_inputs.py reads from a capture that agrees
         with self.assertRaisesRegex(s1.ContractError, "needs the block log"):
             s1.resolve(sched, copy.deepcopy(attempts), events, outage_evidence_by_block=ev)
         with self.assertRaisesRegex(s1.ContractError, "evidence missing"):  # A6.9 (B3a)
-            s1.resolve(sched, copy.deepcopy(attempts), events, block_log=final)
+            s1.resolve(sched, copy.deepcopy(attempts), events, block_log=final, deployments=fx.listing(final))
         with self.assertRaisesRegex(s1.ContractError, "not block"):
             s1.resolve(sched, copy.deepcopy(attempts), events, block_log=final, outage_evidence_by_block={
-                b1: fx.for_attempt(log, b1, run_id=self.blocks[self.order[1]][0]["run_id"])})
-        s1.resolve(sched, attempts, events, outage_evidence_by_block=ev, block_log=final)
+                b1: fx.for_attempt(log, b1, run_id=self.blocks[self.order[1]][0]["run_id"])}, deployments=fx.listing(final))
+        s1.resolve(sched, attempts, events, outage_evidence_by_block=ev, block_log=final, deployments=fx.listing(final))
         self.assertEqual(len(runs), 28 + len(self.blocks[b1]))
         # analyze.py: a schedule with a replacement block is never read without the log and the evidence.
         captures, scores = self.path("caps"), self.path("sc")
@@ -269,7 +269,7 @@ class EligibilityTests(Base):
         with self.assertRaisesRegex(analyze.AnalysisError, "final block log"):
             analyze.resolve_slots(sched, captures, scores)
         with self.assertRaisesRegex(analyze.AnalysisError, "evidence missing"):  # A6.9 (B3a)
-            analyze.resolve_slots(sched, captures, scores, final)
+            analyze.resolve_slots(sched, captures, scores, final, None, fx.listing(final))
         # A6.9: on a whole store whose block b1 ended at its first run (the runner spends no other run of it).
         first = self.blocks[b1][0]
         scores = self.path("sc2")
@@ -278,11 +278,11 @@ class EligibilityTests(Base):
         captures = os.path.join(store.root, "captures")
         claimed = {b1: fx.for_attempt(final, b1, run_id=first["run_id"])}
         with self.assertRaisesRegex(analyze.AnalysisError, "no capture of its runs shows"):  # a clean capture (B3b)
-            analyze.resolve_slots(sched, captures, scores, final, claimed)
+            analyze.resolve_slots(sched, captures, scores, final, claimed, fx.listing(final))
         honest = {b1: fx.outage_capture(store, first, final, b1)}  # its record, transcript and session times
         with self.assertRaisesRegex(analyze.AnalysisError, "its cited run"):  # A6.9: the claim is not the capture
-            analyze.resolve_slots(sched, captures, scores, final, claimed)
-        analyze.resolve_slots(sched, captures, scores, final, honest)
+            analyze.resolve_slots(sched, captures, scores, final, claimed, fx.listing(final))
+        analyze.resolve_slots(sched, captures, scores, final, honest, fx.listing(final))
 
     def test_clearing_a_stop_never_makes_a_block_eligible(self):
         b1 = self.order[0]

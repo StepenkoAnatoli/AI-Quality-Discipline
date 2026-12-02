@@ -179,20 +179,19 @@ class F2BindingTests(Base):
                         json.dump(dict(body, **times), h)
                 honest = {self.b1: fx.for_attempt(log, self.b1, run_id=first["run_id"], capture=cap)}
                 if ok:
-                    analyze.resolve_slots(sched, captures, scores, log, honest)
+                    analyze.resolve_slots(sched, captures, scores, log, honest, fx.listing(log))
                 else:  # the block runner would not cancel it with external_outage, and its honest claim is not
                     # eligible, so the log's closing and its `replaced` are refused
                     with self.assertRaisesRegex(analyze.AnalysisError, refused):
-                        analyze.resolve_slots(sched, captures, scores, log, honest)
+                        analyze.resolve_slots(sched, captures, scores, log, honest, fx.listing(log))
                     # and a claim that the run ended on the provider error is not its capture either
                     with self.assertRaisesRegex(analyze.AnalysisError, refused):
-                        analyze.resolve_slots(sched, captures, scores, log,
-                                              {self.b1: fx.for_attempt(log, self.b1, run_id=first["run_id"])})
+                        analyze.resolve_slots(sched, captures, scores, log, {self.b1: fx.for_attempt(log, self.b1, run_id=first["run_id"])}, fx.listing(log))
                 github = {self.b1: fx.github_evidence(self.b1, run_id=first["run_id"], error_at=att["start_utc"],
                                                       window=(att["start_utc"], att["end_utc"]),
                                                       cited=honest[self.b1]["cited_run"])}
                 with self.assertRaisesRegex(analyze.AnalysisError, "GitHub-caused failure|" + refused):
-                    analyze.resolve_slots(sched, captures, scores, log, github)
+                    analyze.resolve_slots(sched, captures, scores, log, github, fx.listing(log))
 
     def test_d_a_started_block_names_its_run(self):
         log = self.log(self.cut(self.b1, "external_outage"))
@@ -254,12 +253,12 @@ class F2TranscriptTests(td.PerBlockStoreBase):
                 # and the capture does not show the outage the log closes the block with (B3b): refused either way.
                 with self.assertRaisesRegex(d.DispatchError, "does not match the run's capture|no capture of its "
                                                              "runs shows|so the runner cancels the block"):
-                    d.merge(final, self.log_bytes, roots, self.path(f"m-{name}"), self.evidence)
+                    d.merge(final, self.log_bytes, roots, self.path(f"m-{name}"), self.evidence, deployments=fx.listing(schedule.parse_block_log(self.log_bytes)))
         with open(path, "w") as h:
             h.write(fx.OUTAGE_TRANSCRIPT)
         with self.assertRaisesRegex(d.DispatchError, "evidence missing"):  # A6.9 (B3a)
-            d.merge(final, self.log_bytes, roots, self.path("m-none"))  # a replacement needs its evidence
-        self.assertEqual(d.merge(final, self.log_bytes, roots, self.path("m-ok"), self.evidence)["blocks"],
+            d.merge(final, self.log_bytes, roots, self.path("m-none"), deployments=fx.listing(schedule.parse_block_log(self.log_bytes)))  # a replacement needs its evidence
+        self.assertEqual(d.merge(final, self.log_bytes, roots, self.path("m-ok"), self.evidence, deployments=fx.listing(schedule.parse_block_log(self.log_bytes)))["blocks"],
                          sorted(self.stores))
 
 
@@ -296,7 +295,7 @@ class F3StopCauseTests(Base):
             if r["run_id"] in attempts:
                 attempts[r["run_id"]]["results"].update(run_id=r["run_id"], task=r["task"], group=r["group"])
                 tr.stamp_v2(attempts[r["run_id"]])
-        s = s1.resolve(self.sched, attempts, d.block_events(log, self.sched), block_log=log)["summary"]
+        s = s1.resolve(self.sched, attempts, d.block_events(log, self.sched, None, fx.listing(log)), block_log=log, deployments=fx.listing(log))["summary"]
         self.assertEqual((s["infrastructure_invalid_attempts"], s["infrastructure_limit_exceeded"]), (6, True))
         self.assertEqual(s["cut_by_stop"], 0)
 
@@ -325,7 +324,7 @@ class F4NotStartedStopTests(Base):
         reasons = d.check_dispatch(self.b2, approval, self.sched, log0, data, deps)
         self.assertTrue(any("without its STOP line" in r for r in reasons))
         with self.assertRaisesRegex(schedule.BlockLogError, "STOP line is missing"):
-            schedule.final_block_states(log, self.sched)
+            schedule.final_block_states(log, self.sched, None, fx.listing(log))
         self.assertEqual(schedule.blocks_held_back(log, self.order), set(self.order))
         done = td.write_log(self.path("done"), self.sched, td.skipped(self.b1, "operator_cancel"))
         self.assertEqual(d.check_dispatch(self.b2, approval, self.sched, log0, done, deps), [])
@@ -403,8 +402,8 @@ class F7RateTests(Base):
             entry["results"].update(run_id=r["run_id"], task=r["task"], group=r["group"])
             attempts[r["run_id"]] = tr.stamp_v2(entry)
         fx.with_capture_facts(attempts, ev)  # A6.9: captures that agree with the records' claims
-        return s1.resolve(sched, attempts, d.block_events(log, sched, ev), outage_evidence_by_block=ev,
-                          block_log=log)["summary"]
+        return s1.resolve(sched, attempts, d.block_events(log, sched, ev, fx.listing(log)), outage_evidence_by_block=ev,
+                          block_log=log, deployments=fx.listing(log))["summary"]
 
     def burden(self, s):
         diag = s["attempt_based_rate_diagnostic"]

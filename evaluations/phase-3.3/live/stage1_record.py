@@ -2,11 +2,12 @@
 """Stage 1 per-run record and slot resolution (contract v2, STAGE1-RECORD.md). Offline, no model, no network.
 
     python3 -I stage1_record.py --schedule SEALED_STAGE1_SCHEDULE.json --attempts ATTEMPTS.json \
-        --blocks BLOCK_EVENTS.json --block-log BLOCK_LOG.jsonl --out STAGE1-RECORD.json \
+        --blocks BLOCK_EVENTS.json --block-log BLOCK_LOG.jsonl --deployments DEPLOYMENTS.json --out STAGE1-RECORD.json \
         [--sandbox-reviews SANDBOX_REVIEWS.json] [--outage-evidence OUTAGE_EVIDENCE.json]
 
 --block-log is required for a Stage 1 schedule (A6.7): the block events must be the log's, and each replacement's
-outage evidence is verified against the replaced block's attempt there.
+outage evidence is verified against the replaced block's attempt there. A6.9 (B5): so is --deployments, the archived
+deployment listing, against which the log is checked (no dispatched block left out of it).
 
 ATTEMPTS.json is written by stage1_inputs.py from the real per-run artifacts.
 
@@ -575,11 +576,12 @@ def _sandbox_stop(attempt_out, reviews):
     return {"required": bool(open_), "reason": STOP_REASON if open_ else None, "run_ids": open_, "cases": cases}
 
 
-def _log_events(block_log, schedule, evidence):
+def _log_events(block_log, schedule, evidence, deployments=None):
     """The block events the final block log gives (schedule.block_events_from_log, what stage1_dispatch.block_events
-    writes for --blocks), with every replacement's outage evidence verified against its block attempt in the log."""
+    writes for --blocks), with every replacement's outage evidence verified against its block attempt in the log, and
+    (A6.9, B5) the archived deployment listing, required, agreeing with the log."""
     try:
-        return schedule_py.block_events_from_log(block_log, schedule, evidence)
+        return schedule_py.block_events_from_log(block_log, schedule, evidence, deployments)
     except (schedule_py.BlockLogError, TypeError, KeyError, AttributeError) as exc:
         raise ContractError(f"block log: {exc}") from None
 
@@ -611,7 +613,8 @@ def _check_claims(block_log, schedule, evidence, attempts):
             raise ContractError(f"block {block}: {problem}")
 
 
-def resolve(schedule, attempts, block_events, sandbox_reviews=None, outage_evidence_by_block=None, block_log=None):
+def resolve(schedule, attempts, block_events, sandbox_reviews=None, outage_evidence_by_block=None, block_log=None,
+            deployments=None):
     """block_log: the parsed final block log (schedule.parse_block_log). A6.7: when given, the block events must be
     exactly the log's; a schedule with a replacement block needs it, since the outage evidence is bound to the
     replaced block's attempt in the log."""
@@ -631,7 +634,7 @@ def resolve(schedule, attempts, block_events, sandbox_reviews=None, outage_evide
     if replacement and block_log is None:
         raise ContractError("a schedule with a replacement block needs the block log: the outage evidence is bound to "
                             "the replaced block's attempt there (A6.7)")
-    if block_log is not None and _log_events(block_log, schedule, evidence) != block_events:
+    if block_log is not None and _log_events(block_log, schedule, evidence, deployments) != block_events:
         # A6.7: the --blocks file is the log's, never a separate claim (a cause relabelled there would move a block
         # in or out of the infrastructure rate, or make it look replaceable). The log, its replacement verdicts
         # (A6.8) and their evidence are read first, before any block is resolved.
@@ -799,6 +802,8 @@ def main(argv=None):
                                              "without verified evidence is refused")
     p.add_argument("--block-log", help="the final block log (A6.7): required for a Stage 1 schedule; the block events "
                                        "must be the log's, and replacements are verified against it")
+    p.add_argument("--deployments", help="the archived deployment listing, every page (A6.9): required with "
+                                         "--block-log; every Stage 1 deployment belongs to a block the log started")
     args = p.parse_args(argv)
     try:
         loaded = []
@@ -815,7 +820,11 @@ def main(argv=None):
             raise ContractError("no block log at --block-log")
         if isinstance(loaded[0], dict) and loaded[0].get("kind") == schedule_py.STAGE1_KIND and log is None:
             raise ContractError("a Stage 1 schedule is resolved with its final block log (--block-log, A6.7)")
-        result = resolve(*loaded, block_log=log)
+        deployments = None
+        if args.deployments is not None:
+            with open(args.deployments, encoding="utf-8") as h:
+                deployments = json.load(h)
+        result = resolve(*loaded, block_log=log, deployments=deployments)
     except (OSError, ValueError) as exc:
         print(f"[stage1] refused: {exc}", file=sys.stderr)
         return 2

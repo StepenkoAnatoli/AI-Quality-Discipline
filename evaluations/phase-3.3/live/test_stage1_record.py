@@ -125,8 +125,8 @@ class Stage1RecordTests(unittest.TestCase):
                 stamp_v2(entry)
             a6_fixtures.with_capture_facts(entries, ev)  # A6.9: a capture that agrees with the record's claim
             return s1.resolve(sched, entries, log_events if events is None else events,
-                              outage_evidence_by_block=evidence, block_log=block_log)
-        log_events = stage1_dispatch.block_events(log, sched, ev) if evidence else None
+                              outage_evidence_by_block=evidence, block_log=block_log, deployments=None if block_log is None else a6_fixtures.listing(block_log))
+        log_events = stage1_dispatch.block_events(log, sched, ev, a6_fixtures.listing(log)) if evidence else None
         return resolve, b, log_events
 
     def test_a_completed_block_is_scored(self):

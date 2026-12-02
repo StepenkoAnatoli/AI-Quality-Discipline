@@ -668,12 +668,12 @@ class Stage1EndToEndTests(unittest.TestCase):
     def record(self, events=None):
         attempts = si.build([(self.store.results(), self.store.root)], self.scores)
         return s1.resolve(self.sched, attempts, events or self.events, outage_evidence_by_block=self.evidence,
-                          block_log=self.log)
+                          block_log=self.log, deployments=a6_fixtures.listing(self.log))
 
     def analyze(self, sched=None):
         """analyze.py on the store, with the block log and the outage evidence (A6)."""
         return analyze.resolve_slots(sched or self.sched, os.path.join(self.store.root, "captures"), self.scores,
-                                     self.log, self.evidence)
+                                     self.log, self.evidence, a6_fixtures.listing(self.log))
 
     def test_the_resolver_reads_the_produced_schedule_unchanged(self):
         # One hard calibration control run (not the one never started) is wrong code.
@@ -849,7 +849,9 @@ class Stage1EndToEndTests(unittest.TestCase):
         proc = subprocess.run(cmd, capture_output=True, text=True)
         self.assertEqual(proc.returncode, 2)  # A6.7: a Stage 1 schedule is resolved with its block log
         self.assertIn("--block-log", proc.stderr)
-        cmd += ["--block-log", os.path.join(self.tmp, "block-log.jsonl")]
+        deps = os.path.join(self.tmp, "deployments.json")  # A6.9 (B5): the archived deployment listing
+        base.write(deps, a6_fixtures.listing(self.log))
+        cmd += ["--block-log", os.path.join(self.tmp, "block-log.jsonl"), "--deployments", deps]
         proc = subprocess.run(cmd, capture_output=True, text=True)
         self.assertEqual(proc.returncode, 2)  # A6: the replacements need their outage evidence
         evidence = os.path.join(self.tmp, "evidence.json")

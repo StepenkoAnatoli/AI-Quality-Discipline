@@ -109,8 +109,10 @@ class B6OneEvidenceReaderTests(Base):
         log_path = self.path("final.jsonl")
         td.write_log(log_path, self.sched, steps)
         sched_path = self.dump("schedule.json", schedule.schedule_bytes(self.sched).decode())
+        deps = self.dump("deployments.json", fx.listing(schedule.load_block_log(log_path)))
         proc = self.cli(os.path.join(LIVE, "stage1_dispatch.py"), "block-events", "--log", log_path, "--schedule",
-                        sched_path, "--out", self.path("events.json"), "--outage-evidence", twice)
+                        sched_path, "--out", self.path("events.json"), "--outage-evidence", twice,
+                        "--deployments", deps)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("repeated", proc.stderr)
         self.assertFalse(os.path.exists(self.path("events.json")))
@@ -237,7 +239,7 @@ class G6StopCutSandboxTests(Base):
         log = self.log(steps)
         attempts = self.attempts()
         attempts[self.control(b)["run_id"]]["results"]["placeholders_not_empty"] = [".env"]
-        rec = s1.resolve(self.sched, attempts, d.block_events(log, self.sched), block_log=log)
+        rec = s1.resolve(self.sched, attempts, d.block_events(log, self.sched, None, fx.listing(log)), block_log=log, deployments=fx.listing(log))
         s = rec["summary"]
         self.assertEqual(s["infrastructure_invalid_by_class"], {"operator": {"control": 1, "treatment": 1}})
         self.assertEqual((s["infrastructure_invalid_attempts"], s["cut_by_stop"], rec["blocks"][b]), (2, 2, "stopped"))
@@ -258,10 +260,10 @@ class B7StopCutClassTests(Base):
         steps += [s for x in self.order[1:-1] for s in td.ran(x)]
         steps += [("started", last, None, None), ("stop", None, "operator", None), ("stopped", last, "stop", None)]
         log = self.log(steps)
-        events = d.block_events(log, self.sched)
+        events = d.block_events(log, self.sched, None, fx.listing(log))
         self.assertEqual(events[first], {"state": "cancelled", "cause": "stop", "stop_cause": "isolation_failure"})
         self.assertEqual(events[last], {"state": "cancelled", "cause": "stop", "stop_cause": "operator"})
-        s = s1.resolve(self.sched, self.attempts(), events, block_log=log)["summary"]
+        s = s1.resolve(self.sched, self.attempts(), events, block_log=log, deployments=fx.listing(log))["summary"]
         by_class = {c: sum(v.values()) for c, v in s["infrastructure_invalid_by_class"].items()}
         self.assertEqual(by_class, {"launcher_infrastructure": len(self.blocks[first]),
                                     "operator": len(self.blocks[last])})
@@ -309,7 +311,7 @@ class G5MergeVerdictDueTests(td.PerBlockStoreBase):
         stores = [self.stores[b].root for b in upto if b in self.stores]
         with self.assertRaisesRegex(d.DispatchError, "verdict is still due"):
             d.merge(schedule.schedule_bytes(self.first_version()), due_log, stores, self.path("m-due"),
-                    self.evidence)
+                    self.evidence, deployments=fx.listing(schedule.parse_block_log(due_log)))
         self.assertFalse(os.path.exists(self.path("m-due")))
 
 
@@ -336,7 +338,8 @@ class B4AnalyzeNeedsTheLogTests(Base):
         self.assertEqual(proc.returncode, 3)
         self.assertIn("final block log", proc.stdout)
         self.assertFalse(os.path.exists(self.path("r0.json")))
-        proc = self.cli(*cmd, "--out", self.path("r1.json"), "--block-log", log_path)
+        deps = self.dump("deployments.json", fx.listing(schedule.load_block_log(log_path)))
+        proc = self.cli(*cmd, "--out", self.path("r1.json"), "--block-log", log_path, "--deployments", deps)
         self.assertEqual(proc.returncode, 0)
         self.assertTrue(proc.stdout.startswith("INCOMPLETE: 26 valid, 2 invalid"), proc.stdout)
 
@@ -386,11 +389,11 @@ class OutageStage(Base):
                 out[name] = None
             except (ValueError, analyze.AnalysisError) as exc:
                 out[name] = str(exc)
-        ask("final_block_states", lambda: schedule.final_block_states(log, sched, ev))
+        ask("final_block_states", lambda: schedule.final_block_states(log, sched, ev, fx.listing(log)))
         ask("resolver", lambda: s1.resolve(sched, si.build([(store.results(), store.root)], scores),
-                                           d.block_events(log, sched, ev), outage_evidence_by_block=ev,
-                                           block_log=log))
-        ask("analyze", lambda: analyze.resolve_slots(sched, os.path.join(store.root, "captures"), scores, log, ev))
+                                           d.block_events(log, sched, ev, fx.listing(log)), outage_evidence_by_block=ev,
+                                           block_log=log, deployments=fx.listing(log)))
+        ask("analyze", lambda: analyze.resolve_slots(sched, os.path.join(store.root, "captures"), scores, log, ev, fx.listing(log)))
         approval = td.filled(d.build_approval(sched, td.pins(), td.fake_delivery()))
         deps = [td.deployment("aqd-stage1-" + x, i) for i, x in enumerate(self.order[:2], start=1)]
         reasons = d.check_dispatch(self.order[1], approval, sched, self.write([], sched), self.write(head, sched),
@@ -456,7 +459,7 @@ class B1OneEligibilityTests(OutageStage):
                                                                         "transcript_sha256": "b2" * 32})
                 with self.assertRaisesRegex(analyze.AnalysisError, "does not match the run's capture|no capture of "
                                                                    "its runs shows"):
-                    analyze.resolve_slots(sched, os.path.join(store.root, "captures"), scores, log, ev)
+                    analyze.resolve_slots(sched, os.path.join(store.root, "captures"), scores, log, ev, fx.listing(log))
 
 
 class B2GitHubBindingTests(Base):
@@ -548,24 +551,24 @@ class B3aEvidenceMissingTests(Base):
     def test_withholding_an_eligible_blocks_record_is_refused(self):
         a, b, c = self.order[:3]
         sched, log, ev = self.stage((a, b))
-        schedule.final_block_states(log, sched, ev)  # the honest log: a and b replaced, c cap_reached
+        schedule.final_block_states(log, sched, ev, fx.listing(log))  # the honest log: a and b replaced, c cap_reached
         sched, log, ev = self.stage((b, c))  # the operator's log: a not_eligible, b and c replaced
         with self.assertRaisesRegex(schedule.BlockLogError, "give replaced"):
-            schedule.final_block_states(log, sched, ev)
+            schedule.final_block_states(log, sched, ev, fx.listing(log))
         withheld = {x: ev[x] for x in (b, c)}
         for name, read in (
-                ("final_block_states", lambda: schedule.final_block_states(log, sched, withheld)),
+                ("final_block_states", lambda: schedule.final_block_states(log, sched, withheld, fx.listing(log))),
                 ("check_replacement_verdicts (the gate, merge)",
                  lambda: schedule.check_replacement_verdicts(log, withheld, sched)),
-                ("block-events", lambda: d.block_events(log, sched, withheld)),
+                ("block-events", lambda: d.block_events(log, sched, withheld, fx.listing(log))),
                 ("the resolver", lambda: s1.resolve(sched, {}, {}, outage_evidence_by_block=withheld,
-                                                    block_log=log))):
+                                                    block_log=log, deployments=fx.listing(log)))):
             with self.subTest(reader=name):
                 with self.assertRaisesRegex(ValueError, "evidence missing"):
                     read()
         # A record that fails verification (no matching incident) gives not_eligible, as before.
         failed = dict(withheld, **{a: fx.no_incident(log, a, run_id=self.control(a)["run_id"])})
-        schedule.final_block_states(log, sched, failed)
+        schedule.final_block_states(log, sched, failed, fx.listing(log))
 
 
 class G2ProvenanceTests(OutageStage):
@@ -701,7 +704,7 @@ class G2MergeTests(td.PerBlockStoreBase):
         roots = [s.root for s in self.stores.values()]
         with self.assertRaisesRegex(d.DispatchError, "not replacement-eligible: the incident's attestation is "
                                                      "unverified"):
-            d.merge(schedule.schedule_bytes(self.sched), self.log_bytes, roots, self.path("m"), ev)
+            d.merge(schedule.schedule_bytes(self.sched), self.log_bytes, roots, self.path("m"), ev, deployments=fx.listing(schedule.parse_block_log(self.log_bytes)))
 
 
 class B3bClosingTests(Base):
@@ -729,7 +732,7 @@ class B3bClosingTests(Base):
         return a, log, store, scores
 
     def analyze(self, log, store, scores, ev=None):
-        return analyze.resolve_slots(self.sched, os.path.join(store.root, "captures"), scores, log, ev or {})
+        return analyze.resolve_slots(self.sched, os.path.join(store.root, "captures"), scores, log, ev or {}, fx.listing(log))
 
     def test_an_outage_relabelled_as_an_operator_stop_is_refused(self):
         relabelled = lambda a: [("started", a, None, None), ("stop", None, "operator", None),  # noqa: E731
@@ -821,9 +824,61 @@ class B3bMergeTests(td.PerBlockStoreBase):
         roots = [s.root for s in self.stores.values()]
         message = "ended on usage_limit, so the runner cancels the block with usage_limit"
         with self.assertRaisesRegex(d.DispatchError, message):
-            d.merge(schedule.schedule_bytes(self.sched), self.log_bytes, roots, self.path("m"), self.evidence)
+            d.merge(schedule.schedule_bytes(self.sched), self.log_bytes, roots, self.path("m"), self.evidence, deployments=fx.listing(schedule.parse_block_log(self.log_bytes)))
         with self.assertRaisesRegex(s1.ContractError, message):
             self.attempts()
+
+
+class B5DeploymentListingTests(Base):
+    """B5 (breaker r5): a block that was dispatched could be left out of the final log, which ending under a STOP then
+    read as kept from starting (outside the burden). The archived deployment listing is a required input of every
+    Stage 1 reader, and every aqd-stage1-* deployment belongs to a block the log shows started or not_started."""
+
+    def cut(self, x):
+        return [("started", x, None, None), ("stop", None, "usage_limit", None), ("cancelled", x, "usage_limit", None),
+                ("stop_cleared", None, None, td.COOL)]
+
+    def test_a_dispatched_block_left_out_of_the_log_is_refused(self):
+        calib, last = self.calib[0], self.order[-1]
+        body = [s for x in self.order[:-1] for s in (self.cut(x) if x == calib else td.ran(x))]
+        honest = self.log(body + [("started", last, None, None), ("stop", None, "usage_limit", None),
+                                  ("cancelled", last, "usage_limit", None)])
+        doctored = self.log(body + [("stop", None, "operator", None)])  # the last block's dispatch left out
+        listing = fx.listing(honest)  # GitHub's own record: the last block was dispatched
+        self.assertEqual(schedule.final_block_states(honest, self.sched, None, listing)[last],
+                         ("cancelled", "usage_limit"))
+        skip = {r["run_id"] for r in self.blocks[last]}
+        for name, read in (
+                ("final_block_states", lambda: schedule.final_block_states(doctored, self.sched, None, listing)),
+                ("block-events", lambda: d.block_events(doctored, self.sched, None, listing)),
+                ("the resolver", lambda: s1.resolve(self.sched, self.attempts(skip=skip),
+                                                    d.block_events(doctored, self.sched, None, fx.listing(doctored)),
+                                                    block_log=doctored, deployments=listing))):
+            with self.subTest(reader=name):
+                with self.assertRaisesRegex(ValueError, f"aqd-stage1-{last}, but the block log never started"):
+                    read()
+        # The listing is required: a Stage 1 stage is never read without it.
+        with self.assertRaisesRegex(schedule.BlockLogError, "deployment listing is required"):
+            schedule.final_block_states(honest, self.sched)
+        # And it agrees with the log the other way: one deployment for each block the log started (single use).
+        with self.assertRaisesRegex(schedule.BlockLogError, "holds 2 deployments"):
+            schedule.final_block_states(honest, self.sched, None, listing + [fx.deployment("aqd-stage1-" + last, 99)])
+        with self.assertRaisesRegex(schedule.BlockLogError, "holds 0 deployments"):
+            schedule.final_block_states(honest, self.sched, None, [x for x in listing
+                                                                   if x["environment"] != "aqd-stage1-" + last])
+
+    def test_a_never_started_blocks_dispatch_record_is_its_listed_deployment(self):
+        first = self.order[0]
+        log = self.log(td.skipped(first) + [s for x in self.order[1:] for s in td.ran(x)])
+        record = fx.no_incident(log, first)  # its dispatch record names the block's deployment
+        listing = fx.listing(log)
+        schedule.final_block_states(log, self.sched, {first: record}, listing)
+        for key, value in (("deployment_id", 4242), ("created_utc", "2026-12-01T09:00:00Z")):
+            with self.subTest(changed=key):
+                bad = copy.deepcopy(record)
+                bad["dispatch"][key] = value
+                with self.assertRaisesRegex(schedule.BlockLogError, "not its deployment in the listing"):
+                    schedule.final_block_states(log, self.sched, {first: bad}, listing)
 
 
 if __name__ == "__main__":
