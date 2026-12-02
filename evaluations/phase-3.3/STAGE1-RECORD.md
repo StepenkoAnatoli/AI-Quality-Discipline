@@ -1822,7 +1822,7 @@ Every test fails at `d0c8dc0` (the A6.7 head). `d0c8dc0` also refused the struct
 
 **A6.11 Fixes from the independent review of e0d6b6b (breaker 5), and the owner's decision on timeouts (2026-12-02)**
 
-**How they were found:** an independent breaker reviewed `a0915fc..e0d6b6b` and found eight problems (F1 blocking) and four notes it had not proven; the orchestrator reproduced all eight at `e0d6b6b`. Each fix below is its own commit, with a regression test in `live/test_stage1_a611.py` (17 tests in 11 classes). 15 of them fail or error at `e0d6b6b` (checked by running the file against a copy of that commit). The other 2 pass there: a positive control (a session that ended on an error still counts a limit anywhere in it) and F8's test of the readability order, which `e0d6b6b` already kept and which catches the breaker's mutant of it. No Stage 1 run exists, so no outcome is known.
+**How they were found:** an independent breaker reviewed `a0915fc..e0d6b6b` and found eight problems (F1 blocking) and four notes it had not proven; the orchestrator reproduced all eight at `e0d6b6b`. Each fix below is its own commit, with a regression test in `live/test_stage1_a611.py` (19 tests in 11 classes). 17 of them fail or error at `e0d6b6b` (checked by running the file against a copy of that commit). The other 2 pass there: a positive control (a session that ended on an error still counts a limit anywhere in it) and F8's test of the readability order, which `e0d6b6b` already kept and which catches the breaker's mutant of it. No Stage 1 run exists, so no outcome is known.
 
 **The owner's decision, verbatim (2026-12-02).** The question: "Should an earlier, recovered usage or rate limit also turn a timed-out run (normally a scored failure) into a resource constraint (not scored, counts toward the 10% burden, stage pauses)?" Answer: "No, timeouts stay scored (Recommended)". The option read: "The limit rule covers sessions that end on an error, as you decided. A run killed by the timeout is still scored as an outcome, unless it was killed while still retrying, which stays an interruption as before. This keeps the pre-registered meaning of a timeout."
 
@@ -1843,7 +1843,7 @@ Every test fails at `d0c8dc0` (the A6.7 head). `d0c8dc0` also refused the struct
   - A launcher stop at the token scan exits 21; at a subscription auth check that ran and failed, 20; at any other step 1, 2 or any other code.
   - A missing or unreadable `run-status.json` leaves 0, 1 or any other code.
   `LAUNCHER_UNKNOWN` and `LAUNCHER_CLOSINGS` are gone. `stage1_inputs.py` records the list for each attempt (`runner_decisions`), and `merge`, `analyze.py` and the resolver apply the one rule (`stage1_record.closing_rule`), each with the store's STOP file. `merge` writes a `sealed/STOP` into the merged store when any per-block store held one, and `analyze.py` reads that file.
-- **Tests:** `RunnerClosingMatrixTests`. The matrix covers each launcher exit (0, 1, 20, 21, 22, any other), with and without a STOP file, and seven run outcomes (clean, killed, a limit, an outage, a sandbox failure, a missing record, a record cut short). The log `after_run` writes is accepted by `merge`, `analyze.py` and the Stage 1 record; an operator STOP in place of a cause the capture proves is refused by all three.
+- **Tests:** `RunnerClosingMatrixTests`. The matrix covers each launcher exit (0, 1, 20, 21, 22, any other), with and without a STOP file, and seven run outcomes (clean, killed, a limit, an outage, a sandbox failure, a missing record, a record cut short). The log `after_run` writes is accepted by `merge`, `analyze.py` and the Stage 1 record; an operator STOP in place of a cause the capture proves is refused by all three. A second test shows `analyze.py` reading the STOP file `merge` carries into the merged store; without it, the merged store would allow only `cancelled timeout`.
 
 **F3: the Stage 1 record is built from its stores.**
 - **The defect:** the resolver trusted `attempts.json`. Editing a run's `results` and `capture_record` alike (the unrecorded form) gave `stage1_record.py` exit 0, with the block infrastructure-invalid and burden 2, while `analyze.py` counted the run. `runner_decision` and `capture` had the same exposure.
@@ -1920,7 +1920,7 @@ Every test fails at `d0c8dc0` (the A6.7 head). `d0c8dc0` also refused the struct
 
 `verify` exited 1, its NOT ELIGIBLE code. Now the one reader (`loads`) refuses text not encodable as UTF-8, and an out-of-range time is `EvidenceUnreadable`, which the deployment check already catches. Every command refuses with its own code, never a traceback: `verify` 2, `replace-block` 1, `block-events` 1, `merge` 1, `stage1_record.py` 2, `analyze.py` 3. **Test:** `EscapingExceptionsTests` (each input on each command line, as a table; the listing's `created_at` in `final_block_states`, the gate and `analyze.py`).
 
-**F7: one `run-record.json` check.** `analyze.py` compared the timeout with `!= 2700`, so 2700.0 passed, and checked the run's identity. The Stage 1 record required the integer and never checked identity. Both now apply `run_status.scheduled_run_record_problem`: the record is an object, its `run_id`, `task`, `group` and `model` are the schedule's (type-strict), and its `timeout_seconds` is exactly the integer 2700 (`run_status.pre_registered_timeout`, which `stage1_record.check_timeout` uses too). `analyze.py` applies it to every recorded Stage 1 run that has the file, valid or not, as the Stage 1 record does. **Test:** `OneRunRecordCheckTests` (2700.0, `true`, another model and another task: refused by both).
+**F7: one `run-record.json` check.** `analyze.py` compared the timeout with `!= 2700`, so 2700.0 passed, and checked the run's identity. The Stage 1 record required the integer and never checked identity. Both now apply `run_status.scheduled_run_record_problem`: the record is an object, its `run_id`, `task`, `group` and `model` are the schedule's (type-strict), and its `timeout_seconds` is exactly the integer 2700 (`run_status.pre_registered_timeout`, which `stage1_record.check_timeout` uses too). `analyze.py` applies it to every recorded Stage 1 run that has the file, valid or not, as the Stage 1 record does. **Test:** `OneRunRecordCheckTests` (2700.0, `true`, another model and another task: refused by both; another model in the record of an invalid run the timeout killed: refused by both).
 
 **F8: two untested rules.** m11 is the owner's decision above (`TimeoutsStayScoredTests`). For m14, `ReadabilityFirstTests` gives an unreadable raw incident beside a wrong kind, schema, block or key set: each is `EvidenceUnreadable`, so reading the incident after those checks is caught.
 
@@ -1962,11 +1962,38 @@ Every test fails at `d0c8dc0` (the A6.7 head). `d0c8dc0` also refused the struct
 - A missing or unreadable record still allows any interruption (design choice 3).
 - The owner, as repository administrator, can still rewrite the log, the evidence or the workflow (A6.6 item 11).
 
-**Tests:** `live/test_stage1_a611.py`, 17 tests in 11 classes, named by finding above. Existing tests changed where a rule changed:
+**Tests:** `live/test_stage1_a611.py`, 19 tests in 11 classes, named by finding above. Existing tests changed where a rule changed:
 - A6.10's killed-session test (the owner's decision);
 - the record fixtures' `run-record.json`, which now carries the identity fields (F7);
 - the closing tests of A6.9 and A6.10 and the schedule tests, which now use `runner_decisions` and `capture_decisions`, with A6.10's messages (F2);
 - the command-line tests of the Stage 1 record, which pass `--dispatch` and `--scores` and check that `--attempts` is refused (F3);
 - A6's evidence test, A6.7's tests and an A6.9 listing test (F4). Three A6.7 cases are now refused rather than not eligible: the late start, the error before its session and the raw time without a zone. `verify`'s command line exits 2 for a malformed record. A6's not-outage cases use consistent records, and the same edit of `run_error` alone is refused.
 
-The live suite has 538 tests (521 at `e0d6b6b`); it passes with no skipped test.
+The live suite has 540 tests (521 at `e0d6b6b`); it passes with no skipped test.
+
+**Broken on purpose (`PYTHONDONTWRITEBYTECODE=1`, the whole live suite, each rule broken alone in a copy of the worktree):** 147 rules, A6.10's 103 and 44 for A6.11.
+- **A6.10's 103:** 29 of them were moved to the code that now holds them: the evidence file's readers, the claim's and the GitHub binding's checks (which now collect reasons rather than raise them), the closing rule and the decisions `stage1_inputs.py` records, the deployment-ID check, the refusal handlers, the entry and STOP-file checks, and the terminal error.
+- **A6.11's 44:** the owner's decision (1), F1 (7), F6 (3), F5 (1), F7 (4), F8's m14 (1), notes a and b (4), F2 (9), F3 (1) and F4 (13).
+- **The pass:** 141 of the 147 caught, all 103 of A6.10 among them. Six survived.
+  - **Two had no test that reached them alone:** `analyze.py`'s `run-record.json` check of an invalid recorded run (F7), and `merge` carrying the STOP file into the merged store (F2). Each got a test (`test_an_invalid_recorded_runs_record_is_checked_too`, `test_analyze_reads_the_merged_stores_stop_file`), and both are caught on a re-run.
+  - **Four are equivalent: no input tells them apart from the code.**
+    - `stop_file` compared by `!=`: `stage1_inputs.py` refuses a `stop_file` that is not a boolean first.
+    - The terminal error compared by `!=`: both sides' types are checked first.
+    - A finished run's exits read as 0 alone: `after_run` gives exits 0 and 1 the same decision.
+    - A missing record's exits read as 1 alone: the other exit's `stopped` under `launcher_error` is an interruption, which a missing record already allows.
+    `same()` stays at the first two as a second guard.
+  - Tests can only add refusals, so the 141 stay caught.
+- **A first start of the pass** showed that F4 had made `verify`'s separate handler for an unreadable record redundant: its parent class's handler gave the same exit. The two were merged into one handler before the pass was run again.
+- The mutation script and its lists stay in the builder's scratch directory; they are not committed to the repository.
+
+**The breaker's reproductions, re-run.** Copies in the builder's scratch directory, pointed at this worktree; the originals are unchanged. They were adapted only where a fix changed the call: F2's puts the STOP file in the per-block stores, which `merge` now reads, and F4's and F6's report a refusal instead of failing on it.
+- **F1** (`repro_f1`): the three edits are refused by `stage1_inputs.py`.
+- **F2** (`repro_f2`): cases (a), (a') and (b) are accepted by `analyze.py`, the Stage 1 record and `merge`.
+- **F3** (`repro_f4`): `stage1_record.py` exits 2 ("never from an attempts file") and writes nothing.
+- **F4** (`repro_f5`): the honest record logged `not_replaced not_eligible` is refused (the computed verdict is `replaced`), and each of the three `dispatch` edits is refused ("refused, never a not_eligible verdict").
+- **F5** (`repro_f6`): `after_run` cancels the block with `missing_record`; `analyze.py`, the Stage 1 record and `merge` accept the log.
+- **F6** (`repro_f3`):
+  - the lone surrogate and the out-of-range start are refused by each command with its own code (`verify` 2, `replace-block` 1, `block-events` 1, `merge` 1, `stage1_record.py` 2, `analyze.py` 3), with no traceback;
+  - the out-of-range `created_at` is refused by `final_block_states` and `analyze.py`, and is among the gate's reasons.
+- **F7** (`repro_f7`): 2700.0 and another model are each refused by both readers.
+- **F8:** m11 is the intended behaviour (the owner's decision), and the pass breaks its reverse; m14 is caught.
