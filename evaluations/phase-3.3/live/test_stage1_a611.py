@@ -301,7 +301,8 @@ class RunnerClosingMatrixTests(a610.Base):
     capture proves is refused by all three."""
 
     KILLED, TIMEOUT_REASON = a610.ExactClosingTests.KILLED, a610.ExactClosingTests.TIMEOUT_REASON
-    EXITS = (0, 1, 20, 21, 22, d.OTHER_EXIT)
+    OTHER = 3  # an exit code the launcher does not name (stage1_dispatch.OTHER_EXIT; after_run: launcher_error)
+    EXITS = (0, 1, 20, 21, 22, OTHER)
     OUTCOMES = ("clean", "killed", "limit", "outage", "sandbox failure", "missing record", "cut-short record")
 
     def setUp(self):
@@ -344,7 +345,7 @@ class RunnerClosingMatrixTests(a610.Base):
         elif code == 20:
             self.edit_status(store, run, invalid_reasons=[], reasons=["api_checks exit 3",
                                                                        "launcher stopped at step 'auth-check'"])
-        elif code == d.OTHER_EXIT and outcome not in ("missing record", "cut-short record"):
+        elif code == self.OTHER and outcome not in ("missing record", "cut-short record"):
             self.edit_status(store, run, reasons=["launcher stopped at step 'stop'"])
         path = os.path.join(store.cap(run), "run-status.json")
         if outcome == "missing record":
@@ -358,7 +359,7 @@ class RunnerClosingMatrixTests(a610.Base):
     def cases(self):
         for outcome in self.OUTCOMES:
             for code in self.EXITS:
-                if outcome in ("missing record", "cut-short record") and code not in (0, 1, d.OTHER_EXIT):
+                if outcome in ("missing record", "cut-short record") and code not in (0, 1, self.OTHER):
                     continue  # the launcher writes run-status.json on the paths that exit 20, 21 and 22
                 if code == 20 and outcome != "clean":
                     continue  # the subscription auth check fails before the session
