@@ -2,7 +2,12 @@
 """Stage 1 per-run record and slot resolution (contract v2, STAGE1-RECORD.md). Offline, no model, no network.
 
     python3 -I stage1_record.py --schedule SEALED_STAGE1_SCHEDULE.json --attempts ATTEMPTS.json \
-        --blocks BLOCK_EVENTS.json --out STAGE1-RECORD.json [--sandbox-reviews SANDBOX_REVIEWS.json]
+        --blocks BLOCK_EVENTS.json --block-log BLOCK_LOG.jsonl --deployments DEPLOYMENTS.json --out STAGE1-RECORD.json \
+        [--sandbox-reviews SANDBOX_REVIEWS.json] [--outage-evidence OUTAGE_EVIDENCE.json]
+
+--block-log is required for a Stage 1 schedule (A6.7): the block events must be the log's, and each replacement's
+outage evidence is verified against the replaced block's attempt there. A6.9 (B5): so is --deployments, the archived
+deployment listing, against which the log is checked (no dispatched block left out of it).
 
 ATTEMPTS.json is written by stage1_inputs.py from the real per-run artifacts.
 
@@ -13,9 +18,11 @@ disposition per scheduled slot, under the rules of STAGE1-RECORD.md, fixed befor
   * a usage limit, rate limit, service outage or sandbox failure cancels the whole block (STAGE0-SOLO.md D4), and
     so does any other infrastructure failure of one of its runs: both runs of that block attempt are
     infrastructure-invalid, even one that finished;
-  * an infrastructure-invalid block, or one cut by STOP, may be replaced once, by a block with the same slots; a
-    block whose runs were agent failures or wrong code is never replaced (no rerun for wrong code), and a slot may
-    not appear in two original blocks;
+  * a block may be replaced once, by a block with the same slots, only when an external outage closed it and its
+    outage evidence makes it eligible (A6; the one eligibility check, A6.9), never when it was cut by STOP, hit a
+    usage or rate limit, or was interrupted (A6.9 corrects the text here, which said an infrastructure-invalid block
+    or one cut by STOP may be replaced); a block whose runs were agent failures or wrong code is never replaced (no
+    rerun for wrong code), and a slot may not appear in two original blocks;
   * a timeout is an outcome, scored on what exists; a scope violation is an agent failure: scored on its mutable
     files when the harness records it as a valid run (H2), a failure otherwise, and never `strictly_correct`;
   * tamper review follows analyze.py (review_resolution, tamper_verified): a flagged run counts only with a "none"
@@ -24,7 +31,8 @@ disposition per scheduled slot, under the rules of STAGE1-RECORD.md, fixed befor
   * an invalid evaluation, a mixed set of reasons, a record filed under the wrong run, or anything unknown is
     unattributed or infrastructure, never counted (fail closed);
   * the infrastructure-invalid rate counts every attempt that started or was cancelled, original and replacement,
-    in numerator and denominator; runs never started, or cut, because of STOP are counted separately.
+    in numerator and denominator; runs never started, or cut, because of STOP are counted separately (superseded by
+    A6.8: the invalid-attempt burden, STOP-cut runs included);
 
 Amendment A1 (2026-11-30, contract v2; STAGE1-RECORD.md §7):
   * a run whose timeout is not exactly the integer 2700 is refused, as in analyze.py: a dry-run record is never
@@ -62,6 +70,68 @@ The fixes from the GPT review of 6440345..8a6c92a (STAGE1-RECORD.md §7 A1.7): t
 fields are checked (finding 5); stop_file is carried (finding 6). From the GPT review of PR #21 (§7 A1.8): only the
 17 placeholder names are accepted in a run's or a review's list (finding 4).
 
+Amendment A6 (2026-12-01, contract v5; STAGE1-RECORD.md §12), owner decisions: a replacement is accepted only for a
+block cancelled or kept from starting by an `external_outage` whose outage evidence verifies (outage_evidence.verify,
+--outage-evidence); at most 2 replacement blocks. The block causes are classed external_outage, resource_constraint
+(usage_limit, rate_limit), interruption (operator_cancel, timeout, runner_loss, unknown_error, missing_record) and
+sandbox_failure, and reported by class and arm. The stop rule reports observed_successes, missing_slots,
+min_possible, max_possible and a decision (stop, continue or undecided), never imputing a missing slot (owner
+decision "Bounds").
+
+Amendment A6.7 (STAGE1-RECORD.md §12, the independent review of 977bf6e): a replacement needs the block log (the
+block events must be the log's), and the cited run's record must show the outage error.
+
+Amendment A6.8 (STAGE1-RECORD.md §12), owner decisions of 2026-12-01 (evening):
+  * "Fixed 28 (Recommended)": the 10% rule is decided by the invalid-attempt burden, every infrastructure-invalid
+    attempt (original or replacement, cancelled included; a successful replacement never removes its original's
+    count) over the 28 original scheduled run slots; more than 10% is 3 or more. It is a burden, not a rate: it can
+    exceed 100%. An interim burden below the limit does not promise the final one; only crossing it is final. The
+    attempt-based rate of §4 v1 is reported as a diagnostic that decides nothing;
+  * "Count all, by class (Recommended)": every run of a block STOP cut while it ran counts in the burden, classed by
+    the STOP's cause: launcher_infrastructure (isolation_failure, auth_blocked, launcher_refused, launcher_error),
+    operator, or unknown (any other cause, which still counts). Blocks a STOP kept from starting stay outside (no
+    attempt exists) and remain missing slots for the stop rule. STOP-cut blocks are never replaced.
+
+Amendment A6.9 (STAGE1-RECORD.md §12; contract v6, since A6.8 removed and renamed summary fields: the burden's
+fields replaced infrastructure_invalid_rate and infrastructure_rate_denominator):
+  * one eligibility check everywhere: an outage evidence record (schema 2) carries a claim about its cited run
+    (outage_evidence.capture_facts), the verdicts are computed from it, and here the claim must equal the capture
+    facts stage1_inputs.py records for that run (`capture`) and agree with its results entry;
+  * a block closed by an external outage without its evidence record is refused ("evidence missing");
+  * --deployments, the archived deployment listing, is required with --block-log: every Stage 1 deployment belongs
+    to a block the log started (or logged not_started);
+  * a STOP-cut block with a sandbox failure is counted under its STOP's class (the sandbox failure stays a
+    separate diagnostic), and a provider error or launcher stop beside the scope reason is infrastructure;
+  * each closed block's closing entry must be the block runner's decision recomputed from its runs' captures
+    (closing_rule, the one rule merge, analyze.py and stage1_inputs.py apply), from the `runner_decisions`
+    stage1_inputs.py records for every attempt, whatever the store, per-block or whole-stage (the review of
+    ad9883c); a Stage 1 schedule is never resolved without its final block log, in the library call too.
+
+Amendment A6.10 (STAGE1-RECORD.md §12; GPT's review of a0915fc, round 4):
+  * every cause a capture establishes decides a block's closing exactly (closing_rule: a timeout, an unknown error,
+    a sandbox failure, an outage, a limit, an isolation failure or a blocked auth check), and a launcher stop whose
+    exit code the capture does not record is never an operator STOP (1.3);
+  * each attempt's results entry must be the one results_record.py writes for its capture (`capture_record`, which
+    stage1_inputs.py rebuilds for every store kind): an entry never says `recorded: false`, or anything else,
+    against its capture; attempts without it are refused (1.4);
+  * an unreadable outage evidence record (its raw incident too) is refused, never a not_eligible verdict (1.1).
+
+Amendment A6.11 (STAGE1-RECORD.md §12; the independent review of e0d6b6b, breaker 5):
+  * for a Stage 1 schedule the record is built from its stores (--dispatch RESULTS STORE, --scores) through
+    stage1_inputs.build, never from an attempts file (F3);
+  * the closings a capture allows are the block runner's own decisions over the launcher exits that leave it and
+    the store's STOP file (`runner_decisions`, F2), and values are compared type-strictly (F1);
+  * an outage evidence record that is malformed or contradicts itself or a source it is bound to is refused, never
+    a not_eligible verdict (F4); run-record.json has one check, shared with analyze.py (F7).
+
+Amendment A6.12 (STAGE1-RECORD.md §12; GPT's review of 654f144, round 5):
+  * a block's closing follows from the decisions the block runner recorded in its runs' captures
+    (runner-decision.json, checked against each capture and the store's STOP file; `runner_options`), never from a
+    STOP file found at analysis time: a STOP written after a run never changes its block's closing (finding 1);
+  * a STOP cut whose cause no run establishes (no capture, or no decision record) is classed unknown (finding 2);
+  * resolve() is not authoritative: only this command line, building the attempts from the stores, produces an
+    official record (`attempts_source`: "stores"; official_stage1_record; choice 9).
+
 The output holds treatment results, so under STAGE0-SOLO.md §2.5 it is produced only at analysis time; task
 authors see only the control-only calibration feedback. Exit 0 when written, 2 when refused (an input breaks the
 contract; no partial record is written).
@@ -69,16 +139,37 @@ contract; no partial record is written).
 import argparse
 import datetime
 import json
+import os
 import re
 import sys
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "phase-3.2", "harness"))
+import outage_evidence  # noqa: E402  (A6: replacement eligibility, stdlib only)
+import run_status  # noqa: E402  (A6.11: the one pre-registered timeout check)
+import schedule as schedule_py  # noqa: E402  (A6.7: the block log, which binds the block events and the evidence)
+
 SCHEMA = "aqd-phase-3.3-stage1-record-v2"
-CONTRACT = "STAGE1-RECORD.md v4"  # amendment A3 (H3): block coherence; schedule.py's Stage 1 kind is the input
+CONTRACT = "STAGE1-RECORD.md v7"  # A6.9: A6.8's summary fields and A6.9's input checks; A6.12: attempts_source
 GROUPS = ("control", "treatment")
 KINDS = ("paired", "calibration")
 TIERS = ("easy", "medium", "hard")
 # Block-level causes (the launcher's block log, H4). Each cancels the whole block attempt.
-BLOCK_INFRA_CAUSES = frozenset({"usage_limit", "rate_limit", "service_outage", "sandbox_failure", "operator_cancel"})
+BLOCK_INFRA_CAUSES = frozenset({"external_outage", "usage_limit", "rate_limit", "sandbox_failure", "operator_cancel",
+                                "timeout", "runner_loss", "unknown_error", "missing_record"})
+# Amendment A6 (owner decisions of 2026-12-01): the class of each block cause, reported apart. Only an external outage
+# is ever replaceable, and only when its outage evidence verifies (outage_evidence.verify).
+CAUSE_CLASS = {"external_outage": "external_outage", "usage_limit": "resource_constraint",
+               "rate_limit": "resource_constraint", "sandbox_failure": "sandbox_failure",
+               "operator_cancel": "interruption", "timeout": "interruption", "runner_loss": "interruption",
+               "unknown_error": "interruption", "missing_record": "interruption"}
+MAX_REPLACEMENTS = 2  # owner decision 2026-12-01 ("2 per stage"); schedule.MAX_REPLACEMENTS (a test pins it)
+# A6.8 (owner decision "Count all, by class"): the class of a run a STOP cut while it ran, by the STOP's cause
+# (schedule.LAUNCHER_STOP_CAUSES; a test pins the keys). Any other cause is "unknown" and still counts. A6.12 (GPT
+# round 5, finding 2): so is a STOP cut whose cause no run establishes (UNKNOWN_STOP_CAUSE, set by resolve).
+UNKNOWN_STOP_CAUSE = "unknown"
+STOP_CUT_CLASS = {"isolation_failure": "launcher_infrastructure", "auth_blocked": "launcher_infrastructure",
+                  "launcher_refused": "launcher_infrastructure", "launcher_error": "launcher_infrastructure",
+                  "operator": "operator"}
 BLOCK_STATES = ("completed", "cancelled", "not_started")
 SCOPE_REASON = "immutable files changed or missing"  # run_status.py; the agent's own doing
 # run_status.SCOPE_OUTCOME_MODE (H2; a test pins the equality): a scope violation alone is a valid, scored run.
@@ -121,7 +212,7 @@ def check_timeout(run_id, results):
     if not isinstance(results, dict) or results.get("recorded") is not True:
         return
     timeout = results.get("timeout_seconds")
-    if timeout == TIMEOUT_SECONDS and isinstance(timeout, int) and not isinstance(timeout, bool):
+    if run_status.pre_registered_timeout(timeout):  # A6.11 (F7): the check analyze.py shares
         return
     reasons = results.get("invalid_reasons")
     stopped_early = results.get("valid") is False and isinstance(reasons, list) and \
@@ -325,12 +416,15 @@ def run_cause(run, results, score, review):
             if mode == SCOPE_OUTCOME_MODE:
                 return "unattributed", "record_malformed"
             return "agent", "scope_violation"
-        if SCOPE_REASON in reasons:
-            return "unattributed", "scope_violation_with_other_reasons"
+        # A6.9 (the independent review of 6932857): a provider error or a launcher stop is infrastructure even with
+        # the scope reason beside it (it invalidates the run whatever the agent did), so it cancels its block and
+        # counts in the invalid-attempt burden; before, the scope reason made it unattributed and left it outside.
         if any(PROVIDER_MARK in x for x in reasons):
             return "infrastructure", "provider_error"
         if any(LAUNCHER_MARK in x for x in reasons):
             return "infrastructure", "launcher_stopped"
+        if SCOPE_REASON in reasons:
+            return "unattributed", "scope_violation_with_other_reasons"
         return "infrastructure", "run_invalid"
     if results.get("arm_matches") is not True or (run["group"] == "control" and results.get("loaded") is not False):
         return "infrastructure", "arm_mismatch"
@@ -377,7 +471,8 @@ def _attempt(run, entry, state, block_cause):
         cls, cause = ("not_run", "stop") if block_cause == "stop" else ("infrastructure", block_cause)
     else:
         cls, cause = run_cause(run, results, score, review)
-    rec = {"run_id": run["run_id"], "block": run["block"], "group": run["group"], "class": cls}
+    rec = {"run_id": run["run_id"], "block": run["block"], "group": run["group"], "class": cls,
+           "stop_cause": None}  # A6.8: for a run cut by STOP, the STOP's cause
     rec.update(_outcome(results, score, cls, cause))
     inv = entry.get("invocation") if isinstance(entry.get("invocation"), dict) else {}
     res = results if isinstance(results, dict) else {}
@@ -417,11 +512,14 @@ def _resolve_block(members, attempts, event):
     infra = [r for r in recs if r["class"] == "infrastructure"]
     if state == "cancelled" or infra:
         # D4: the whole block attempt goes, both runs, even one that finished. A block cut by STOP is "stopped":
-        # not counted and outside the infrastructure rate, like a block STOP kept from starting.
-        # A sandbox failure makes the block infrastructure-invalid even when STOP cut it (owner decision 7).
+        # A6.8 (owner decision "Count all, by class"): it counts in the invalid-attempt burden, classed by the cause of
+        # the STOP that cut it, and is never replaced.
+        # A6.9 (G6): a sandbox failure in a STOP-cut block no longer takes the block out of its STOP's class: both runs
+        # are counted under that class, and the sandbox failure stays a separate diagnostic (each attempt's
+        # sandbox_failure, the summary's sandbox_failures, and decision 7's STOP from them).
         sandbox = any(r["sandbox_failure"] for r in recs)
-        stopped = state == "cancelled" and cause == "stop" and not sandbox
-        if state == "cancelled" and not (cause == "stop" and sandbox):
+        stopped = state == "cancelled" and cause == "stop"
+        if state == "cancelled":
             trigger = cause
         elif sandbox:
             trigger = "block_invalidated:sandbox_failure"  # whichever run had it, and whatever sorts first
@@ -433,7 +531,8 @@ def _resolve_block(members, attempts, event):
                 r["outcome_before_block_rule"] = {k: r[k] for k in ("class", "fully_correct", "strictly_correct",
                                                                    "cause")}
                 r.update({"class": "stopped" if stopped else "infrastructure", "fully_correct": None,
-                          "strictly_correct": None, "hidden_pass_fraction": None, "cause": trigger})
+                          "strictly_correct": None, "hidden_pass_fraction": None, "cause": trigger,
+                          "stop_cause": event.get("stop_cause") if stopped else None})
         return recs, ("stopped" if stopped else "infrastructure_invalid")
     return recs, "resolved"
 
@@ -522,7 +621,241 @@ def _sandbox_stop(attempt_out, reviews):
     return {"required": bool(open_), "reason": STOP_REASON if open_ else None, "run_ids": open_, "cases": cases}
 
 
-def resolve(schedule, attempts, block_events, sandbox_reviews=None):
+def _log_events(block_log, schedule, evidence, deployments=None):
+    """The block events the final block log gives (schedule.block_events_from_log, what stage1_dispatch.block_events
+    writes for --blocks), with every replacement's outage evidence verified against its block attempt in the log, and
+    (A6.9, B5) the archived deployment listing, required, agreeing with the log."""
+    try:
+        return schedule_py.block_events_from_log(block_log, schedule, evidence, deployments)
+    except (schedule_py.BlockLogError, TypeError, KeyError, AttributeError) as exc:
+        raise ContractError(f"block log: {exc}") from None
+
+
+def _check_claims(block_log, schedule, evidence, attempts):
+    """A6.9 (B1, G4): the verdicts were recomputed (by _log_events) with the one eligibility check, from each outage
+    evidence record's claim about its cited run. Here the claim must equal what stage1_inputs.py read from that
+    run's capture (the attempt's `capture`: outage_evidence.capture_facts), and the capture's recorded cause must be
+    the one the run's results entry shows (both from the same run-status.json). Any difference refuses the stage."""
+    for block in schedule_py.verdict_blocks(block_log):
+        record = evidence.get(block)
+        cited = schedule_py.cited_run_of(record, block, schedule)
+        if cited is None or not isinstance(record.get("cited_run"), dict):
+            continue
+        entry = attempts.get(cited) if isinstance(attempts.get(cited), dict) else {}
+        facts = entry.get("capture")
+        if not isinstance(facts, dict):
+            raise ContractError(f"block {block}: its cited run {cited} has no capture facts in the attempts "
+                                "(stage1_inputs.py records them), so the evidence's claim cannot be checked")
+        problem = outage_evidence.claim_problem(record, facts)
+        results = entry.get("results")
+        shown = outage_evidence.recorded_cause(
+            {"valid": results.get("valid"), "invalid_reasons": results.get("invalid_reasons")}
+            if isinstance(results, dict) and results.get("recorded") is True else None)
+        if problem is None and facts.get("recorded_cause") != shown:
+            problem = (f"its cited run {cited}'s capture shows {facts.get('recorded_cause')}, but its results entry "
+                       f"shows {shown}")
+        if problem:
+            raise ContractError(f"block {block}: {problem}")
+
+
+# A6.9 (B3b): the causes a run's capture proves by itself, which decide a block's closing entry exactly: how the
+# session ended (an outage-type error with the provider error in its record, a usage limit, a rate limit).
+PROVEN_CAUSES = (schedule_py.OUTAGE_CAUSE,) + schedule_py.RESOURCE_CAUSES
+# The keys of the block runner's decision (stage1_dispatch.after_run), as stage1_inputs.py records it.
+DECISION_KEYS = ("action", "block_event", "block_cause", "stop_cause")
+# A6.10 (GPT round 4, 1.3): the causes only a capture can show (a closing that names one needs the capture that shows
+# it). A6.11 (breaker 5, F2): the closings a capture allows are the block runner's own decisions (after_run) over the
+# launcher exits that leave it, never a separate table; A6.12: the decision the runner recorded, which alone says
+# whether it saw a STOP file (stage1_dispatch.capture_options).
+CAPTURE_ONLY_CAUSES = PROVEN_CAUSES + ("sandbox_failure",)
+
+
+def _shown(decision):
+    """The closing a block runner's decision writes: (state, cause, the STOP's cause when the block is stopped)."""
+    stopped = decision["block_event"] == "stopped"
+    return decision["block_event"], decision["block_cause"], decision["stop_cause"] if stopped else None
+
+
+def _closing_text(shown):
+    return f"stopped under a {shown[2]} STOP" if shown[0] == "stopped" else f"{shown[0]} {shown[1]}"
+
+
+def closing_text(decision):
+    """A decision's closing, in words (stage1_dispatch's messages)."""
+    return "continue" if decision.get("action") == "continue" else _closing_text(_shown(decision))
+
+
+def closing_rule(block_log, schedule, block, options_of):
+    """Why block `block`'s closing entry in the block log is not what its runs give, or None (closing_check)."""
+    return closing_check(block_log, schedule, block, options_of)[0]
+
+
+def closing_check(block_log, schedule, block, options_of):
+    """A6.9 (B3b, the independent review of 6932857): (why block `block`'s closing entry in the block log is not what
+    its runs give, or None; whether its runs establish the closing's cause). The one rule merge, analyze.py,
+    stage1_inputs.py and the resolver apply. options_of(run) is stage1_dispatch.capture_options: None when the run has
+    no capture, else {"recorded": whether the runner's decision record gave it, "decisions": [...]}.
+    A6.12 (GPT round 5, finding 1): the closing follows from the runner's recorded decisions exactly. A6.11 accepted
+    after_run's decisions with and without the STOP file a store holds at analysis time, so a STOP written after two
+    clean runs could cut their block; now only the record says whether the runner saw a STOP file. The runner runs
+    the block's runs in order and closes it at the first decision that is not "continue" (no later run has a
+    capture). The closing is accepted, and its cause established, when for some run every run before it continued,
+    no run after it has a capture, and the run's decisions include the logged closing exactly: its recorded decision,
+    or, for a capture without a record, one after_run gives on an exit that leaves the capture without a STOP file.
+    It is accepted, its cause not established (stage1_record.resolve then reports its STOP's class as unknown:
+    GPT round 5, finding 2), when the closing is an interruption (`stopped` under any STOP, or `cancelled` with a
+    cause other than one only a capture shows) and the run has no capture, or a capture without the runner's record
+    whose decisions include continuing or a missing record (the capture cannot tell why it stopped). When every run
+    was captured and continued, the log `completes` the block; an interruption logged after them is accepted, its
+    cause not established, only when the last run has no record (the rule above, at the last run: its capture then
+    cannot tell). (An earlier run's record changes nothing here: a run that continued reads the same with or without
+    one, and a block closed at a run with a later capture is refused.)"""
+    state, cause = block_log["state"].get(block, (None, None))
+    if state not in ("completed", "cancelled", "stopped"):
+        return None, True
+    stop_cause = block_log["stop_cut"].get(block) if state == "stopped" else None
+    logged = (state, cause, stop_cause)
+    interruption = state == "stopped" or (state == "cancelled" and cause not in CAPTURE_ONLY_CAUSES)
+    runs = sorted((r for r in schedule["runs"] if r["block"] == block), key=lambda r: r["order"])
+    options = [options_of(r) for r in runs]
+
+    def decisions(o):
+        return o["decisions"] if o is not None else []
+
+    def continues(o):
+        return any(dec["action"] == "continue" for dec in decisions(o))
+
+    def exact(o):
+        return any(_shown(dec) == logged for dec in decisions(o) if dec["action"] != "continue")
+
+    def untold(o):
+        return o is None or (not o["recorded"] and any(dec["action"] == "continue"
+                                                         or dec["block_cause"] == "missing_record"
+                                                         for dec in o["decisions"]))
+
+    for c in range(len(runs) + 1):
+        if c == len(runs):
+            if state == "completed":
+                return None, True
+            break
+        if all(o is None for o in options[c + 1:]):
+            if exact(options[c]):
+                return None, True
+            if interruption and untold(options[c]):
+                return None, False
+        if not continues(options[c]):
+            break
+    # Refused: say why, at the run where the runner closes the block (its first that cannot continue).
+    first = next((i for i, o in enumerate(options) if not continues(o)), None)
+    text = f"{state} {cause}" + (f" (STOP {stop_cause})" if stop_cause else "") if cause else state
+    if first is not None and any(o is not None for o in options[first + 1:]):
+        return (f"block {block}: a run has a capture after the run at which the runner closes the block "
+                f"({runs[first]['run_id']})"), True
+    if first is None:
+        if state == "cancelled" and cause in CAPTURE_ONLY_CAUSES:
+            return f"block {block}: the log cancels it with {cause}, which no capture of its runs shows", True
+        return (f"block {block}: the runner recorded `continue` for every run of the block, so it completes the block; "
+                f"the log closes it {text} (A6.12: a STOP written after the runner decided never changes a "
+                "closing)"), True
+    if options[first] is None:
+        if state == "completed":
+            return (f"block {block}: the log completes it, but the runner closes it at {runs[first]['run_id']} "
+                    "(no capture)"), True
+        return f"block {block}: the log cancels it with {cause}, which no capture of its runs shows", True
+    run_id = runs[first]["run_id"]
+    closings = [_shown(dec) for dec in options[first]["decisions"] if dec["action"] != "continue"]
+    if options[first]["recorded"]:
+        return (f"block {block}: the runner recorded {_closing_text(closings[0])} for {run_id} (its decision "
+                f"record); the log closes it {text}"), True
+    if len(closings) == 1 and closings[0][0] == "stopped":
+        return (f"block {block}: the capture of {run_id} shows the launcher stopped it ({closings[0][2]}), so the "
+                f"runner stops the block under a {closings[0][2]} STOP; the log closes it {text}"), True
+    if len(closings) == 1 and closings[0][1] in PROVEN_CAUSES:
+        shown = closings[0][1]
+        return (f"block {block}: the capture of {run_id} shows the session ended on {shown}, so the runner cancels "
+                f"the block with {shown}; the log closes it {text}"), True
+    if state == "cancelled" and cause in CAPTURE_ONLY_CAUSES:
+        return (f"block {block}: the log cancels it with {cause}, which no capture of its runs shows (the capture "
+                f"of {run_id} gives {', '.join(_closing_text(s) for s in closings)})"), True
+    if state == "completed":
+        return (f"block {block}: the log completes it, but the runner closes it at {run_id} "
+                f"({' or '.join(s[1] if s[0] == 'cancelled' else s[2] for s in closings)})"), True
+    if len(closings) == 1:
+        return (f"block {block}: the capture of {run_id} shows the session ended on {closings[0][1]}, so the runner "
+                f"cancels the block with {closings[0][1]}; the log closes it {text}"), True
+    return (f"block {block}: the capture of {run_id} allows only the runner's closings "
+            f"{', '.join(_closing_text(s) for s in closings)} (after_run over the launcher exits that leave it, "
+            f"without a STOP file: it has no decision record); the log closes it {text}"), True
+
+
+def decision_shape(decision):
+    """A6.12: whether `decision` has the shape of after_run's decision (stage1_dispatch.recorded_decision too)."""
+    return isinstance(decision, dict) and sorted(decision) == sorted(DECISION_KEYS) \
+        and decision["action"] in ("continue", "stop") and all(v is None or isinstance(v, str) for v in decision.values())
+
+
+def _runner_options(attempts, run):
+    """What stage1_inputs.py recorded for a run's capture (its `runner_options`, stage1_dispatch.capture_options).
+    A run with no attempt has no capture, as analyze.py reads a run without a capture directory; an attempt without a
+    well-formed value (null for a run without a capture) is refused (attempts written before A6.12, or not by
+    stage1_inputs.py)."""
+    if run["run_id"] not in attempts:
+        return None
+    entry = attempts[run["run_id"]]
+    options = entry.get("runner_options", "?") if isinstance(entry, dict) else "?"
+    if options is None:
+        return None
+    if isinstance(options, dict) and sorted(options) == ["decisions", "recorded"] \
+            and type(options["recorded"]) is bool and isinstance(options["decisions"], list) and options["decisions"] \
+            and all(map(decision_shape, options["decisions"])) \
+            and (not options["recorded"] or len(options["decisions"]) == 1):
+        return options
+    raise ContractError(f"{run['run_id']}: the attempt has no well-formed runner_options (stage1_inputs.py records "
+                        "what the run's capture and the runner's decision record give, A6.12)")
+
+
+def _check_capture_records(attempts):
+    """A6.10 (GPT round 4, 1.4): each attempt's results entry must be the one results_record.py writes for its capture
+    (the attempt's `capture_record`, which stage1_inputs.py rebuilds from the capture, for every store kind), so an
+    entry can never say `recorded: false` (or anything else) against its capture. Attempts without it did not come
+    through that check, and are refused, as attempts without a runner decision are."""
+    for run_id, entry in sorted(attempts.items()):
+        if not isinstance(entry, dict) or "capture_record" not in entry:
+            raise ContractError(f"{run_id}: the attempt has no capture_record (stage1_inputs.py rebuilds the results "
+                                "entry from the run's capture, A6.10)")
+        if not outage_evidence.same(entry["capture_record"], entry.get("results")):  # A6.11 (F1): type-strict
+            raise ContractError(f"{run_id}: the results entry is not what its capture gives (capture_record): a "
+                                "results entry never contradicts its capture (A6.10)")
+
+
+def _check_closings(block_log, schedule, attempts):
+    """A6.9 (B3b, the review of ad9883c): each closed block's closing entry in the log must be the block runner's
+    decision recomputed from its runs' captures (closing_check, on what stage1_inputs.py recorded), for every
+    Stage 1 store, per-block or whole-stage, as merge and analyze.py check it. Refused otherwise. A6.12 (GPT round 5,
+    finding 2): returns the blocks cut by a STOP whose cause no run establishes (no capture, or no decision record):
+    their STOP's class is reported as unknown, whatever cause the log names."""
+    unknown = set()
+    for block in sorted(block_log["state"]):
+        problem, established = closing_check(block_log, schedule, block, lambda run: _runner_options(attempts, run))
+        if problem:
+            raise ContractError(f"block log: {problem}")
+        if not established and block_log["state"][block][0] == "stopped":
+            unknown.add(block)
+    return unknown
+
+
+def resolve(schedule, attempts, block_events, sandbox_reviews=None, outage_evidence_by_block=None, block_log=None,
+            deployments=None):
+    """block_log: the parsed final block log (schedule.parse_block_log). A6.7: when given, the block events must be
+    exactly the log's; a schedule with a replacement block needs it, since the outage evidence is bound to the
+    replaced block's attempt in the log. A6.9: a Stage 1 schedule always needs it, and each closed block's closing
+    entry must match the attempts' runner decisions (_check_closings).
+
+    A6.12 (GPT round 5, choice 9): this library function is NOT AUTHORITATIVE for Stage 1. It trusts the attempts it
+    is given in-process, so its output is marked "attempts_source": "in_process" and is never an official Stage 1
+    record. The only route to one is this module's command line, which builds the attempts from the stores itself
+    (stage1_inputs.build, with every check of the results entries, the captures and the runner's decision records)
+    and marks its output "attempts_source": "stores" (official_stage1_record)."""
     blocks = _schedule_runs(schedule)
     if not isinstance(attempts, dict) or not isinstance(block_events, dict):
         raise ContractError("attempts and block events must be objects keyed by run_id and block")
@@ -533,16 +866,36 @@ def resolve(schedule, attempts, block_events, sandbox_reviews=None):
     for run_id, entry in sorted(attempts.items()):
         check_timeout(run_id, entry.get("results") if isinstance(entry, dict) else None)
     replacement = _replacements(blocks)
+    if len(replacement) > MAX_REPLACEMENTS:
+        raise ContractError(f"{len(replacement)} replacement blocks: at most {MAX_REPLACEMENTS} per stage (A6)")
+    evidence = outage_evidence_by_block if isinstance(outage_evidence_by_block, dict) else {}
+    if isinstance(schedule, dict) and schedule.get("kind") == schedule_py.STAGE1_KIND and block_log is None:
+        # A6.9 (the review of ad9883c): the library call too, as analyze.py refuses it (B4): every check of the log
+        # (the closings, the verdicts, the claims, the listing) needs it.
+        raise ContractError("a Stage 1 schedule is resolved with its final block log (--block-log, A6.7)")
+    if replacement and block_log is None:
+        raise ContractError("a schedule with a replacement block needs the block log: the outage evidence is bound to "
+                            "the replaced block's attempt there (A6.7)")
+    if block_log is not None and _log_events(block_log, schedule, evidence, deployments) != block_events:
+        # A6.7: the --blocks file is the log's, never a separate claim (a cause relabelled there would move a block
+        # in or out of the infrastructure rate, or make it look replaceable). The log, its replacement verdicts
+        # (A6.8) and their evidence are read first, before any block is resolved.
+        raise ContractError("the block events are not the block log's (stage1_dispatch.py block-events)")
+    if block_log is not None:
+        _check_capture_records(attempts)  # A6.10 (1.4): no results entry contradicts its capture
+        unknown = _check_closings(block_log, schedule, attempts)  # A6.9 (B3b): every store, per-block or whole-stage
+        # A6.12 (GPT round 5, finding 2): a STOP cut whose cause no run establishes is classed unknown, never by the
+        # cause the log names (the operator writes the log).
+        block_events = {b: dict(e, stop_cause=UNKNOWN_STOP_CAUSE) if b in unknown else e
+                        for b, e in block_events.items()}
     block_out, attempt_out = {}, {}
     for block, members in blocks.items():
         recs, status = _resolve_block(members, attempts, block_events.get(block))
         block_out[block] = status
         for r in recs:
             attempt_out[r["run_id"]] = r
-    for original in replacement:
-        if block_out[original] not in ("infrastructure_invalid", "stopped", "not_run"):
-            raise ContractError(f"block {original} was replaced but was not infrastructure-invalid or stopped "
-                                f"(no rerun for wrong code or agent failure)")
+    if block_log is not None:
+        _check_claims(block_log, schedule, evidence, attempts)
 
     slots = []
     for block, members in blocks.items():
@@ -569,12 +922,23 @@ def resolve(schedule, attempts, block_events, sandbox_reviews=None):
     dispatches = _dispatches(attempt_out)
     recorded = [r for r, e in attempts.items() if isinstance(e, dict) and isinstance(e.get("results"), dict)
                 and e["results"].get("recorded") is True]
-    return {"schema": SCHEMA, "contract": CONTRACT, "stop_required": stop["required"], "stop": stop,
+    return {"schema": SCHEMA, "contract": CONTRACT, "attempts_source": "in_process",  # A6.12: main() sets its own
+            "stop_required": stop["required"], "stop": stop,
             "dispatches": dispatches,
             # H6: every recorded attempt names the encrypted bundle and the schedule of its dispatch.
             "retention_complete": all(attempt_out[r]["bundle_sha256"] is not None for r in recorded),
             "slots": slots, "attempts": list(attempt_out.values()),
-            "blocks": block_out, "summary": summarize(slots, attempt_out)}
+            "blocks": block_out,
+            "summary": summarize(slots, attempt_out,
+                                 sum("replaces_block" not in m for ms in blocks.values() for m in ms))}
+
+
+def official_stage1_record(record):
+    """A6.12 (GPT round 5, choice 9): whether a Stage 1 record is official: written by this module's command line from
+    the stores ("attempts_source": "stores"), under this contract. A record resolve() produced in-process from
+    attempts it was handed, or one from an attempts file, is not. Every reader of a Stage 1 record checks this."""
+    return isinstance(record, dict) and record.get("attempts_source") == "stores" \
+        and record.get("schema") == SCHEMA and record.get("contract") == CONTRACT
 
 
 def _unexpected(final):
@@ -589,10 +953,41 @@ def _unexpected(final):
             "runs_not_recorded": len(final) - len(known), "by_name": dict(sorted(names.items()))}
 
 
-def summarize(slots, attempts):
+def _infra_class(attempt):
+    """The class of an attempt in the invalid-attempt burden. A6.8 (owner decision "Count all, by class"): a run a
+    STOP cut while it ran is classed by the STOP's cause: launcher_infrastructure, operator, or unknown (any cause
+    not recognised, which still counts); A6.9 (G6): also when it had a sandbox failure, which is reported apart
+    (sandbox_failures). A6.7 (finding 8): otherwise a sandbox failure first (the attempt's own flag,
+    or the block rule's trigger for its sibling); then the class of the cause the block rule gave it (the block's
+    cause when the block was cancelled or kept from starting); otherwise run_level (a run-level cause that
+    invalidated a block that completed)."""
+    if attempt["class"] == "stopped":
+        return STOP_CUT_CLASS.get(attempt["stop_cause"], "unknown")
+    cause = attempt["cause"]
+    if attempt["sandbox_failure"] or cause == "block_invalidated:sandbox_failure":
+        return "sandbox_failure"
+    return CAUSE_CLASS.get(cause, "run_level")
+
+
+def summarize(slots, attempts, original_slots=None):
     started = [a for a in attempts.values() if a["class"] not in ("not_run", "stopped")]
     infra = [a for a in started if a["class"] == "infrastructure"]
+    # A6.8, owner decision "Fixed 28 (Recommended)": the invalid-attempt burden decides the 10% rule. Its numerator
+    # is every infrastructure-invalid attempt, original or replacement, cancelled included, and (owner decision
+    # "Count all, by class") every run of a block a STOP cut while it ran; a successful replacement never removes its
+    # original's count. Its denominator is fixed: the original scheduled run slots (28 in Stage 1). More than 10% is
+    # 3 or more. It is a burden, not a rate (it can exceed 100%): an interim burden below the limit does not promise
+    # the final one, and only crossing it is final. Runs a STOP kept from starting stay outside: no attempt exists.
+    burden = [a for a in attempts.values() if a["class"] in ("infrastructure", "stopped")]
+    denominator = original_slots if original_slots else len(slots)
+    value = len(burden) / denominator if denominator else None
+    # The attempt-based rate of §4 v1 (STAGE0-SOLO.md D4), kept as a diagnostic that decides nothing: invalid
+    # attempts over every attempt that started or was cancelled, originals and replacements, STOP-cut runs outside.
     rate = len(infra) / len(started) if started else None
+    by_class = {}
+    for a in burden:
+        c = _infra_class(a)
+        by_class.setdefault(c, {"control": 0, "treatment": 0})[a["group"]] += 1
     per_arm = {}
     for g in GROUPS:
         s = [x for x in slots if x["group"] == g]
@@ -607,7 +1002,7 @@ def summarize(slots, attempts):
             "agent_failures": sum(x["disposition"] == "agent" for x in counted),
             "timeouts": sum(x["timed_out"] for x in counted),
             "scope_violations": sum(x["scope_violation"] for x in counted),
-            "attempts": len(a), "infrastructure_invalid_attempts": sum(x["class"] == "infrastructure" for x in a),
+            "attempts": len(a), "infrastructure_invalid_attempts": sum(x["group"] == g for x in burden),
             "token_records_complete": sum(x["total_tokens"] is not None for x in final),
             "token_records_missing": sum(x["total_tokens"] is None for x in final),
             "invocation_denominator": len(final),
@@ -623,26 +1018,55 @@ def summarize(slots, attempts):
     open_ = sum(not x["counted"] for x in hard)
     need = STOP_RULE["stop_if_successes_at_least"]
     return {
-        "attempts_started_or_cancelled": len(started), "infrastructure_invalid_attempts": len(infra),
-        "infrastructure_invalid_rate": rate, "infrastructure_limit_exceeded": rate is not None and rate > INFRA_LIMIT,
+        "attempts_started_or_cancelled": len(started), "infrastructure_invalid_attempts": len(burden),
+        "invalid_attempt_burden": value, "invalid_attempt_burden_denominator": denominator,
+        "infrastructure_limit_exceeded": value is not None and value > INFRA_LIMIT,
+        # A6.8: the attempt-based rate of §4 v1, a diagnostic that decides nothing.
+        "attempt_based_rate_diagnostic": {
+            "decides_nothing": True, "invalid_attempts": len(infra), "attempts_started_or_cancelled": len(started),
+            "rate": rate},
+        # A6: the infrastructure-invalid attempts by class and arm (resource constraints reported apart, by arm).
+        "infrastructure_invalid_by_class": {c: by_class[c] for c in sorted(by_class)},
         "not_run_after_stop": sum(a["class"] == "not_run" for a in attempts.values()),
         "cut_by_stop": sum(a["class"] == "stopped" for a in attempts.values()),
         "sandbox_failures": sum(a["sandbox_failure"] for a in attempts.values()),
         "per_arm": per_arm,
-        "hard_control_stop_rule": {
-            "rule": STOP_RULE, "slots": len(hard), "successes": succ, "not_counted": open_,
-            # 0/1 bounds over the slots that did not count: the rule is decided only when both bounds agree.
-            "stop_if_all_open_fail": succ >= need, "stop_if_all_open_succeed": succ + open_ >= need,
-            "decided": (succ >= need) == (succ + open_ >= need) and len(hard) == STOP_RULE["hard_control_runs"]}}
+        "hard_control_stop_rule": stop_rule_bounds(len(hard), succ, open_)}
+
+
+def stop_rule_bounds(slots, successes, missing):
+    """The hard-control stop rule by bounds (owner decision 2026-12-01, "Bounds"): never imputed. The missing slots
+    (not counted, for any reason) could each have been a success or not, so the outcome lies in [min_possible,
+    max_possible]. The rule is decided when both ends fall on the same side of the unchanged threshold (>= 7 of 8),
+    and undecided, the stage inconclusive, only when they straddle it."""
+    need = STOP_RULE["stop_if_successes_at_least"]
+    low, high = successes, successes + missing
+    full = slots == STOP_RULE["hard_control_runs"]
+    decided = full and (low >= need) == (high >= need)
+    return {"rule": STOP_RULE, "slots": slots, "successes": successes, "not_counted": missing,
+            "observed_successes": successes, "missing_slots": missing, "min_possible": low, "max_possible": high,
+            "stop_if_all_open_fail": low >= need, "stop_if_all_open_succeed": high >= need,
+            "decided": decided, "decision": ("stop" if low >= need else "continue") if decided else "undecided"}
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--schedule", required=True)
-    p.add_argument("--attempts", required=True)
+    p.add_argument("--attempts", help="the attempts (stage1_inputs.py) of a schedule other than Stage 1; never for a "
+                                      "Stage 1 schedule, whose attempts are built here from its stores (A6.11)")
+    p.add_argument("--dispatch", nargs=2, action="append", metavar=("RESULTS_JSON", "STORE"),
+                   help="A6.11: for a Stage 1 schedule, each dispatch's results record and decrypted store, from "
+                        "which the attempts are built here (stage1_inputs.build), so no attempts file is trusted")
+    p.add_argument("--scores", help="A6.11: the scores directory, with --dispatch")
     p.add_argument("--blocks", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--sandbox-reviews", help="recorded reviews of sandbox failures, keyed by run_id (decision 7)")
+    p.add_argument("--outage-evidence", help="outage evidence records keyed by replaced block (A6); a replacement "
+                                             "without verified evidence is refused")
+    p.add_argument("--block-log", help="the final block log (A6.7): required for a Stage 1 schedule; the block events "
+                                       "must be the log's, and replacements are verified against it")
+    p.add_argument("--deployments", help="the archived deployment listing, every page (A6.9): required with "
+                                         "--block-log; every Stage 1 deployment belongs to a block the log started")
     args = p.parse_args(argv)
     try:
         loaded = []
@@ -652,7 +1076,39 @@ def main(argv=None):
                 continue
             with open(path, encoding="utf-8") as h:
                 loaded.append(json.load(h))
-        result = resolve(*loaded)
+        # A6.9 (B6): the outage evidence through its one reader (a repeated key is refused, never read last-wins).
+        loaded.append(None if args.outage_evidence is None else outage_evidence.load_by_block(args.outage_evidence))
+        log = None if args.block_log is None else schedule_py.load_block_log(args.block_log)
+        if args.block_log is not None and log is None:
+            raise ContractError("no block log at --block-log")
+        if isinstance(loaded[0], dict) and loaded[0].get("kind") == schedule_py.STAGE1_KIND:
+            # A6.11 (breaker 5, F3): a Stage 1 record is built from its stores, here, never from an attempts file:
+            # editing a file's results, capture_record, runner_decisions and capture alike would move a run out of
+            # the counts while analyze.py, reading the captures, counts it.
+            if args.attempts is not None:
+                raise ContractError("a Stage 1 record is built from its stores (--dispatch RESULTS STORE, --scores), "
+                                    "never from an attempts file (A6.11)")
+            if not args.dispatch or args.scores is None:
+                raise ContractError("a Stage 1 record needs its stores: --dispatch RESULTS STORE for each dispatch, "
+                                    "and --scores (A6.11)")
+            if log is not None:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # also under python3 -I
+                import stage1_inputs  # here: stage1_inputs.py imports this module
+                with open(args.block_log, "rb") as h:
+                    loaded[1] = stage1_inputs.build([tuple(x) for x in args.dispatch], args.scores, h.read(),
+                                                    loaded[0])
+            else:
+                loaded[1] = {}  # resolve refuses a Stage 1 schedule without its block log
+        elif args.attempts is None:
+            raise ContractError("--attempts is required for a schedule other than Stage 1")
+        deployments = None
+        if args.deployments is not None:
+            with open(args.deployments, encoding="utf-8") as h:
+                deployments = json.load(h)
+        result = resolve(*loaded, block_log=log, deployments=deployments)
+        # A6.12 (GPT round 5, choice 9): only this command line produces an official Stage 1 record, built from the
+        # stores; resolve() alone marks its output "in_process", which is never one.
+        result["attempts_source"] = "stores" if args.dispatch else "attempts_file"
     except (OSError, ValueError) as exc:
         print(f"[stage1] refused: {exc}", file=sys.stderr)
         return 2

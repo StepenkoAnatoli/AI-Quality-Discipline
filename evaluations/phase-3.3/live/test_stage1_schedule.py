@@ -5,6 +5,7 @@ stage1_inputs.build -> stage1_record.resolve, and analyze.py on the same stores.
 credential, no private task material. The seeds here are throwaway values; the sealed Stage 1 schedule is made at the
 freeze with the seed procedure decided there, not here."""
 import copy
+import datetime
 import hashlib
 import io
 import json
@@ -24,6 +25,8 @@ sys.path.insert(0, LIVE)
 sys.path.insert(0, HARNESS)
 import analyze  # noqa: E402
 import schedule  # noqa: E402
+import a6_fixtures  # noqa: E402
+import stage1_dispatch  # noqa: E402
 import stage1_inputs as si  # noqa: E402
 import stage1_record as s1  # noqa: E402
 import test_stage1_inputs as base  # noqa: E402  (its fixtures; its test classes are not re-run from here)
@@ -55,6 +58,62 @@ def forged_schedules():
     return [schedule._stage1_schedule(SEED, MODEL, other, dict(ref, sha256="ab" * 32)),
             schedule._stage1_schedule(SEED, MODEL, moved, ref),
             schedule._stage1_schedule(SEED, MODEL, CALIBRATION, dict(ref, sha256="ab" * 32))]
+
+
+def outage_log(path, sched, cut, cause="external_outage", lost=None, replaced=(), tail=(), fail=None):
+    """A6: a block log in the sealed order where `cut` was cancelled by `cause` under its STOP, `lost` (if any) was
+    kept from starting by an external outage (its not_started entry followed by its STOP, A6.7), the blocks in
+    `fail` ({block: cause}) were cancelled by that cause under their STOP, and every other block completed; `tail`
+    steps follow. A6.8: a block closed by an external outage gets its replacement verdict right after its STOP:
+    `replaced` for the blocks in `replaced`, otherwise `not_replaced` (cap_reached once the stage has 2, else
+    not_eligible). Each entry is a minute after the one before, and a resource STOP clears with a cool-down that ends
+    30 minutes later (A6.7: the log's times never go back). Returns the bytes."""
+    clock = [datetime.datetime(2026, 12, 1, 10, 0, 0)]
+
+    def tick(minutes=1):
+        clock[0] += datetime.timedelta(minutes=minutes)
+        return clock[0].strftime("%Y-%m-%dT%H:%M:%SZ")
+    stage1_dispatch.append_log(path, "opened", note=f"seed={sched['seed']}", utc=tick(0))
+    blocks = blocks_of(sched)
+    originals = [b for b, ms in blocks.items() if "replaces_block" not in ms[0]]
+    repls = sorted((b for b, ms in blocks.items() if "replaces_block" in ms[0]),
+                   key=lambda b: originals.index(blocks[b][0]["replaces_block"]))
+    fail = dict(fail or {})
+    if cut is not None:
+        fail[cut] = cause
+    stop, done = [None], []
+
+    def verdict(b):
+        if b in replaced:
+            done.append(b)
+            return [("replaced", b, None, "verified external outage")]
+        return [("not_replaced", b, "cap_reached" if len(done) >= 2 else "not_eligible", None)]
+    for b in originals + repls:
+        if b in fail:
+            steps = [("started", b, None, None), ("stop", None, fail[b], None), ("cancelled", b, fail[b], None)]
+            steps += (verdict(b) if fail[b] == "external_outage" else []) + [("stop_cleared", None, None, None)]
+        elif b == lost:
+            steps = [("not_started", b, "external_outage", None), ("stop", None, "external_outage", None)]
+            steps += verdict(b) + [("stop_cleared", None, None, None)]
+        else:
+            steps = [("started", b, None, None), ("completed", b, None, None)]
+        for event, block, c, n in steps + (list(tail) if b == (originals + repls)[-1] else []):
+            utc = tick()
+            if event == "stop":
+                stop[0] = c
+            if event == "stop_cleared" and n is None:
+                if stop[0] in schedule.RESOURCE_CAUSES:
+                    utc = tick(30)
+                    n = f"cool-down until {utc}; reviewed"
+                else:
+                    n = "reviewed"
+            stage1_dispatch.append_log(path, event, block, c, n, utc=utc)
+    with open(path, "rb") as h:
+        return h.read()
+
+
+# A6.9 (B3b): analyze.py's refusal of a log that completes a block its runner would have closed at a run.
+CLOSING_REFUSED = "the log completes it, but the runner closes it|a run has a capture after the run"
 
 
 def blocks_of(sched):
@@ -349,6 +408,8 @@ class Stage1ReplacementTests(unittest.TestCase):
         calib = next(b for b, ms in blocks.items() if ms[0]["kind"] == "calibration")
         added = schedule.add_block_replacement(s, paired, "usage limit during the treatment run")
         self.assertEqual(schedule.validate(s), [])
+        with self.assertRaisesRegex(ValueError, "already has its one replacement"):
+            schedule.add_block_replacement(s, paired, "again")
         self.assertEqual([r["order"] for r in added], [29, 30])
         for new, old in zip(added, blocks[paired]):
             self.assertEqual({k: new[k] for k in ("task", "tier", "kind", "repetition", "group", "env", "model")},
@@ -359,8 +420,10 @@ class Stage1ReplacementTests(unittest.TestCase):
         self.assertEqual([(r["group"], r["kind"]) for r in added], [("control", "calibration")])
         self.assertEqual(schedule.validate(s), [])
         self.assertEqual(schedule.replaced_blocks(s), {paired, calib})
-        with self.assertRaisesRegex(ValueError, "already has its one replacement"):
-            schedule.add_block_replacement(s, paired, "again")
+        # A6 ("2 per stage"): a third replacement block is refused, by the tool and by validate().
+        third = next(b for b, ms in blocks.items() if b not in (paired, calib))
+        with self.assertRaisesRegex(ValueError, "already has 2 replacement blocks"):
+            schedule.add_block_replacement(s, third, "a third")
         with self.assertRaisesRegex(ValueError, "never itself replaced"):
             schedule.add_block_replacement(s, paired + "-R", "chain")
         with self.assertRaisesRegex(ValueError, "unknown block"):
@@ -486,7 +549,18 @@ class Stage1CommandLineTests(unittest.TestCase):
         # cancelled by a usage limit, so it never started.
         for r in ordered[:ordered.index(members[0]) + 1]:
             finished(r)
-        code, out, _ = self.cli("replace-block", "--schedule", path, "--block", block, "--reason", "usage limit")
+        # A6: replace-block takes the block log and the outage evidence, and derives eligibility from them.
+        log_path, ev_path = os.path.join(self.tmp, "log.jsonl"), os.path.join(self.tmp, "evidence.json")
+        log = schedule.parse_block_log(outage_log(log_path, s, block))
+        with open(ev_path, "w") as h:
+            json.dump(a6_fixtures.for_attempt(log, block, run_id=members[0]["run_id"]), h)
+        args = ["replace-block", "--schedule", path, "--block", block, "--reason", "verified outage"]
+        with self.assertRaises(SystemExit):
+            self.cli(*args)  # without the log and the evidence
+        bad_log = os.path.join(self.tmp, "usage-log.jsonl")
+        outage_log(bad_log, s, block, cause="usage_limit")
+        self.assertEqual(self.cli(*args, "--block-log", bad_log, "--outage-evidence", ev_path)[0], 1)
+        code, out, _ = self.cli(*args, "--block-log", log_path, "--outage-evidence", ev_path)
         self.assertEqual(code, 0)
         with open(path, encoding="utf-8") as h:
             s = json.load(h)
@@ -494,7 +568,8 @@ class Stage1CommandLineTests(unittest.TestCase):
         new_ids = out.split()
         self.assertEqual(new_ids, [r["run_id"] for r in s["runs"] if r.get("replaces_block") == block])
         self.assertEqual(len(new_ids), 2)
-        self.assertEqual(self.cli("replace-block", "--schedule", path, "--block", block, "--reason", "again")[0], 1)
+        self.assertEqual(self.cli("replace-block", "--schedule", path, "--block", block, "--reason", "again",
+                                  "--block-log", log_path, "--outage-evidence", ev_path)[0], 1)
         self.assertEqual(self.cli("rerun", "--schedule", path, "--run-id", members[1]["run_id"], "--reason", "x")[0], 1)
         # `next` never starts the cancelled run of the replaced block: it goes on with the next original block.
         code, out, _ = self.cli("next", "--schedule", path, "--captures", caps)
@@ -578,12 +653,27 @@ class Stage1EndToEndTests(unittest.TestCase):
         never = [self.cut_runs[1]["run_id"]] + [r["run_id"] for r in self.lost_runs]
         self.store = Stage1Store(self.tmp, "stage1", self.sched, self.scores, skip=never)
         self.events = {b: {"state": "completed"} for b in blocks_of(self.sched)}
-        self.events[self.cut] = {"state": "cancelled", "cause": "usage_limit"}
-        self.events[self.lost] = {"state": "not_started", "cause": "service_outage"}
+        # A6: only a verified external outage is replaceable: the cut block by the run's own error and a matching
+        # status-page incident, the lost block by a GitHub Actions incident before its dispatch reached a run.
+        self.events[self.cut] = {"state": "cancelled", "cause": "external_outage"}
+        self.events[self.lost] = {"state": "not_started", "cause": "external_outage"}
+        self.log = schedule.parse_block_log(outage_log(os.path.join(self.tmp, "block-log.jsonl"), self.sched,
+                                                       self.cut, lost=self.lost, replaced=(self.cut, self.lost)))
+        # A6.7: the evidence is bound to each block's attempt in the log, and the cited run's own record shows the
+        # provider error the session ended on.
+        # A6.9: the record's claim about its cited run is that run's own capture.
+        self.evidence = {self.cut: a6_fixtures.outage_capture(self.store, self.cut_runs[0], self.log, self.cut),
+                         self.lost: a6_fixtures.for_attempt(self.log, self.lost)}
 
     def record(self, events=None):
         attempts = si.build([(self.store.results(), self.store.root)], self.scores)
-        return s1.resolve(self.sched, attempts, events or self.events)
+        return s1.resolve(self.sched, attempts, events or self.events, outage_evidence_by_block=self.evidence,
+                          block_log=self.log, deployments=a6_fixtures.listing(self.log))
+
+    def analyze(self, sched=None):
+        """analyze.py on the store, with the block log and the outage evidence (A6)."""
+        return analyze.resolve_slots(sched or self.sched, os.path.join(self.store.root, "captures"), self.scores,
+                                     self.log, self.evidence, a6_fixtures.listing(self.log))
 
     def test_the_resolver_reads_the_produced_schedule_unchanged(self):
         # One hard calibration control run (not the one never started) is wrong code.
@@ -605,7 +695,9 @@ class Stage1EndToEndTests(unittest.TestCase):
                         and r["group"] == original["group"])
             self.assertEqual((slot["resolving_attempt"], slot["disposition"]), (twin["run_id"], "scored"))
         finished = next(a for a in rec["attempts"] if a["run_id"] == self.cut_runs[0]["run_id"])
-        self.assertEqual(finished["outcome_before_block_rule"]["class"], "counted")  # kept, never counted
+        # A6.7: the cited run ended on the provider error its evidence cites; kept, never counted.
+        before = finished["outcome_before_block_rule"]
+        self.assertEqual((before["class"], before["cause"]), ("infrastructure", "provider_error"))
         self.assertTrue(all(x["counted"] for x in slots))
         stop = rec["summary"]["hard_control_stop_rule"]
         self.assertEqual((stop["slots"], stop["successes"], stop["not_counted"], stop["decided"]), (8, 7, 0, True))
@@ -617,7 +709,7 @@ class Stage1EndToEndTests(unittest.TestCase):
 
         # analyze.py reads the same schedule: the replaced slots resolve from their replacements, the set-aside
         # originals never count, calibration slots need no treatment twin, and the counted runs are the resolver's.
-        rows, problems = analyze.resolve_slots(self.sched, os.path.join(self.store.root, "captures"), self.scores)
+        rows, problems = self.analyze()
         self.assertEqual((len(rows), problems), (28, []))
         self.assertEqual(sorted(r["run_id"] for r in rows),
                          sorted(x["resolving_attempt"] for x in slots if x["counted"]))
@@ -642,7 +734,7 @@ class Stage1EndToEndTests(unittest.TestCase):
 
     def assert_analyze_agrees(self, rec):
         """analyze.py's counted slots and calibration feedback equal the resolver's counted slots and stop rule."""
-        rows, problems = analyze.resolve_slots(self.sched, os.path.join(self.store.root, "captures"), self.scores)
+        rows, problems = self.analyze()
         self.assertEqual(sorted(r["run_id"] for r in rows),
                          sorted(x["resolving_attempt"] for x in rec["slots"] if x["counted"]))
         self.assertEqual(len(rows) + len(problems), len(rec["slots"]))
@@ -673,43 +765,40 @@ class Stage1EndToEndTests(unittest.TestCase):
             "launcher stopped": {"valid": False, "invalid_reasons": ["launcher stopped at step 'run'"]},
             "other run-level": {"valid": False, "invalid_reasons": ["provider error: HTTP 529 overloaded"]},
         }
-        expected_cause = {"provider error": "provider_error", "launcher stopped": "launcher_stopped",
-                          "other run-level": "run_invalid"}
         for name, status in cases.items():
             for block in (blocks[done], repl):
                 with self.subTest(case=name, block=block[0]["block"]):
                     for r in self.sched["runs"]:  # reset every recorded run
-                        if r["run_id"] not in [x["run_id"] for x in self.cut_runs[1:] + self.lost_runs]:
+                        if r["run_id"] not in [x["run_id"] for x in self.cut_runs + self.lost_runs]:
                             self.store.native(r, fraction=0.5 if r is wrong else 1.0)
                     treatment = next(r for r in block if r["group"] == "treatment")
-                    control = next(r for r in block if r["group"] == "control")
                     self.store.native(treatment, status=status)
-                    rec = self.record()
-                    self.assertEqual(rec["blocks"][block[0]["block"]], "infrastructure_invalid")
-                    slot = next(x for x in rec["slots"] if x["resolving_attempt"] == control["run_id"])
-                    self.assertEqual((slot["counted"], slot["cause"]),
-                                     (False, "block_invalidated:" + expected_cause[name]))
-                    rows, problems, stop = self.assert_analyze_agrees(rec)
-                    self.assertEqual((stop["successes"], stop["not_counted"], stop["decided"]), (6, 1, False))
-                    item = next(p for p in problems if p.get("run_id") == control["run_id"])
-                    self.assertEqual((item["status"], item["problem"]), (
-                        "invalid", f"block attempt invalidated: {expected_cause[name]} of {treatment['run_id']}"))
+                    # A6.9 (B3b): the block runner cancels a block at a run that failed on infrastructure, so a
+                    # log that completes the block is refused wherever the captures are read: analyze.py, and the
+                    # Stage 1 record from the runner decisions stage1_inputs.py recomputes for every store (the
+                    # review of ad9883c). The block rule itself (D4) is tested on block events in
+                    # test_stage1_record.py; under the closing rule no Stage 1 log reaches it this way.
+                    decisions = si.build([(self.store.results(), self.store.root)], self.scores)[
+                        treatment["run_id"]]["runner_options"]["decisions"]
+                    self.assertNotIn(a6_fixtures.runner_decision(), decisions)  # the runner stops there
+                    with self.assertRaisesRegex(s1.ContractError, CLOSING_REFUSED):
+                        self.record()
+                    with self.assertRaisesRegex(analyze.AnalysisError, CLOSING_REFUSED):
+                        self.analyze()
         treatment = next(r for r in blocks[done] if r["group"] == "treatment")
         control = next(r for r in blocks[done] if r["group"] == "control")
 
         def reset():
             for r in self.sched["runs"]:
-                if r["run_id"] not in [x["run_id"] for x in self.cut_runs[1:] + self.lost_runs]:
+                if r["run_id"] not in [x["run_id"] for x in self.cut_runs + self.lost_runs]:
                     self.store.native(r, fraction=0.5 if r is wrong else 1.0)
         # A run of a completed block without run-status.json is `no_record` there: its sibling is set aside too.
         reset()
         os.remove(os.path.join(self.store.cap(treatment), "run-status.json"))
-        rec = self.record()
-        self.assertEqual(next(x for x in rec["slots"] if x["resolving_attempt"] == control["run_id"])["cause"],
-                         "block_invalidated:no_record")
-        rows, problems, stop = self.assert_analyze_agrees(rec)
-        self.assertEqual(next(p for p in problems if p.get("run_id") == control["run_id"])["problem"],
-                         f"block attempt invalidated: no_record of {treatment['run_id']}")
+        with self.assertRaisesRegex(s1.ContractError, CLOSING_REFUSED):  # A6.9 (B3b), as above
+            self.record()
+        with self.assertRaisesRegex(analyze.AnalysisError, CLOSING_REFUSED):
+            self.analyze()
         # A scope violation is the agent's outcome, never infrastructure: alone (a valid run under the mode) or with
         # another reason (unattributed there), the block stands in both and its control run counts.
         scope = "immutable files changed or missing"
@@ -731,7 +820,9 @@ class Stage1EndToEndTests(unittest.TestCase):
         events = dict(self.events, **{self.cut: {"state": "completed"}})
         # The cut block's second run has no record, so mark the block completed with both runs recorded.
         self.store.native(self.cut_runs[1])
-        with self.assertRaisesRegex(s1.ContractError, "no rerun for wrong code"):
+        # A6.7: the block events are the log's, and the log never replaces a completed block (no rerun for wrong
+        # code), so the claim is refused as soon as it differs from the log.
+        with self.assertRaisesRegex(s1.ContractError, "not the block log's"):
             self.record(events)
 
     def test_analyze_refuses_a_malformed_stage1_schedule(self):
@@ -750,10 +841,32 @@ class Stage1EndToEndTests(unittest.TestCase):
         events = os.path.join(self.tmp, "blocks.json")
         base.write(events, self.events)
         out = os.path.join(self.tmp, "record.json")
+        # A6.11 (F3): a Stage 1 record is built from its stores; an attempts file is refused.
         proc = subprocess.run([sys.executable, "-I", s1.__file__, "--schedule", self.store.schedule_path,
-                               "--attempts", attempts, "--blocks", events, "--out", out],
-                              capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+                               "--attempts", attempts, "--blocks", events, "--out", out], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("never from an attempts file", proc.stderr)
+        cmd = [sys.executable, "-I", s1.__file__, "--schedule", self.store.schedule_path, "--dispatch",
+               self.store.results(), self.store.root, "--scores", self.scores, "--blocks", events, "--out", out]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 2)  # A6.7: a Stage 1 schedule is resolved with its block log
+        self.assertIn("--block-log", proc.stderr)
+        deps = os.path.join(self.tmp, "deployments.json")  # A6.9 (B5): the archived deployment listing
+        base.write(deps, a6_fixtures.listing(self.log))
+        cmd += ["--block-log", os.path.join(self.tmp, "block-log.jsonl"), "--deployments", deps]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 2)  # A6: the replacements need their outage evidence
+        evidence = os.path.join(self.tmp, "evidence.json")
+        base.write(evidence, self.evidence)
+        proc = subprocess.run(cmd + ["--outage-evidence", evidence], capture_output=True, text=True)
+        # A6.9 (G2): the command line never reaches the test-only attestation hook, so in part A no replacement is
+        # eligible there: the attestation is unverified until part B verifies it.
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("attestation is unverified", proc.stderr)
+        self.assertFalse(os.path.exists(out))
+        # The same command, in this process (the fixtures' hook accepts their synthetic attestation).
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(s1.main(cmd[3:] + ["--outage-evidence", evidence]), 0)
         with open(out, encoding="utf-8") as h:
             self.assertEqual(len(json.load(h)["slots"]), 28)
 

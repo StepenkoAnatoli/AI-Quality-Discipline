@@ -2,6 +2,7 @@
 
 Synthetic records only: no model, no network, no private task material. Each case is one situation the contract
 must resolve the same way before and after Stage 1 runs."""
+import copy
 import json
 import os
 import subprocess
@@ -12,7 +13,13 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import stage1_record as s1  # noqa: E402
 
+import a6_fixtures  # noqa: E402
+import schedule  # noqa: E402  (on sys.path through stage1_record)
+import stage1_dispatch  # noqa: E402
+import test_stage1_schedule as ts  # noqa: E402  (its fixtures; its tests are not re-run from here)
+
 SCOPE = s1.SCOPE_REASON
+PROVIDER = "session ended with a provider/API error (x)"
 
 
 def run(run_id, block, group, task="H4", tier="hard", kind="paired", rep=1, replaces=None):
@@ -70,7 +77,7 @@ REVIEW = {"reviewer": "owner", "reviewed_utc": "2026-12-01T10:00:00Z", "conclusi
 
 
 class Stage1RecordTests(unittest.TestCase):
-    def resolve(self, runs, attempts, blocks, stamp=True):
+    def resolve(self, runs, attempts, blocks, stamp=True, evidence=None):
         # results_record.py writes run_id, task and group into each entry; stamp them as it would.
         if stamp:
             by_id = {r["run_id"]: r for r in runs}
@@ -80,10 +87,52 @@ class Stage1RecordTests(unittest.TestCase):
                     for k in ("run_id", "task", "group"):
                         res.setdefault(k, by_id[run_id][k])
                 stamp_v2(entry)
-        return s1.resolve({"runs": runs}, attempts, blocks)
+        return s1.resolve({"runs": runs}, attempts, blocks, outage_evidence_by_block=evidence)
 
     def slot(self, result, name):
         return next(x for x in result["slots"] if x["slot"] == name)
+
+    def replaced_stage(self, fail=None, cited_record=None, evidence=True, source="cli"):
+        """A6.7: a real Stage 1 schedule whose first paired block B was cancelled by an external outage and
+        replaced: its final block log (the replacement block B-R cancelled by `fail`, if given), the outage evidence
+        bound to B's attempt, and every run recorded clean but B's: its control run ended on the provider error the
+        evidence cites (or `cited_record`), its treatment run never started. Returns (resolve, B, the log's block
+        events)."""
+        sched = ts.stage1()
+        blocks = ts.blocks_of(sched)
+        # A6.9 (B3b): the first paired block whose first run is its control run, which the outage ended (the
+        # runner closes the block there, so its treatment run never started).
+        b = next(x for x, ms in blocks.items() if ms[0]["kind"] == "paired" and ms[0]["group"] == "control")
+        schedule.add_block_replacement(sched, b, "verified outage")
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp))
+        log = schedule.parse_block_log(ts.outage_log(os.path.join(tmp, "log.jsonl"), sched, b, replaced=(b,),
+                                                     fail={b + "-R": fail} if fail else None))
+        cited = next(r["run_id"] for r in blocks[b] if r["group"] == "control")
+        lost = next(r["run_id"] for r in blocks[b] if r["group"] == "treatment")
+        ev = {b: a6_fixtures.for_attempt(log, b, run_id=cited)} if evidence else None
+        if evidence and source == "github":  # a GitHub outage that cut the run it names
+            att = schedule.block_attempt(log, b)
+            ev = {b: a6_fixtures.github_evidence(b, run_id=cited, window=(att["start_utc"], att["end_utc"]),
+                                                 error_at=att["start_utc"])}
+
+        def resolve(attempts=None, events=None, evidence=ev, block_log=log, capture=True):
+            entries = {r["run_id"]: ok(True) for r in sched["runs"] if r["run_id"] != lost}
+            entries[cited] = cited_record if cited_record is not None else invalid(PROVIDER)
+            entries.update(attempts or {})
+            by_id = {r["run_id"]: r for r in sched["runs"]}
+            for run_id, entry in entries.items():
+                for k in ("run_id", "task", "group"):
+                    entry["results"].setdefault(k, by_id[run_id][k])
+                stamp_v2(entry)
+            if capture:  # A6.9: a capture that agrees with the record's claim
+                a6_fixtures.with_capture_facts(entries, ev)
+            if block_log is not None:  # A6.9 (B3b): and runner decisions that agree with the log's closings
+                a6_fixtures.with_runner_decisions(entries, block_log, sched)
+            return s1.resolve(sched, entries, log_events if events is None else events,
+                              outage_evidence_by_block=evidence, block_log=block_log, deployments=None if block_log is None else a6_fixtures.listing(block_log))
+        log_events = stage1_dispatch.block_events(log, sched, ev, a6_fixtures.listing(log)) if evidence else None
+        return resolve, b, log_events
 
     def test_a_completed_block_is_scored(self):
         r = self.resolve(pair("b1"), {"b1-c": ok(False), "b1-t": ok(True, invoked=True, loaded=True, before=True)},
@@ -104,7 +153,7 @@ class Stage1RecordTests(unittest.TestCase):
         self.assertEqual(c["outcome_before_block_rule"]["fully_correct"], True)
         self.assertEqual(c["cause"], "usage_limit")
         self.assertEqual(r["blocks"]["b1"], "infrastructure_invalid")
-        self.assertEqual(r["summary"]["infrastructure_invalid_rate"], 1.0)
+        self.assertEqual(r["summary"]["invalid_attempt_burden"], 1.0)
 
     def test_one_infrastructure_failure_invalidates_the_whole_block(self):
         r = self.resolve(pair("b1"), {"b1-c": ok(True), "b1-t": invalid("session ended with a provider/API error (x)")},
@@ -114,29 +163,48 @@ class Stage1RecordTests(unittest.TestCase):
         self.assertFalse(self.slot(r, "b1:control")["counted"])
 
     def test_replacement_block_supplies_the_slots_and_the_original_is_kept(self):
-        runs = pair("b1") + pair("b1r", replaces="b1")
-        r = self.resolve(runs, {"b1-c": ok(True), "b1r-c": ok(False), "b1r-t": ok(True)},
-                         {"b1": {"state": "cancelled", "cause": "rate_limit"}, "b1r": done()})
-        c = self.slot(r, "b1:control")
-        self.assertEqual((c["attempts"], c["replaced"], c["counted"]), (["b1-c", "b1r-c"], True, True))
-        self.assertIs(c["fully_correct"], False)
-        self.assertEqual(len(r["slots"]), 2)
+        resolve, b, events = self.replaced_stage()
+        rc = b + "-R"
+        # A6: a replacement counts only after an external outage whose evidence verifies; never without it, never
+        # without the block log it is bound to (A6.7), never with block events that are not the log's.
+        with self.assertRaisesRegex(s1.ContractError, "evidence missing"):  # A6.9 (B3a)
+            resolve(evidence={})
+        with self.assertRaisesRegex(s1.ContractError, "resolved with its final block log"):  # A6.9: any Stage 1
+            resolve(block_log=None)
+        with self.assertRaisesRegex(s1.ContractError, "not the block log's"):
+            resolve(events=dict(events, **{b: {"state": "cancelled", "cause": "rate_limit"}}))
+        r = resolve()
+        c = self.slot(r, f"{b}:control")
+        self.assertEqual((c["replaced"], c["counted"], len(c["attempts"])), (True, True, 2))
+        self.assertEqual(r["blocks"][b], "infrastructure_invalid")
+        self.assertEqual(r["blocks"][rc], "resolved")
+        self.assertEqual(len(r["slots"]), 28)
         s = r["summary"]
-        self.assertEqual((s["attempts_started_or_cancelled"], s["infrastructure_invalid_attempts"]), (4, 2))
-        self.assertTrue(s["infrastructure_limit_exceeded"])
+        self.assertEqual((s["attempts_started_or_cancelled"], s["infrastructure_invalid_attempts"]), (30, 2))
 
     def test_a_failed_replacement_leaves_the_slot_in_the_bounds(self):
-        runs = pair("b1") + pair("b1r", replaces="b1")
-        r = self.resolve(runs, {}, {"b1": {"state": "cancelled", "cause": "service_outage"},
-                                    "b1r": {"state": "cancelled", "cause": "usage_limit"}})
-        self.assertEqual(self.slot(r, "b1:control")["disposition"], "infrastructure")
-        self.assertEqual(self.slot(r, "b1:control")["cause"], "usage_limit")
+        resolve, b, _ = self.replaced_stage(fail="usage_limit")
+        r = resolve()
+        self.assertEqual(self.slot(r, f"{b}:control")["disposition"], "infrastructure")
+        self.assertEqual(self.slot(r, f"{b}:control")["cause"], "usage_limit")
 
     def test_wrong_code_is_never_replaced(self):
         runs = pair("b1") + pair("b1r", replaces="b1")
-        with self.assertRaisesRegex(s1.ContractError, "no rerun for wrong code"):
+        # A6.7: a replacement is read only with the block log, which never replaces a completed block.
+        with self.assertRaisesRegex(s1.ContractError, "needs the block log"):
             self.resolve(runs, {"b1-c": ok(False), "b1-t": ok(False), "b1r-c": ok(True), "b1r-t": ok(True)},
                          {"b1": done(), "b1r": done()})
+        sched = ts.stage1()
+        b = next(iter(ts.blocks_of(sched)))
+        schedule.add_block_replacement(sched, b, "wrong code")
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp))
+        path = os.path.join(tmp, "l")
+        stage1_dispatch.append_log(path, "opened", note=f"seed={sched['seed']}", utc="2026-12-01T10:00:00Z")
+        for step in (("started", b, None, None), ("completed", b, None, None)):
+            stage1_dispatch.append_log(path, *step, utc="2026-12-01T10:01:00Z")
+        with self.assertRaisesRegex(stage1_dispatch.DispatchError, "only a block closed by an external_outage"):
+            stage1_dispatch.append_log(path, "replaced", b, None, "wrong code", utc="2026-12-01T10:02:00Z")
 
     def test_one_replacement_per_block(self):
         runs = pair("b1") + pair("b1r", replaces="b1") + pair("b1s", replaces="b1")
@@ -200,7 +268,7 @@ class Stage1RecordTests(unittest.TestCase):
         self.assertEqual(self.slot(r, "b2:control")["disposition"], "not_run")
         s = r["summary"]
         self.assertEqual((s["attempts_started_or_cancelled"], s["not_run_after_stop"]), (2, 2))
-        self.assertEqual(s["infrastructure_invalid_rate"], 0.0)
+        self.assertEqual(s["invalid_attempt_burden"], 0.0)  # A6.8: a block STOP kept from starting is outside
 
     def test_a_missing_record_in_a_completed_block_is_infrastructure(self):
         r = self.resolve(pair("b1"), {"b1-c": ok(True)}, {"b1": done()})
@@ -305,15 +373,15 @@ class Stage1RecordTests(unittest.TestCase):
         self.assertEqual(self.slot(r, "b1:treatment")["cause"], "arm_mismatch")
 
     def test_process_measures_describe_the_attempt_that_counts(self):
-        runs = pair("b1") + pair("b1r", replaces="b1")
-        r = self.resolve(runs, {"b1-c": ok(True), "b1-t": ok(True, timed_out=True, invoked=True, loaded=True,
-                                                             before=True),
-                                "b1r-c": ok(True), "b1r-t": ok(True)},
-                         {"b1": {"state": "cancelled", "cause": "usage_limit"}, "b1r": done()})
+        resolve, b, _ = self.replaced_stage()
+        treatment = next(r for r in ts.blocks_of(ts.stage1())[b] if r["group"] == "treatment")
+        r = resolve({treatment["run_id"]: ok(True, timed_out=True, invoked=True, loaded=True, before=True)})
         arm = r["summary"]["per_arm"]["treatment"]
-        self.assertEqual((arm["invocation_denominator"], arm["invoked"], arm["loaded"]), (1, 0, 0))
-        self.assertEqual((arm["token_records_complete"], arm["token_records_missing"]), (1, 0))
-        self.assertEqual(arm["attempts"], 2)
+        # 12 counted treatment slots; the replaced slot's process measures are its replacement's, never the
+        # cancelled original's (which invoked and loaded the skill and timed out).
+        self.assertEqual((arm["invocation_denominator"], arm["invoked"], arm["loaded"]), (12, 0, 0))
+        self.assertEqual((arm["token_records_complete"], arm["token_records_missing"]), (12, 0))
+        self.assertEqual(arm["attempts"], 13)
 
     def test_scope_and_timeout_counts_come_from_the_run_not_its_cause(self):
         r = self.resolve(pair("b1") + pair("b2", rep=2),
@@ -325,15 +393,25 @@ class Stage1RecordTests(unittest.TestCase):
         self.assertEqual(arm["treatment"]["timeouts"], 1)
         self.assertIs(self.slot(r, "b1:control")["scope_violation"], True)
 
-    def test_a_block_cut_by_stop_is_kept_out_of_the_rate_and_may_be_replaced(self):
-        runs = pair("b1") + pair("b1r", replaces="b1")
-        r = self.resolve(runs, {"b1-c": ok(True), "b1r-c": ok(False), "b1r-t": ok(True)},
-                         {"b1": {"state": "cancelled", "cause": "stop"}, "b1r": done()})
+    def test_a_block_cut_by_stop_counts_in_the_burden_and_is_never_replaced(self):
+        # Corrected by A6: a block cut by STOP is never replaceable, whatever evidence is offered (A6.7: the log
+        # refuses its `replaced` entry, and the resolver reads a replacement only with that log).
+        sched = ts.stage1()
+        b = next(iter(ts.blocks_of(sched)))
+        path = os.path.join(tempfile.mkdtemp(), "log.jsonl")
+        self.addCleanup(lambda: __import__("shutil").rmtree(os.path.dirname(path)))
+        stage1_dispatch.append_log(path, "opened", note=f"seed={sched['seed']}", utc="2026-12-01T10:00:00Z")
+        for step in (("started", b, None, None), ("stop", None, "operator", None), ("stopped", b, "stop", None)):
+            stage1_dispatch.append_log(path, *step, utc="2026-12-01T10:01:00Z")
+        with self.assertRaisesRegex(stage1_dispatch.DispatchError, "only a block closed by an external_outage"):
+            stage1_dispatch.append_log(path, "replaced", b, None, "x", utc="2026-12-01T10:02:00Z")
+        r = self.resolve(pair("b1"), {"b1-c": ok(True)}, {"b1": {"state": "cancelled", "cause": "stop"}})
         self.assertEqual(r["blocks"]["b1"], "stopped")
         s = r["summary"]
-        self.assertEqual((s["cut_by_stop"], s["attempts_started_or_cancelled"], s["infrastructure_invalid_rate"]),
-                         (2, 2, 0.0))
-        self.assertEqual(self.slot(r, "b1:control")["attempts"], ["b1-c", "b1r-c"])
+        # A6.8 ("Count all, by class"): both runs count in the burden; with no STOP cause given, as unknown.
+        self.assertEqual((s["cut_by_stop"], s["attempts_started_or_cancelled"], s["invalid_attempt_burden"]),
+                         (2, 0, 1.0))
+        self.assertEqual(s["infrastructure_invalid_by_class"], {"unknown": {"control": 1, "treatment": 1}})
 
     def test_a_block_marked_not_started_cannot_hide_recorded_runs(self):
         with self.assertRaisesRegex(s1.ContractError, "not started"):
@@ -341,9 +419,9 @@ class Stage1RecordTests(unittest.TestCase):
 
     def test_a_block_that_never_started_for_infrastructure_counts_in_the_rate(self):
         r = self.resolve(pair("b1") + pair("b2", rep=2), {"b1-c": ok(True), "b1-t": ok(True)},
-                         {"b1": done(), "b2": {"state": "not_started", "cause": "service_outage"}})
+                         {"b1": done(), "b2": {"state": "not_started", "cause": "external_outage"}})
         self.assertEqual(r["blocks"]["b2"], "infrastructure_invalid")
-        self.assertEqual(r["summary"]["infrastructure_invalid_rate"], 0.5)
+        self.assertEqual(r["summary"]["invalid_attempt_burden"], 0.5)
 
     def test_malformed_scores_and_reasons_are_never_counted(self):
         bad = ok(True)
@@ -516,16 +594,18 @@ class AmendmentA1Tests(unittest.TestCase):
         self.assertEqual((r["blocks"]["b1"], r["stop_required"]), ("infrastructure_invalid", True))
         self.assertEqual(self.attempt(r, "b1-c")["outcome_before_block_rule"]["cause"], "sandbox_failure")
         r = self.resolve(pair("b1"), {"b1-c": self.sandbox()}, {"b1": {"state": "cancelled", "cause": "stop"}})
-        self.assertEqual((r["blocks"]["b1"], r["stop_required"]), ("infrastructure_invalid", True))
-        self.assertEqual(self.slot(r, "b1:treatment")["cause"], "block_invalidated:sandbox_failure")
-        self.assertEqual(r["summary"]["cut_by_stop"], 0)
+        # A6.9 (G6): the STOP-cut block keeps its STOP's class; the sandbox failure is a separate diagnostic.
+        self.assertEqual((r["blocks"]["b1"], r["stop_required"]), ("stopped", True))
+        self.assertEqual(self.slot(r, "b1:treatment")["cause"], "stop")
+        self.assertEqual((r["summary"]["cut_by_stop"], r["summary"]["sandbox_failures"]), (2, 1))
 
     def test_a_stop_cut_block_names_the_sandbox_failure_whichever_arm_had_it(self):
         # Review finding 3: the cause must not depend on which run sorts first.
         r = self.resolve(pair("b1"), {"b1-t": self.sandbox()}, {"b1": {"state": "cancelled", "cause": "stop"}})
-        self.assertEqual((r["blocks"]["b1"], r["stop_required"]), ("infrastructure_invalid", True))
+        # A6.9 (G6): a STOP-cut block is classed by its STOP whichever arm had the sandbox failure.
+        self.assertEqual((r["blocks"]["b1"], r["stop_required"]), ("stopped", True))
         for arm in ("control", "treatment"):
-            self.assertEqual(self.slot(r, f"b1:{arm}")["cause"], "block_invalidated:sandbox_failure")
+            self.assertEqual(self.slot(r, f"b1:{arm}")["cause"], "stop")
 
     # --- H1: unexpected files per attempt and per arm
     def test_unexpected_files_are_carried_and_reported_per_arm(self):
@@ -728,10 +808,11 @@ class AmendmentA2Tests(unittest.TestCase):
         import run_status
         self.assertEqual((s1.SCOPE_OUTCOME_MODE, s1.SCOPE_REASON), (run_status.SCOPE_OUTCOME_MODE,
                                                                      run_status.SCOPE_REASON))
-        # H2 made the contract v3; amendment A3 (H3) made it v4. The record's schema is unchanged.
-        self.assertEqual(s1.CONTRACT, "STAGE1-RECORD.md v4")
+        # H2 made the contract v3; amendment A3 (H3) made it v4; A6 made it v5; A6.9 (G8) made it v6, since A6.8
+        # removed and renamed summary fields; A6.12 made it v7 (attempts_source). The record's schema is unchanged.
+        self.assertEqual(s1.CONTRACT, "STAGE1-RECORD.md v7")
         r = self.resolve(pair("b1"), {"b1-c": ok(True), "b1-t": ok(True)}, {"b1": done()})
-        self.assertEqual((r["contract"], r["schema"]), ("STAGE1-RECORD.md v4", "aqd-phase-3.3-stage1-record-v2"))
+        self.assertEqual((r["contract"], r["schema"]), ("STAGE1-RECORD.md v7", "aqd-phase-3.3-stage1-record-v2"))
 
     def test_h2_a_valid_scope_violation_under_the_mode_is_scored_never_strictly_correct(self):
         scoped = ok(True, scope=True)

@@ -102,7 +102,8 @@ feedback counts every control run of a calibration task. A replacement block's
 run resolves the slot of the original run with the same task, group, repetition
 and kind; the original block attempt is listed as set_aside and never counts,
 even a run that finished (STAGE1-RECORD.md section 3, rules 1 and 3). Whether a
-replacement was allowed is the Stage 1 resolver's check (the block log). Each
+replacement was allowed is checked here too, from the block log and the outage
+evidence, with the one eligibility check every reader shares (A6.9). Each
 Stage 1 slot also carries its kind. Every other schedule is read as before.
 Block rule (STAGE1-RECORD.md section 3, rule 1; section 9, A3.6): when one run of
 the block attempt that resolves a slot failed on infrastructure, as far as
@@ -112,6 +113,23 @@ it), every other run of that block attempt is set aside too, status "invalid",
 even a valid one. The resolver's other infrastructure causes (a sandbox failure
 from the placeholders, an arm mismatch, a block-level cancellation in the block
 log) are not in run-status.json and are not applied here.
+Block log (H4, STAGE1-RECORD.md section 11, A5): with a block log (--block-log,
+or block-log.jsonl next to the schedule when the flag is not given), a Stage 1
+block attempt the log shows cancelled or cut by STOP has every run set aside,
+status "invalid", problem "block attempt cancelled: <cause> (block log)", even
+runs that finished and are valid, as the resolver does from the same log. A
+recorded run in a block the log shows not started is refused (exit 3), as the
+resolver refuses it. A6.9 (B3b): each closed block's closing entry must be the
+block runner's decision recomputed from its runs' captures (the Phase 3.3
+stage1_dispatch.closing_problem; refused otherwise, exit 3). A6.9 (B4): a Stage 1 schedule without its block log is
+refused (exit 3), as stage1_record.py refuses it; other schedules need none.
+Replacement policy (A6, STAGE1-RECORD.md section 12): a Stage 1 schedule with a
+replacement block is read only with the block log and the outage evidence
+(--outage-evidence), and every replacement must be eligible
+(schedule.final_block_states: an external outage whose evidence verifies).
+A6.9 (B5): a Stage 1 schedule also needs the archived deployment listing
+(--deployments): every aqd-stage1-* deployment belongs to a block the log shows
+started or not_started (schedule.check_deployments).
 """
 import argparse
 import itertools
@@ -123,6 +141,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import difficulty  # noqa: E402
+import outage_evidence as outage_evidence_py  # noqa: E402
 import run_status  # noqa: E402
 import schedule as schedule_py  # noqa: E402
 
@@ -150,6 +169,29 @@ def _load(path):
         raise AnalysisError(f"{path}: unreadable or malformed JSON ({exc})")
     if not isinstance(data, dict):
         raise AnalysisError(f"{path}: expected a JSON object")
+    return data
+
+
+def _load_evidence(path):
+    """The outage evidence ({block: record}) through its one reader (outage_evidence.load; A6.9, B6): a repeated
+    key, an over-long integer or nesting too deep is refused, never read the last-wins way."""
+    try:
+        data = outage_evidence_py.load_by_block(path)  # A6.11: the {block: record} file, as every reader reads it
+    except (OSError, ValueError) as exc:
+        raise AnalysisError(f"{path}: unreadable outage evidence ({exc})")
+    if not isinstance(data, dict):
+        raise AnalysisError(f"{path}: expected a JSON object")
+    return data
+
+
+def _load_list(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError) as exc:
+        raise AnalysisError(f"{path}: unreadable or malformed JSON ({exc})")
+    if not isinstance(data, list):
+        raise AnalysisError(f"{path}: expected a JSON list")
     return data
 
 
@@ -283,9 +325,11 @@ def check_run_records(records):
         where = f"{run['run_id']}: run-record.json"
         if run.get("task") in ("SMOKE", "PROBE-CC"):
             raise AnalysisError(f"{where} task {run.get('task')} is a harness check and never evidence")
-        for key in ("run_id", "task", "group", "model"):
-            if record.get(key) != run.get(key):
-                raise AnalysisError(f"{where} {key} {record.get(key)!r} differs from the schedule's {run.get(key)!r}")
+        # A6.11 (breaker 5, F7): the one run-record check the Stage 1 record applies too (identity, type-strict; the
+        # timeout below, for a native record).
+        problem = run_status.scheduled_run_record_problem(run, record, timeout=False)
+        if problem:
+            raise AnalysisError(f"{run['run_id']}: {problem}")
         skill = record.get("skill") or {}
         if (run["group"] == "treatment") != (skill.get("installed") is True and bool(skill.get("sha256"))):
             raise AnalysisError(f"{where} skill fields do not match the {run['group']} condition")
@@ -306,9 +350,9 @@ def check_run_records(records):
             keys[("all runs", "")] = keys[("all runs", "")] + ("claude_cli_sha256", "max_turns")
             if not isinstance(record.get("claude_cli_sha256"), str):
                 raise AnalysisError(f"{where} lacks claude_cli_sha256")
-            if record.get("timeout_seconds") != 2700:
-                raise AnalysisError(f"{where} timeout {record.get('timeout_seconds')!r} s is not the pre-registered "
-                                    "2700 s (dry-run records are never evidence)")
+            problem = run_status.scheduled_run_record_problem(run, record)  # A6.11 (F7): exactly the integer 2700
+            if problem:
+                raise AnalysisError(f"{run['run_id']}: {problem}")
         if run["group"] == "treatment":
             values = shared.setdefault(("treatment skill", ""), {})
             if values.setdefault("sha256", skill["sha256"]) != skill["sha256"]:
@@ -353,6 +397,17 @@ def _stage1_twins(schedule):
     return twins
 
 
+def _stage1_has_record(path):
+    """A6.11 (breaker 5, F5): whether a Stage 1 run has a record, as results_record.py reads its run-status.json (the
+    resolver's `no_record`, after_run's `missing_record`): a file that cannot be read as a JSON object (a runner killed
+    while writing it) is no record, never an analysis error, so analyze.py, merge and the resolver agree on it."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return isinstance(json.load(handle), dict)
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
 def _read_status(path, run_id):
     """run-status.json, checked as resolve_slots checks it, with its (mode, scope_violation)."""
     status = _load(path)
@@ -367,24 +422,18 @@ def _read_status(path, run_id):
 def stage1_infrastructure_cause(status):
     """The cause stage1_record.run_cause classes as infrastructure, as far as run-status.json shows it, or None.
 
-    None (no run-status.json) is `no_record`. An invalid run is infrastructure unless the scope reason is among its
-    reasons (an agent failure, or unattributed with other reasons, there): `provider_error`, `launcher_stopped` or
-    `run_invalid`. A valid run is not, here: the resolver's other infrastructure causes (`sandbox_failure` from the
+    None (no run-status.json) is `no_record`. An invalid run with a provider error or a launcher stop is
+    `provider_error` or `launcher_stopped`, the scope reason beside it or not (A6.9); otherwise it is infrastructure
+    (`run_invalid`) unless the scope reason is among its reasons (an agent failure, or unattributed with other
+    reasons, there). A valid run is not, here: the resolver's other infrastructure causes (`sandbox_failure` from the
     placeholders, `arm_mismatch` from the results record) and the block log's are not in run-status.json."""
-    if status is None:
-        return "no_record"
-    if status.get("valid") is not False:
+    if status is not None and status.get("valid") is not False:
         return None
-    reasons = status.get("invalid_reasons")
-    if not isinstance(reasons, list) or not all(isinstance(x, str) for x in reasons):
-        return None  # record_malformed there: unattributed, never infrastructure
-    if run_status.SCOPE_REASON in reasons:
-        return None
-    if any(PROVIDER_MARK in x for x in reasons):
-        return "provider_error"
-    if any(LAUNCHER_MARK in x for x in reasons):
-        return "launcher_stopped"
-    return "run_invalid"
+    # A6.9: the cited-run eligibility check's own function (outage_evidence.recorded_cause), so the block rule here
+    # and the claim's recorded_cause never class one record two ways. A malformed reason list is record_malformed
+    # there: unattributed, never infrastructure.
+    cause = outage_evidence_py.recorded_cause(status)
+    return None if cause in ("malformed", "not_infrastructure") else cause
 
 
 def _stage1_block_infrastructure(schedule, captures):
@@ -396,15 +445,73 @@ def _stage1_block_infrastructure(schedule, captures):
         if run["block"] in out:
             continue
         path = os.path.join(captures, run["run_id"], "run-status.json")
-        status = _read_status(path, run["run_id"])[0] if os.path.exists(path) else None
+        status = _read_status(path, run["run_id"])[0] if _stage1_has_record(path) else None
         cause = stage1_infrastructure_cause(status)
         if cause is not None:
             out[run["block"]] = (cause, run["run_id"])
     return out
 
 
-def resolve_slots(schedule, captures, scores_dir):
-    """Return (rows, problems): rows are the valid slots; problems every other slot, with its status."""
+def _stage1_log_cancelled(schedule, captures, block_log, outage_evidence=None, deployments=None):
+    """{block: cause} for each Stage 1 block attempt the block log (schedule.parse_block_log) shows cancelled, or
+    cut by STOP (cause "stop"). The states are schedule.final_block_states, which the resolver's block events also
+    come from, so a log the resolver cannot read (replacements other than the schedule's, a block still open, a block
+    never closed without a STOP) is refused here too (the review of 835fc62, 3). A recorded run of a block the log
+    shows not started (or STOP kept from starting) is refused."""
+    try:
+        states = schedule_py.final_block_states(block_log, schedule, outage_evidence, deployments)
+    except schedule_py.BlockLogError as exc:
+        raise AnalysisError(f"block log: {exc}")
+    # A6.9 (B3b): each closed block's closing entry is the block runner's decision recomputed from its runs' captures,
+    # with the runner's own function (stage1_dispatch.closing_problem, Phase 3.3), read only for a Stage 1 schedule.
+    closing = _stage1_closing_check()
+    # A6.11 (breaker 5, F2): with the STOP file of the store whose captures these are (STORE/sealed/STOP; merge writes
+    # one when a per-block store held one), which the runner's decision reads.
+    stop_file = os.path.exists(os.path.join(os.path.dirname(os.path.abspath(captures)), "sealed", "STOP"))
+    for block, (state, _) in states.items():
+        problem = closing(block_log, schedule, block, lambda run_id: os.path.join(captures, run_id), stop_file)
+        if problem:
+            raise AnalysisError(f"block log: {problem}")
+    for block in schedule_py.verdict_blocks(block_log):
+        # A6.9 (B1, G4): the verdicts above were recomputed by the one eligibility check, from each record's claim
+        # about its cited run; here, where the capture is, the claim must equal the run's own record, its
+        # transcript (as the block runner classes it), their digests and its session times.
+        record = (outage_evidence or {}).get(block)
+        cited = schedule_py.cited_run_of(record, block, schedule)
+        if cited is not None:
+            problem = outage_evidence_py.claim_problem(record, outage_evidence_py.capture_facts(
+                os.path.join(captures, cited)))
+            if problem:
+                raise AnalysisError(f"block {block}: {problem}")
+    out = {}
+    for block, (state, cause) in states.items():
+        if state == "not_started":
+            for run in schedule["runs"]:
+                if run["block"] == block and _stage1_has_record(os.path.join(captures, run["run_id"],
+                                                                             "run-status.json")):
+                    raise AnalysisError(f"{run['run_id']} has a run-status.json in block {block}, which the block log "
+                                        "shows not started")
+        elif state in ("cancelled", "stopped"):
+            out[block] = cause
+    return out
+
+
+def _stage1_closing_check():
+    """stage1_dispatch.closing_problem, from the Phase 3.3 tools next to this harness (a Stage 1 schedule only). A
+    checkout without them cannot check a Stage 1 log's closings, so the analysis is refused (fail closed)."""
+    live = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "phase-3.3", "live"))
+    if live not in sys.path:
+        sys.path.insert(0, live)
+    try:
+        import stage1_dispatch
+    except ImportError:
+        raise AnalysisError("the Stage 1 block runner's decision cannot be recomputed (phase-3.3/live is missing)")
+    return stage1_dispatch.closing_problem
+
+
+def resolve_slots(schedule, captures, scores_dir, block_log=None, outage_evidence=None, deployments=None):
+    """Return (rows, problems): rows are the valid slots; problems every other slot, with its status. block_log is a
+    parsed block log (schedule.parse_block_log) or None (H4; None changes nothing)."""
     runs = schedule.get("runs") or []
     if not runs:
         raise AnalysisError("the schedule has no runs")
@@ -415,6 +522,14 @@ def resolve_slots(schedule, captures, scores_dir):
     twins = _stage1_twins(schedule) if stage1 else {}
     _check_no_strays(runs, captures, scores_dir)
     block_infra = _stage1_block_infrastructure(schedule, captures) if stage1 else {}
+    if stage1 and block_log is None:
+        # A6.9 (B4): a Stage 1 schedule is analysed with its final block log, as stage1_record.py resolves it (A6.7):
+        # without the log a block it cancelled (a usage limit, say) would count as valid slots, and a replacement's
+        # eligibility could not be verified. A missing file never changes the analysis; it refuses it.
+        raise AnalysisError("a Stage 1 schedule is analysed with its final block log (--block-log, or block-log.jsonl "
+                            "next to the schedule; A6.9): without it a cancelled block would count")
+    log_cancelled = _stage1_log_cancelled(schedule, captures, block_log, outage_evidence, deployments) \
+        if block_log is not None else {}
     slots = {}
     for run in sorted(runs, key=lambda r: r["order"]):
         slots.setdefault(twins.get(run["run_id"], run.get("replaces_slot", run["run_id"])), []).append(run)
@@ -428,8 +543,9 @@ def resolve_slots(schedule, captures, scores_dir):
                 raise AnalysisError(f"rerun {run['run_id']} does not match its slot's model/task/group")
         if stage1:
             # H3 (STAGE1-RECORD.md section 3, rules 1 and 3): a replaced block's original attempt is set aside, even
-            # a run that finished, and the replacement resolves the slot. Whether the replacement was allowed (the
-            # original block infrastructure-invalid or stopped) is the Stage 1 resolver's check, from the block log.
+            # a run that finished, and the replacement resolves the slot. Whether the replacement was allowed (A6: a
+            # block an external outage closed, whose evidence is eligible; never one cut by STOP) was checked above,
+            # by _stage1_log_cancelled, with the one eligibility check every reader shares (A6.9).
             label["kind"] = first["kind"]
             if any("replaces_block" in r for r in attempts):
                 label["set_aside"] = [r["run_id"] for r in attempts if "replaces_block" not in r]
@@ -437,9 +553,16 @@ def resolve_slots(schedule, captures, scores_dir):
         valid_attempts, invalid_attempts = [], []
         for run in attempts:
             status_path = os.path.join(captures, run["run_id"], "run-status.json")
-            if not os.path.exists(status_path):
-                continue
+            if not os.path.exists(status_path) or (stage1 and not _stage1_has_record(status_path)):
+                continue  # A6.11 (F5): a Stage 1 record that cannot be read is no record, as the resolver reads it
             status, (mode, scope) = _read_status(status_path, run["run_id"])
+            record_path = os.path.join(captures, run["run_id"], "run-record.json")
+            if stage1 and os.path.lexists(record_path):
+                # A6.11 (breaker 5, F7): every recorded Stage 1 run's run-record.json, valid or not, as the Stage 1
+                # record checks it (stage1_inputs.py), with the one shared check.
+                problem = run_status.scheduled_run_record_problem(run, _load(record_path))
+                if problem:
+                    raise AnalysisError(f"{run['run_id']}: {problem}")
             modes.setdefault(mode, run["run_id"])
             if len(modes) > 1:
                 raise AnalysisError(f"{run['run_id']}: run-status.json validity modes {sorted(map(str, modes))} are "
@@ -461,6 +584,12 @@ def resolve_slots(schedule, captures, scores_dir):
             continue
         run, status = valid_attempts[0]
         where = run["run_id"]
+        if run["block"] in log_cancelled:
+            # H4 (STAGE1-RECORD.md section 11, A5): the block log shows this block attempt cancelled or cut by STOP,
+            # so every run of it is set aside, even a valid one, as the resolver does (section 3, rule 1).
+            problems.append(dict(label, run_id=run["run_id"], status="invalid",
+                                 problem=f"block attempt cancelled: {log_cancelled[run['block']]} (block log)"))
+            continue
         if run["block"] in block_infra:
             # H3 (the independent review of 7dfde08, finding 1): another run of this block attempt failed on
             # infrastructure, so this valid run is set aside with it (STAGE1-RECORD.md section 3, rule 1).
@@ -705,13 +834,28 @@ def main(argv=None):
     p.add_argument("--allow-incomplete", action="store_true")
     p.add_argument("--difficulty-plan", help="frozen difficulty plan (difficulty.py); adds report['difficulty']")
     p.add_argument("--calibration-feedback", help="also write control-only calibration feedback for task authors")
+    p.add_argument("--block-log", help="the Stage 1 block log (H4); default: block-log.jsonl next to --schedule, "
+                                       "if it exists")
+    p.add_argument("--outage-evidence", help="outage evidence records keyed by replaced block (A6)")
+    p.add_argument("--deployments", help="the archived deployment listing, every page (A6.9): required for a Stage 1 "
+                                         "schedule")
     args = p.parse_args(argv)
     if args.calibration_feedback and not args.difficulty_plan:
         print("analyze.py: ERROR: --calibration-feedback needs --difficulty-plan")
         return 3
     try:
         loaded = difficulty.load_plan(args.difficulty_plan) if args.difficulty_plan else None
-        rows, problems = resolve_slots(_load(args.schedule), args.captures, args.scores)
+        try:
+            block_log = schedule_py.load_block_log(args.block_log) if args.block_log \
+                else schedule_py.block_log_for(args.schedule)
+            if args.block_log and block_log is None:
+                raise AnalysisError("--block-log names no file")
+        except (OSError, schedule_py.BlockLogError) as exc:
+            raise AnalysisError(f"block log: {exc}")
+        evidence = _load_evidence(args.outage_evidence) if args.outage_evidence else None
+        deployments = _load_list(args.deployments) if args.deployments else None
+        rows, problems = resolve_slots(_load(args.schedule), args.captures, args.scores, block_log, evidence,
+                                       deployments)
         report = analyse(rows, problems)
         feedback = None
         if loaded is not None:
