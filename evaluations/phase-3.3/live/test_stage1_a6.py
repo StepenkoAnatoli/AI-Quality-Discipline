@@ -167,7 +167,7 @@ class EvidenceTests(Base):
             "another block": (fx.evidence(self.order[1]), att),
             "an extra key": (dict(good, note="x"), att),
             "another kind": (dict(good, kind="aqd-phase-3.3-stage1-record"), att),
-            "another schema": (dict(good, schema_version=1), att),  # A6.9: schema 2 carries the cited-run claim
+            "another schema": (dict(good, schema_version=2), att),  # A6.10: schema 3 (the claim's terminal error)
             "a boolean schema": (dict(good, schema_version=True), att),
             "not a record": ([], att),
             "no attempt": (good, None),

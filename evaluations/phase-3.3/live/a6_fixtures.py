@@ -168,7 +168,7 @@ def evidence(block, run_id="r-0123456789", error_type="overloaded_error", http_s
     claim(window), null when run_id is null)."""
     page = "https://status.anthropic.com" if provider == "anthropic" else "https://www.githubstatus.com"
     raw = raw if raw is not None else raw_incident(incident_id, component, page, started, resolved)
-    return {"kind": "aqd-phase-3.3-outage-evidence", "schema_version": 2, "block": block, "run_id": run_id,
+    return {"kind": "aqd-phase-3.3-outage-evidence", "schema_version": 3, "block": block, "run_id": run_id,
             "run_error": {"source": source, "error_type": error_type, "http_status": http_status,
                           "request_id": "req_synthetic_1", "utc": error_at},
             "incident": {"provider": provider, "incident_id": incident_id, "component": component,

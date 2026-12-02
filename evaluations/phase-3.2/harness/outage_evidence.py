@@ -10,7 +10,7 @@ record kept with the dispatch evidence; it is never supplied by the operator, an
 The block log (schedule.parse_block_log) gives the block attempt the evidence must be bound to (schedule.block_attempt):
 how the block closed, its cause, and its interval. A6.7 (the independent review of 977bf6e, finding 2).
 
-The record (kind "aqd-phase-3.3-outage-evidence", schema_version 2 since A6.9), every key required, nothing else:
+The record (kind "aqd-phase-3.3-outage-evidence", schema_version 3 since A6.10; 2 in A6.9), every key required, nothing else:
     block       the original block attempt (B01..B16)
     run_id      the run whose error is cited (r-<10 hex>); null only for a block that never started (a GitHub outage
                 kept its dispatch from reaching a run)
@@ -33,7 +33,8 @@ The record (kind "aqd-phase-3.3-outage-evidence", schema_version 2 since A6.9), 
     cited_run   (schema 2, A6.9, B1) null when run_id is null; otherwise the claim about the cited run, exactly what
                 capture_facts gives for its capture: {run_status_sha256, transcript_sha256 (the SHA-256 of its
                 run-status.json and driver/transcript.ndjson, or null), recorded_cause, session_end,
-                session_started_utc, session_ended_utc}. The gate cannot see the capture, so it decides from the
+                session_started_utc, session_ended_utc, and (schema 3, A6.10) terminal_error: the session's actual
+                terminal error, terminal_error()}. The gate cannot see the capture, so it decides from the
                 claim; merge, analyze.py and the resolver (through stage1_inputs.py) compare the claim with the
                 capture and refuse the stage on any difference (claim_problem)
 
@@ -50,7 +51,9 @@ Eligible only if ALL hold (deterministic; the same record always gives the same 
       (recorded_cause provider_error), a transcript that ended on an outage-type error (session_end
       external_outage), both files' digests, and the error inside the run's own session times (written on the
       runner, never the log's); this is exactly when the block runner
-      cancels with external_outage (stage1_dispatch.after_run);
+      cancels with external_outage (stage1_dispatch.after_run); A6.10 (GPT round 4, 1.5): and the run's error is
+      the session's actual terminal error (its type, HTTP status, request ID and time), which the capture must
+      establish (type, status and time), never only a time inside the session;
     * the error is an outage-type error of its source: an API error or overload (HTTP 500, 502, 503, 504, 529) from
       the CLI, or an Actions service failure from GitHub; never a rate limit (429), never a generic or unknown error;
     * the provider matches the source (cli -> anthropic, github -> github), and the raw JSON's incident has the
@@ -70,7 +73,9 @@ Eligible only if ALL hold (deterministic; the same record always gives the same 
     * every field has its type (a boolean, a float or a list is never an integer or a string), and the raw JSON has
       no duplicate key. A6.9 (B6): one reader, loads(), reads every evidence file and every raw incident JSON; it
       refuses a repeated key, an integer of more than MAX_INT_DIGITS digits, NaN or Infinity, and nesting too deep,
-      as EvidenceUnreadable (the command's exit 2), never as a parser error or a traceback.
+      as EvidenceUnreadable (the command's exit 2), never as a parser error or a traceback. A6.10 (GPT round 4,
+      1.1): verify reads the raw incident first (check_readable), and every reader refuses an unreadable one: it is
+      never a reason a block is not eligible, so corrupting the evidence never makes a verdict not_eligible.
 
 NOT VERIFIED against the live status pages: the component names, the status hosts, the per-incident API path and
 the incident JSON shape (Atlassian Statuspage v2: {"incident": {"id", "started_at", "resolved_at", "components":
@@ -89,7 +94,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cc_adapter  # noqa: E402  (the transcript reader the harness shares)
 
 KIND = "aqd-phase-3.3-outage-evidence"
-SCHEMA_VERSION = 2  # A6.9: the cited run's claim (cited_run)
+SCHEMA_VERSION = 3  # A6.9: the cited run's claim (cited_run); A6.10: the claim's terminal_error (1.5)
 KEYS = ("kind", "schema_version", "block", "run_id", "run_error", "incident", "window", "cited_run", "dispatch",
         "provenance")
 # A6.9 (G2, owner decision of 2026-12-01, "Signed fetch + public re-check (Recommended)"): how the incident JSON was
