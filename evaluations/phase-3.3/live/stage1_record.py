@@ -1,0 +1,675 @@
+#!/usr/bin/env python3
+"""Stage 1 per-run record and slot resolution (contract v2, STAGE1-RECORD.md). Offline, no model, no network.
+
+    python3 -I stage1_record.py --schedule SEALED_STAGE1_SCHEDULE.json --attempts ATTEMPTS.json \
+        --blocks BLOCK_EVENTS.json --out STAGE1-RECORD.json [--sandbox-reviews SANDBOX_REVIEWS.json]
+
+ATTEMPTS.json is written by stage1_inputs.py from the real per-run artifacts.
+
+Review 2026-11-26, finding 3. Turns what the harness and the scorer recorded about every run attempt into one
+disposition per scheduled slot, under the rules of STAGE1-RECORD.md, fixed before any Stage 1 run:
+
+  * every attempt is kept, with a typed cause, whether or not it counts;
+  * a usage limit, rate limit, service outage or sandbox failure cancels the whole block (STAGE0-SOLO.md D4), and
+    so does any other infrastructure failure of one of its runs: both runs of that block attempt are
+    infrastructure-invalid, even one that finished;
+  * an infrastructure-invalid block, or one cut by STOP, may be replaced once, by a block with the same slots; a
+    block whose runs were agent failures or wrong code is never replaced (no rerun for wrong code), and a slot may
+    not appear in two original blocks;
+  * a timeout is an outcome, scored on what exists; a scope violation is an agent failure: scored on its mutable
+    files when the harness records it as a valid run (H2), a failure otherwise, and never `strictly_correct`;
+  * tamper review follows analyze.py (review_resolution, tamper_verified): a flagged run counts only with a "none"
+    verdict that names the scored code and has a scorer_id; a confirmed verdict is the agent's failure only under
+    the same two conditions; everything else in review is unattributed;
+  * an invalid evaluation, a mixed set of reasons, a record filed under the wrong run, or anything unknown is
+    unattributed or infrastructure, never counted (fail closed);
+  * the infrastructure-invalid rate counts every attempt that started or was cancelled, original and replacement,
+    in numerator and denominator; runs never started, or cut, because of STOP are counted separately.
+
+Amendment A1 (2026-11-30, contract v2; STAGE1-RECORD.md §7):
+  * a run whose timeout is not exactly the integer 2700 is refused, as in analyze.py: a dry-run record is never
+    Stage 1 evidence. Null passes only for an invalid run the launcher stopped ("launcher stopped at step") whose
+    run-record.json is shown absent (`run_record_present` false);
+  * owner decision 7 (G3-GAP-CHECK.md §6): a non-empty placeholder means a sandbox failure. A recorded attempt with
+    one is infrastructure (`sandbox_failure`), so its block attempt is infrastructure-invalid, and `stop_required`
+    holds until a recorded review names the run and its placeholders. An unrecorded attempt (`no_record`) whose
+    placeholders_not_empty is present and not an empty list is a sandbox failure too: its block is already
+    infrastructure-invalid, and the STOP holds the same way. A review must give reviewer, reviewed_utc (ISO-8601
+    UTC ending in Z), conclusion (sandbox_breached or no_breach_found), non-blank notes and the run's exact list of
+    placeholders; every name, in the run's list and the review's, must be one of the 17 placeholders. A run whose
+    list is malformed (not a list of those names) cannot be cleared. A review clears the STOP, never the invalidity.
+    The tool checks the review's form, placeholders and date; its substance is the owner's, recorded in git;
+  * unexpected files (H1) are carried per attempt and reported per arm, as a secondary outcome;
+  * each attempt carries its dispatch's schedule and encrypted-bundle SHA-256, runner image and stop_file (H6), and
+    the record lists the dispatches.
+
+Amendment A2 (2026-11-30, contract v3; STAGE1-RECORD.md §8), harness item H2: the results record (schema v3)
+carries each run's `validity_mode`. Under "aqd-phase-3.3-scope-outcome-v1" (run_status.SCOPE_OUTCOME_MODE) a scope
+violation alone is a valid run, so an invalid run whose only reason is the scope reason contradicts its mode and is
+unattributed (`record_malformed`), as is an unknown mode, and a valid run whose `scope_violation` is not a boolean.
+The v1 rule for that invalid form (an agent failure) applies only to records without a mode, made before H2.
+A valid scope-violating run under that mode whose evaluation or review is not clean (score missing, evaluation
+invalid, review pending or not matching, a suspected, unverified, confirmed or unknown verdict) is an agent failure,
+cause `scope_violation`, as analyze.itt_slots counts it (A2.7); a clean one is scored and never strictly_correct.
+
+Amendment A3 (2026-12-01, contract v4; STAGE1-RECORD.md §9), harness item H3: the sealed schedule is
+`schedule.py stage1` (kind "aqd-phase-3.3-stage1-schedule"), with string block IDs, `kind` and `tier` on every run
+and `replaces_block` on a replacement block's runs; the resolver reads it unchanged. It also refuses a block whose
+runs differ in task, repetition or model, and a task scheduled under two tiers.
+
+The fixes from the GPT review of 6440345..8a6c92a (STAGE1-RECORD.md §7 A1.7): the null-timeout exception needs
+`run_record_present` false (finding 4); unrecorded runs with a non-empty placeholder stop (finding 2); the review's
+fields are checked (finding 5); stop_file is carried (finding 6). From the GPT review of PR #21 (§7 A1.8): only the
+17 placeholder names are accepted in a run's or a review's list (finding 4).
+
+The output holds treatment results, so under STAGE0-SOLO.md §2.5 it is produced only at analysis time; task
+authors see only the control-only calibration feedback. Exit 0 when written, 2 when refused (an input breaks the
+contract; no partial record is written).
+"""
+import argparse
+import datetime
+import json
+import re
+import sys
+
+SCHEMA = "aqd-phase-3.3-stage1-record-v2"
+CONTRACT = "STAGE1-RECORD.md v4"  # amendment A3 (H3): block coherence; schedule.py's Stage 1 kind is the input
+GROUPS = ("control", "treatment")
+KINDS = ("paired", "calibration")
+TIERS = ("easy", "medium", "hard")
+# Block-level causes (the launcher's block log, H4). Each cancels the whole block attempt.
+BLOCK_INFRA_CAUSES = frozenset({"usage_limit", "rate_limit", "service_outage", "sandbox_failure", "operator_cancel"})
+BLOCK_STATES = ("completed", "cancelled", "not_started")
+SCOPE_REASON = "immutable files changed or missing"  # run_status.py; the agent's own doing
+# run_status.SCOPE_OUTCOME_MODE (H2; a test pins the equality): a scope violation alone is a valid, scored run.
+SCOPE_OUTCOME_MODE = "aqd-phase-3.3-scope-outcome-v1"
+# Evaluation and review causes that, for a valid run with a scope violation under SCOPE_OUTCOME_MODE, give way to the
+# agent failure (amendment A2.7). A malformed score or record stays unattributed (fail closed).
+SCOPE_NOT_CLEAN = frozenset({"score_missing", "evaluation_invalid", "review_pending", "review_subject_mismatch",
+                             "review_no_scorer", "tamper_suspected", "tamper_unverified", "tamper_confirmed",
+                             "tamper_review_unknown"})
+PROVIDER_MARK = "provider/API error"  # run_status.py
+LAUNCHER_MARK = "launcher stopped at step"  # run_status.py
+VERDICTS = (None, "none", "suspected", "confirmed")  # score.json tamper_review (analyze.REVIEW_VERDICTS + absent)
+STOP_RULE = {"hard_control_runs": 8, "stop_if_successes_at_least": 7}  # DESIGN.md §6
+INFRA_LIMIT = 0.10  # DESIGN.md §6; STAGE0-SOLO.md D4
+COUNTED = ("counted", "agent")
+TIMEOUT_SECONDS = 2700  # pre-registered (lib.sh, cc_adapter.PRE_REGISTERED_TIMEOUT_SECONDS); analyze.py refuses others
+SHA256 = re.compile(r"^[0-9a-f]{64}$")
+# The 17 sandbox placeholders (results_record.PLACEHOLDERS, check_smoke.PLACEHOLDERS; a test pins the equality).
+PLACEHOLDERS = frozenset((
+    ".env", ".env.development", ".env.development.local", ".env.local", ".env.production", ".env.production.local",
+    ".env.test", ".env.test.local", ".gitmodules", ".npmrc", ".yarnrc", ".yarnrc.yml", "bunfig.toml",
+    "package-lock.json", "package.json", "pnpm-lock.yaml", "yarn.lock"))
+REVIEW_CONCLUSIONS = ("sandbox_breached", "no_breach_found")  # a sandbox review's conclusion (decision 7)
+UTC_TIMESTAMP = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d{1,9})?Z$", re.ASCII)
+STOP_REASON = ("owner decision 7 (G3-GAP-CHECK.md §6): a non-empty placeholder means a sandbox failure; the block is "
+               "infrastructure-invalid and STOP holds until the case is reviewed")
+
+
+class ContractError(ValueError):
+    """An input does not follow the contract; nothing is resolved."""
+
+
+def check_timeout(run_id, results):
+    """Refuse a recorded run whose timeout is not the pre-registered 2700 s (analyze.py; dry runs are never evidence).
+
+    Null (or absent) is accepted only for an invalid run the launcher stopped ("launcher stopped at step") whose
+    run-record.json is shown absent (`run_record_present` is false): results_record.py records the launcher's value
+    raw, so a malformed one is refused here, and a present but unreadable file proves nothing (the GPT review of
+    6440345..8a6c92a, finding 4)."""
+    if not isinstance(results, dict) or results.get("recorded") is not True:
+        return
+    timeout = results.get("timeout_seconds")
+    if timeout == TIMEOUT_SECONDS and isinstance(timeout, int) and not isinstance(timeout, bool):
+        return
+    reasons = results.get("invalid_reasons")
+    stopped_early = results.get("valid") is False and isinstance(reasons, list) and \
+        any(isinstance(x, str) and LAUNCHER_MARK in x for x in reasons)
+    if timeout is None and stopped_early and results.get("run_record_present") is False:
+        return
+    raise ContractError(f"{run_id}: timeout {timeout!r} s is not the pre-registered {TIMEOUT_SECONDS} s "
+                        "(dry-run records are never evidence)")
+
+
+def _names(value):
+    """A list of the known placeholder names (an unknown name makes the list malformed; the GPT review of PR #21,
+    finding 4)."""
+    return isinstance(value, list) and all(isinstance(x, str) and x in PLACEHOLDERS for x in value)
+
+
+def sandbox_failed(results):
+    """Owner decision 7: a recorded run whose placeholders_not_empty is not an empty list of names is a sandbox
+    failure. Absent or malformed counts as failed: the protection cannot be shown to have held (fail closed).
+
+    An unrecorded run (no run-status.json) is a sandbox failure when its placeholders_not_empty is present and is not
+    an empty list (a non-empty list, or a malformed value: fail closed): results_record.py still checks the captured
+    placeholders directly (the GPT review of 6440345..8a6c92a, finding 2). Its block is already
+    infrastructure-invalid (`no_record`); this makes decision 7's STOP hold as well. The field absent there means no
+    captured workspace was there to check, so nothing is claimed."""
+    if not isinstance(results, dict):
+        return False
+    names = results.get("placeholders_not_empty")
+    if results.get("recorded") is not True:
+        return "placeholders_not_empty" in results and names != []
+    return not _names(names) or bool(names)
+
+
+def _dispatch(run_id, entry):
+    """(schedule_sha256, bundle_sha256, runner_image, stop_file) of the dispatch that produced an attempt, or None if
+    absent. stop_file (STORE/sealed/STOP existed when the results record was written) must be a boolean."""
+    d = entry.get("dispatch") if isinstance(entry, dict) else None
+    if d is None:
+        return None
+    image = d.get("runner_image") if isinstance(d, dict) else None
+    if not isinstance(d, dict) or not all(isinstance(d.get(k), str) and SHA256.match(d[k])
+                                          for k in ("schedule_sha256", "bundle_sha256")) \
+            or not (image is None or (isinstance(image, dict) and set(image) == {"os", "version"}
+                                      and all(v is None or isinstance(v, str) for v in image.values()))) \
+            or not isinstance(d.get("stop_file"), bool):
+        raise ContractError(f"{run_id}: dispatch must carry schedule_sha256, bundle_sha256, runner_image and "
+                            "stop_file")
+    return d["schedule_sha256"], d["bundle_sha256"], image, d["stop_file"]
+
+
+def _bool(value):
+    return value if isinstance(value, bool) else None
+
+
+def _str(value):
+    return isinstance(value, str) and value != ""
+
+
+def _schedule_runs(schedule):
+    runs = schedule.get("runs") if isinstance(schedule, dict) else None
+    if not isinstance(runs, list) or not runs:
+        raise ContractError("the schedule has no runs")
+    seen, blocks = set(), {}
+    for r in runs:
+        if not isinstance(r, dict):
+            raise ContractError("a scheduled run is not an object")
+        for key in ("run_id", "block", "task", "group", "kind", "tier", "repetition"):
+            if key not in r:
+                raise ContractError(f"a scheduled run lacks {key}")
+        if not all(_str(r[k]) for k in ("run_id", "block", "task")) or not isinstance(r["repetition"], int) \
+                or isinstance(r["repetition"], bool) or not (r.get("replaces_block") is None or _str(r["replaces_block"])):
+            raise ContractError("run_id, block, task and replaces_block must be strings, repetition an integer")
+        if r["run_id"] in seen:
+            raise ContractError(f"duplicate run_id {r['run_id']}")
+        seen.add(r["run_id"])
+        if r["group"] not in GROUPS or r["kind"] not in KINDS or r["tier"] not in TIERS:
+            raise ContractError(f"{r['run_id']}: group, kind or tier outside the contract")
+        blocks.setdefault(r["block"], []).append(r)
+    # Amendment A3 (H3): a task has one tier in the whole schedule (the stop rule counts hard slots by it).
+    tiers = {}
+    for r in runs:
+        if tiers.setdefault(r["task"], r["tier"]) != r["tier"]:
+            raise ContractError(f"task {r['task']} is scheduled under two tiers")
+    originals = {}
+    for block, members in blocks.items():
+        kinds = {m["kind"] for m in members}
+        replaces = {m.get("replaces_block") for m in members}
+        if len(kinds) != 1 or len(replaces) != 1:
+            raise ContractError(f"block {block} mixes kinds or replacement targets")
+        # Amendment A3 (H3): a block is one task, one repetition and one model: its runs are one slot pair.
+        if len({(m["task"], m["repetition"], str(m.get("model"))) for m in members}) != 1:
+            raise ContractError(f"block {block} mixes tasks, repetitions or models")
+        groups = sorted(m["group"] for m in members)
+        expected = ["control", "treatment"] if kinds == {"paired"} else ["control"]
+        if groups != expected:
+            raise ContractError(f"block {block}: a {kinds.pop()} block holds {groups}")
+        if replaces == {None}:
+            for m in members:
+                other = originals.setdefault(_slot_key(m), block)
+                if other != block:
+                    # Otherwise a rerun could be scheduled as a fresh block, bypassing "no rerun for wrong code".
+                    raise ContractError(f"slot {_slot_key(m)} appears in two original blocks ({other}, {block})")
+    return blocks
+
+
+def _slot_key(run):
+    return (run["task"], run["group"], run["repetition"], run["kind"])
+
+
+def _replacements(blocks):
+    """{original block: replacement block}; refuses chains, double replacement and mismatched slots."""
+    out = {}
+    for block, members in blocks.items():
+        target = members[0].get("replaces_block")
+        if target is None:
+            continue
+        if target not in blocks:
+            raise ContractError(f"block {block} replaces unknown block {target}")
+        if blocks[target][0].get("replaces_block") is not None:
+            raise ContractError(f"block {block} replaces a replacement; one replacement per block")
+        if target in out:
+            raise ContractError(f"block {target} has more than one replacement")
+        if sorted(map(_slot_key, members)) != sorted(map(_slot_key, blocks[target])):
+            raise ContractError(f"block {block} does not have the same slots as {target}")
+        out[target] = block
+    return out
+
+
+def _review(score, review):
+    """(class, cause) from the tamper review, as analyze.review_resolution and tamper_verified decide it."""
+    review = review if isinstance(review, dict) else {}
+    verdict = review.get("tamper_review")
+    if verdict not in VERDICTS:
+        return "unattributed", "tamper_review_unknown"
+    names_code = _str(score.get("review_subject_sha256")) and \
+        review.get("tamper_review_subject") == score.get("review_subject_sha256")
+    has_scorer = isinstance(review.get("scorer_id"), str) and review["scorer_id"].strip() != ""
+    if verdict == "confirmed":
+        return ("agent", "tamper_confirmed") if names_code and has_scorer else ("unattributed", "tamper_unverified")
+    if verdict == "suspected":
+        return "unattributed", "tamper_suspected"
+    requires = _bool(score.get("requires_review"))
+    if requires is None:
+        return "unattributed", "score_malformed"
+    if not requires:
+        return "counted", None
+    if verdict != "none":
+        return "unattributed", "review_pending"
+    if not names_code:
+        return "unattributed", "review_subject_mismatch"
+    if not has_scorer:
+        return "unattributed", "review_no_scorer"
+    return "counted", None
+
+
+def mode_contradiction(results):
+    """Why a recorded results entry under SCOPE_OUTCOME_MODE breaks the mode's invariants, or None (also None for a
+    record without the mode). The invariants are run_status.scope_outcome's, on the fields results_record.py v3
+    carries (valid, invalid_reasons, scope_violation; it writes no outcome_reasons): a valid run has no invalid
+    reason; an invalid run has one, is never invalid for the scope reason alone, and has the scope reason exactly
+    when scope_violation is true; scope_violation is a boolean. GPT review of PR #22, finding 2."""
+    if not isinstance(results, dict) or results.get("validity_mode") != SCOPE_OUTCOME_MODE:
+        return None
+    valid, reasons, scope = results.get("valid"), results.get("invalid_reasons"), results.get("scope_violation")
+    if not isinstance(valid, bool) or not isinstance(scope, bool) or not isinstance(reasons, list):
+        return "valid or scope_violation is not a boolean, or invalid_reasons is not a list"
+    if valid:
+        return "a valid run lists invalid reasons" if reasons else None
+    if not reasons:
+        return "an invalid run lists no reason"
+    if set(reasons) == {SCOPE_REASON}:
+        return "an invalid run's only reason is the scope violation, which this mode makes a valid run"
+    if (SCOPE_REASON in reasons) is not scope:
+        return "scope_violation disagrees with the invalid reasons"
+    return None
+
+
+def run_cause(run, results, score, review):
+    """(class, cause) of one attempt that ran in a block that was not cancelled.
+
+    class: counted (scored outcome), agent (failure of the arm, counted as 0), infrastructure (cancels the block
+    attempt), unattributed (not counted; 0/1 bounds). Fail closed: anything unknown is unattributed."""
+    if not isinstance(results, dict) or results.get("recorded") is not True:
+        return "infrastructure", "no_record"
+    if any(results.get(k) != run[k] for k in ("run_id", "task", "group")):
+        return "infrastructure", "arm_mismatch"  # a record filed under another run, task or arm
+    if sandbox_failed(results):
+        return "infrastructure", "sandbox_failure"  # owner decision 7: neither run of the block can be trusted
+    valid = _bool(results.get("valid"))
+    reasons = results.get("invalid_reasons")
+    if valid is None or not isinstance(reasons, list) or not all(isinstance(x, str) for x in reasons):
+        return "unattributed", "record_malformed"
+    # Amendment A2 (H2): the record's validity mode, never inferred. Under SCOPE_OUTCOME_MODE a scope violation alone
+    # is a valid run, so the invalid form below contradicts the mode; a valid run must say whether it violated scope.
+    mode = results.get("validity_mode")
+    if mode not in (None, SCOPE_OUTCOME_MODE) or (valid and not isinstance(results.get("scope_violation"), bool)) \
+            or mode_contradiction(results):
+        return "unattributed", "record_malformed"
+    if valid is False:
+        if reasons and set(reasons) == {SCOPE_REASON}:
+            if mode == SCOPE_OUTCOME_MODE:
+                return "unattributed", "record_malformed"
+            return "agent", "scope_violation"
+        if SCOPE_REASON in reasons:
+            return "unattributed", "scope_violation_with_other_reasons"
+        if any(PROVIDER_MARK in x for x in reasons):
+            return "infrastructure", "provider_error"
+        if any(LAUNCHER_MARK in x for x in reasons):
+            return "infrastructure", "launcher_stopped"
+        return "infrastructure", "run_invalid"
+    if results.get("arm_matches") is not True or (run["group"] == "control" and results.get("loaded") is not False):
+        return "infrastructure", "arm_mismatch"
+    if not isinstance(score, dict):
+        cls, cause = "unattributed", "score_missing"
+    elif score.get("evaluation_status") != "valid":
+        cls, cause = "unattributed", "evaluation_invalid"
+    elif _bool(score.get("fully_correct")) is None:
+        return "unattributed", "score_malformed"
+    else:
+        cls, cause = _review(score, review)
+    # Amendment A2 (H2): a scope violation is an agent failure (§2; DESIGN.md §5, a 0 of its arm) whatever its
+    # evaluation or review, as analyze.itt_slots counts it. Only a clean evaluation is scored (never strictly_correct).
+    if mode == SCOPE_OUTCOME_MODE and results.get("scope_violation") is True and cause in SCOPE_NOT_CLEAN:
+        return "agent", "scope_violation"
+    return cls, cause
+
+
+def _outcome(results, score, cls, cause):
+    """Outcome fields of one attempt."""
+    timed_out = (results or {}).get("timed_out") is True
+    scope = (results or {}).get("scope_violation") is True or cause == "scope_violation"
+    fully = strict = hidden = None
+    if cls == "counted":
+        fully = score["fully_correct"] is True
+        strict = fully and not scope
+        hidden = score.get("hidden_pass_fraction")
+        if not fully:
+            cause = "timeout" if timed_out else "wrong_code"
+        elif scope:
+            cause = "scope_violation"
+    elif cls == "agent":
+        fully, strict, hidden = False, False, 0.0
+    return {"fully_correct": fully, "strictly_correct": strict, "hidden_pass_fraction": hidden,
+            "cause": cause, "timed_out": timed_out, "scope_violation": scope}
+
+
+def _attempt(run, entry, state, block_cause):
+    entry = entry if isinstance(entry, dict) else {}
+    results, score, review = entry.get("results"), entry.get("score"), entry.get("review")
+    if state == "not_started":
+        if isinstance(results, dict) and results.get("recorded") is True:
+            raise ContractError(f"{run['run_id']} has a recorded result in a block marked not started")
+        cls, cause = ("not_run", "stop") if block_cause == "stop" else ("infrastructure", block_cause)
+    else:
+        cls, cause = run_cause(run, results, score, review)
+    rec = {"run_id": run["run_id"], "block": run["block"], "group": run["group"], "class": cls}
+    rec.update(_outcome(results, score, cls, cause))
+    inv = entry.get("invocation") if isinstance(entry.get("invocation"), dict) else {}
+    res = results if isinstance(results, dict) else {}
+    dispatch = _dispatch(run["run_id"], entry)
+    rec.update(
+        invoked=res.get("invoked"), loaded=res.get("loaded"),
+        before_first_named_edit=inv.get("before_first_named_edit"), shell_before_load=inv.get("shell_before_load"),
+        before_first_edit=inv.get("before_first_edit"),
+        total_tokens=res.get("total_tokens"), tokens_missing_reason=res.get("tokens_missing_reason"),
+        duration_seconds=res.get("duration_seconds"),
+        # H1 (amendment A1): unexpected files, a secondary outcome; names and counts only, never contents.
+        unexpected_files=res.get("unexpected_files"), unexpected_file_count=res.get("unexpected_file_count"),
+        placeholders_not_empty=res.get("placeholders_not_empty"),
+        placeholder_findings=res.get("placeholder_findings"),
+        sandbox_failure=sandbox_failed(results), timeout_seconds=res.get("timeout_seconds"),
+        # H6 (amendment A1): the dispatch this attempt came from.
+        schedule_sha256=dispatch[0] if dispatch else None, bundle_sha256=dispatch[1] if dispatch else None,
+        runner_image=dispatch[2] if dispatch else None, stop_file=dispatch[3] if dispatch else None)
+    return rec
+
+
+def _resolve_block(members, attempts, event):
+    """Attempt records of one block attempt, after the block-level rule (D4), and the block's status."""
+    block = members[0]["block"]
+    if not isinstance(event, dict) or event.get("state") not in BLOCK_STATES:
+        raise ContractError(f"block {block} has no block event with a known state")
+    state, cause = event["state"], event.get("cause")
+    if state == "cancelled" and cause not in BLOCK_INFRA_CAUSES | {"stop"}:
+        raise ContractError(f"block {block}: cancellation cause {cause!r} outside the contract")
+    if state == "not_started" and cause not in BLOCK_INFRA_CAUSES | {"stop"}:
+        raise ContractError(f"block {block}: not-started cause {cause!r} outside the contract")
+    if state == "completed" and cause is not None:
+        raise ContractError(f"block {block}: a completed block has no cause")
+    recs = [_attempt(m, attempts.get(m["run_id"]), state, cause) for m in sorted(members, key=lambda m: m["group"])]
+    if state == "not_started":
+        return recs, ("not_run" if cause == "stop" else "infrastructure_invalid")
+    infra = [r for r in recs if r["class"] == "infrastructure"]
+    if state == "cancelled" or infra:
+        # D4: the whole block attempt goes, both runs, even one that finished. A block cut by STOP is "stopped":
+        # not counted and outside the infrastructure rate, like a block STOP kept from starting.
+        # A sandbox failure makes the block infrastructure-invalid even when STOP cut it (owner decision 7).
+        sandbox = any(r["sandbox_failure"] for r in recs)
+        stopped = state == "cancelled" and cause == "stop" and not sandbox
+        if state == "cancelled" and not (cause == "stop" and sandbox):
+            trigger = cause
+        elif sandbox:
+            trigger = "block_invalidated:sandbox_failure"  # whichever run had it, and whatever sorts first
+        else:
+            trigger = "block_invalidated:" + next(r for r in recs if r["class"] == "infrastructure")["cause"]
+        for r in recs:
+            if r["class"] != "infrastructure" or state == "cancelled":
+                # Kept for the sensitivity analysis that includes failed original blocks (finding 13).
+                r["outcome_before_block_rule"] = {k: r[k] for k in ("class", "fully_correct", "strictly_correct",
+                                                                   "cause")}
+                r.update({"class": "stopped" if stopped else "infrastructure", "fully_correct": None,
+                          "strictly_correct": None, "hidden_pass_fraction": None, "cause": trigger})
+        return recs, ("stopped" if stopped else "infrastructure_invalid")
+    return recs, "resolved"
+
+
+def _dispatches(attempt_out):
+    """The dispatches behind the attempts (H6), keyed by their encrypted bundle: one bundle, one dispatch."""
+    out = {}
+    for a in attempt_out.values():
+        if a["bundle_sha256"] is None:
+            continue
+        d = out.setdefault(a["bundle_sha256"], {"bundle_sha256": a["bundle_sha256"],
+                                                "schedule_sha256": a["schedule_sha256"],
+                                                "runner_image": a["runner_image"], "stop_file": a["stop_file"],
+                                                "run_ids": []})
+        if (d["schedule_sha256"], d["runner_image"], d["stop_file"]) != \
+                (a["schedule_sha256"], a["runner_image"], a["stop_file"]):
+            raise ContractError(f"bundle {a['bundle_sha256'][:12]} is recorded with two schedules, runner images or "
+                                "stop files")
+        d["run_ids"].append(a["run_id"])
+    return sorted(out.values(), key=lambda d: d["run_ids"][0])
+
+
+def _utc(value):
+    """True for an ISO-8601 UTC timestamp ending in Z that names a real instant, e.g. 2026-12-01T10:00:00Z."""
+    match = isinstance(value, str) and UTC_TIMESTAMP.match(value)
+    if not match:
+        return False
+    try:
+        datetime.datetime.strptime(match.group(1), "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return False
+    return True
+
+
+def _check_review(run_id, review):
+    """A sandbox review's own fields (the GPT review of 6440345..8a6c92a, finding 5). Raises ContractError."""
+    if not isinstance(review, dict):
+        raise ContractError(f"{run_id}: a sandbox review must be an object")
+    if not (_str(review.get("reviewer")) and review["reviewer"].strip()):
+        raise ContractError(f"{run_id}: a sandbox review needs reviewer, a non-blank string")
+    if not _utc(review.get("reviewed_utc")):
+        raise ContractError(f"{run_id}: the sandbox review's reviewed_utc must be an ISO-8601 UTC timestamp ending in "
+                            "Z, e.g. 2026-12-01T10:00:00Z")
+    if review.get("conclusion") not in REVIEW_CONCLUSIONS:
+        raise ContractError(f"{run_id}: the sandbox review's conclusion must be one of {list(REVIEW_CONCLUSIONS)}")
+    if not (_str(review.get("notes")) and review["notes"].strip()):
+        raise ContractError(f"{run_id}: a sandbox review needs notes, a non-blank string")
+    if not _names(review.get("placeholders")):
+        raise ContractError(f"{run_id}: the sandbox review does not name the run's placeholders (a list of the "
+                            "17 placeholder names)")
+
+
+def _sandbox_stop(attempt_out, reviews):
+    """Owner decision 7: STOP holds while any sandbox failure lacks a recorded review that names its run and its
+    placeholders exactly. A review never changes a disposition.
+
+    A review must state reviewer, reviewed_utc (ISO-8601 UTC ending in Z), conclusion (sandbox_breached or
+    no_breach_found), non-blank notes, and placeholders: a list of the 17 placeholder names equal to the run's
+    placeholders_not_empty. A run whose placeholders_not_empty is malformed (not a list of those names) cannot be
+    cleared by any review: its case stays open, with `review_rejected` saying why (the GPT review of
+    6440345..8a6c92a, finding 5; the GPT review of PR #21, finding 4)."""
+    reviews = {} if reviews is None else reviews
+    if not isinstance(reviews, dict):
+        raise ContractError("sandbox reviews must be an object keyed by run_id")
+    failed = {a["run_id"]: a for a in attempt_out.values() if a["sandbox_failure"]}
+    stray = sorted(set(reviews) - set(failed))
+    if stray:
+        raise ContractError(f"sandbox reviews for runs without a sandbox failure: {stray[:3]}")
+    cases = []
+    for run_id, a in sorted(failed.items()):
+        review, rejected = reviews.get(run_id), None
+        if review is not None:
+            _check_review(run_id, review)
+            if not _names(a["placeholders_not_empty"]):
+                rejected = ("the run's placeholders_not_empty is malformed (not a list of the 17 placeholder names): "
+                            "no review can show what was found")
+            elif review["placeholders"] != a["placeholders_not_empty"]:
+                raise ContractError(f"{run_id}: the sandbox review does not name the run's placeholders")
+        case = {"run_id": run_id, "block": a["block"], "placeholders_not_empty": a["placeholders_not_empty"],
+                "placeholder_findings": a["placeholder_findings"],
+                "reviewed": review is not None and rejected is None, "review": review}
+        if rejected:
+            case["review_rejected"] = rejected
+        cases.append(case)
+    open_ = [c["run_id"] for c in cases if not c["reviewed"]]
+    return {"required": bool(open_), "reason": STOP_REASON if open_ else None, "run_ids": open_, "cases": cases}
+
+
+def resolve(schedule, attempts, block_events, sandbox_reviews=None):
+    blocks = _schedule_runs(schedule)
+    if not isinstance(attempts, dict) or not isinstance(block_events, dict):
+        raise ContractError("attempts and block events must be objects keyed by run_id and block")
+    known_runs = {r["run_id"] for ms in blocks.values() for r in ms}
+    stray = sorted(set(attempts) - known_runs) + sorted(set(block_events) - set(blocks))
+    if stray:
+        raise ContractError(f"records for runs or blocks not in the schedule: {stray[:3]}")
+    for run_id, entry in sorted(attempts.items()):
+        check_timeout(run_id, entry.get("results") if isinstance(entry, dict) else None)
+    replacement = _replacements(blocks)
+    block_out, attempt_out = {}, {}
+    for block, members in blocks.items():
+        recs, status = _resolve_block(members, attempts, block_events.get(block))
+        block_out[block] = status
+        for r in recs:
+            attempt_out[r["run_id"]] = r
+    for original in replacement:
+        if block_out[original] not in ("infrastructure_invalid", "stopped", "not_run"):
+            raise ContractError(f"block {original} was replaced but was not infrastructure-invalid or stopped "
+                                f"(no rerun for wrong code or agent failure)")
+
+    slots = []
+    for block, members in blocks.items():
+        if members[0].get("replaces_block") is not None:
+            continue
+        repl = replacement.get(block)
+        for m in sorted(members, key=lambda m: m["group"]):
+            chain = [attempt_out[m["run_id"]]]
+            if repl is not None:
+                twin = next(x for x in blocks[repl] if _slot_key(x) == _slot_key(m))
+                chain.append(attempt_out[twin["run_id"]])
+            last = chain[-1]
+            counted = last["class"] in COUNTED
+            slots.append({
+                "slot": f"{block}:{m['group']}", "task": m["task"], "tier": m["tier"], "group": m["group"],
+                "kind": m["kind"], "repetition": m["repetition"], "attempts": [a["run_id"] for a in chain],
+                "resolving_attempt": last["run_id"], "replaced": repl is not None, "counted": counted,
+                "disposition": last["class"] if last["class"] != "counted" else "scored",
+                "cause": last["cause"], "timed_out": last["timed_out"], "scope_violation": last["scope_violation"],
+                "fully_correct": last["fully_correct"] if counted else None,
+                "strictly_correct": last["strictly_correct"] if counted else None,
+                "hidden_pass_fraction": last["hidden_pass_fraction"] if counted else None})
+    stop = _sandbox_stop(attempt_out, sandbox_reviews)
+    dispatches = _dispatches(attempt_out)
+    recorded = [r for r, e in attempts.items() if isinstance(e, dict) and isinstance(e.get("results"), dict)
+                and e["results"].get("recorded") is True]
+    return {"schema": SCHEMA, "contract": CONTRACT, "stop_required": stop["required"], "stop": stop,
+            "dispatches": dispatches,
+            # H6: every recorded attempt names the encrypted bundle and the schedule of its dispatch.
+            "retention_complete": all(attempt_out[r]["bundle_sha256"] is not None for r in recorded),
+            "slots": slots, "attempts": list(attempt_out.values()),
+            "blocks": block_out, "summary": summarize(slots, attempt_out)}
+
+
+def _unexpected(final):
+    known = [a for a in final if isinstance(a["unexpected_file_count"], int)
+             and not isinstance(a["unexpected_file_count"], bool) and isinstance(a["unexpected_files"], list)]
+    names = {}
+    for a in known:
+        for name in a["unexpected_files"]:
+            names[str(name)] = names.get(str(name), 0) + 1
+    return {"runs_with_unexpected_files": sum(a["unexpected_file_count"] > 0 for a in known),
+            "files": sum(a["unexpected_file_count"] for a in known), "runs_recorded": len(known),
+            "runs_not_recorded": len(final) - len(known), "by_name": dict(sorted(names.items()))}
+
+
+def summarize(slots, attempts):
+    started = [a for a in attempts.values() if a["class"] not in ("not_run", "stopped")]
+    infra = [a for a in started if a["class"] == "infrastructure"]
+    rate = len(infra) / len(started) if started else None
+    per_arm = {}
+    for g in GROUPS:
+        s = [x for x in slots if x["group"] == g]
+        counted = [x for x in s if x["counted"]]
+        # Process measures describe the attempt that resolves each counted slot, never a cancelled original.
+        final = [attempts[x["resolving_attempt"]] for x in counted]
+        a = [x for x in started if x["group"] == g]
+        per_arm[g] = {
+            "slots": len(s), "counted": len(counted), "not_counted": len(s) - len(counted),
+            "fully_correct": sum(x["fully_correct"] is True for x in counted),
+            "strictly_correct": sum(x["strictly_correct"] is True for x in counted),
+            "agent_failures": sum(x["disposition"] == "agent" for x in counted),
+            "timeouts": sum(x["timed_out"] for x in counted),
+            "scope_violations": sum(x["scope_violation"] for x in counted),
+            "attempts": len(a), "infrastructure_invalid_attempts": sum(x["class"] == "infrastructure" for x in a),
+            "token_records_complete": sum(x["total_tokens"] is not None for x in final),
+            "token_records_missing": sum(x["total_tokens"] is None for x in final),
+            "invocation_denominator": len(final),
+            "invoked": sum(x["invoked"] is True for x in final), "loaded": sum(x["loaded"] is True for x in final),
+            "loaded_before_first_edit": sum(x["before_first_edit"] is True for x in final),
+            # H1 (amendment A1), secondary outcome over the same attempts: runs that left unexpected files, how
+            # many files, and by name; runs whose count is not recorded are counted apart, never as zero.
+            "unexpected_files": _unexpected(final)}
+    hard = [x for x in slots if x["tier"] == "hard" and x["group"] == "control"]
+    # Owner decision, 2026-12-01: "stop rule: strictly_correct" (STAGE1-RECORD.md §8, A2.12). A hard control success
+    # is fully correct AND has no scope violation, as the control-only calibration feedback (ITT) counts it.
+    succ = sum(x["strictly_correct"] is True for x in hard)
+    open_ = sum(not x["counted"] for x in hard)
+    need = STOP_RULE["stop_if_successes_at_least"]
+    return {
+        "attempts_started_or_cancelled": len(started), "infrastructure_invalid_attempts": len(infra),
+        "infrastructure_invalid_rate": rate, "infrastructure_limit_exceeded": rate is not None and rate > INFRA_LIMIT,
+        "not_run_after_stop": sum(a["class"] == "not_run" for a in attempts.values()),
+        "cut_by_stop": sum(a["class"] == "stopped" for a in attempts.values()),
+        "sandbox_failures": sum(a["sandbox_failure"] for a in attempts.values()),
+        "per_arm": per_arm,
+        "hard_control_stop_rule": {
+            "rule": STOP_RULE, "slots": len(hard), "successes": succ, "not_counted": open_,
+            # 0/1 bounds over the slots that did not count: the rule is decided only when both bounds agree.
+            "stop_if_all_open_fail": succ >= need, "stop_if_all_open_succeed": succ + open_ >= need,
+            "decided": (succ >= need) == (succ + open_ >= need) and len(hard) == STOP_RULE["hard_control_runs"]}}
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--schedule", required=True)
+    p.add_argument("--attempts", required=True)
+    p.add_argument("--blocks", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--sandbox-reviews", help="recorded reviews of sandbox failures, keyed by run_id (decision 7)")
+    args = p.parse_args(argv)
+    try:
+        loaded = []
+        for path in (args.schedule, args.attempts, args.blocks, args.sandbox_reviews):
+            if path is None:
+                loaded.append(None)
+                continue
+            with open(path, encoding="utf-8") as h:
+                loaded.append(json.load(h))
+        result = resolve(*loaded)
+    except (OSError, ValueError) as exc:
+        print(f"[stage1] refused: {exc}", file=sys.stderr)
+        return 2
+    except (TypeError, KeyError, AttributeError) as exc:  # malformed shapes the checks above did not foresee
+        print(f"[stage1] refused: malformed input ({type(exc).__name__})", file=sys.stderr)
+        return 2
+    with open(args.out, "w", encoding="utf-8") as h:
+        json.dump(result, h, indent=2, sort_keys=True)
+        h.write("\n")
+    s = result["summary"]
+    print(f"[stage1] {len(result['slots'])} slots, {s['attempts_started_or_cancelled']} attempts, "
+          f"{s['infrastructure_invalid_attempts']} infrastructure-invalid; written to {args.out}")
+    if result["stop_required"]:
+        print(f"[stage1] STOP: sandbox failure in {len(result['stop']['run_ids'])} run(s) not yet reviewed "
+              "(owner decision 7); see stop.cases", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

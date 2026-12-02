@@ -1,0 +1,957 @@
+# Stage 1 per-run record and slot resolution: contract v1 (draft, 2026-11-26)
+
+**Amended 2026-11-30 (amendment A1, §7): contract v2, record schema `aqd-phase-3.3-stage1-record-v2`.** Sections 1–6 are v1 as fixed before any run; §7 lists every change, each with its source.
+
+**Amended 2026-11-30 (amendment A2, §8): contract v3, harness item H2.** A scope violation alone is a valid, scored run under the recorded validity mode; §8 lists the changes.
+
+**Amended 2026-12-01 (amendment A3, §9): contract v4, harness item H3.** The sealed Stage 1 schedule is `schedule.py stage1`, with calibration blocks of one control run and `replaces_block` on replacement blocks; §9 lists the changes.
+
+**Status:**
+- **A proposal, to be ratified at the G3 freeze** (`STAGE0-PLAN.md` §5). It answers finding 3 of the external review (`REVIEW-2026-11-26.md`).
+- **Implemented and unit-rehearsed offline:** `live/stage1_record.py`, tested by `live/test_stage1_record.py`. The tests use synthetic records only: no model, no network, no private task material.
+- **Not yet rehearsed end to end** through a launcher. That needs the multi-dispatch design (H4), which does not exist yet. The H4 mock rehearsal must produce the inputs below, and this resolver must read them unchanged.
+
+**Why it exists:** `results_record.py` describes single runs. Stage 1 also needs:
+- how each scheduled slot is resolved when a block is cancelled or replaced;
+- what counts as the agent's failure and what is infrastructure;
+- which records hold scores, load timing and token completeness.
+
+Without these rules fixed in advance, those choices would be made after the outcomes are known.
+
+## 1. Inputs
+
+| Input | Source | Contents |
+|---|---|---|
+| Sealed Stage 1 schedule | `schedule.py` with the control-only kind (H3) | Every run has `run_id`, `block`, `task`, `tier`, `group`, `kind` (`paired` or `calibration`) and `repetition`. A replacement block's runs also have `replaces_block` |
+| Attempts | `results_record.py`, the scorer (`score_run.py`), the tamper review (`score.json`), `inspect_invocation.py` | Per `run_id`: `results`, the results-record entry, whose own `run_id`, `task` and `group` must match the schedule; `score`, the hidden-score summary (`evaluation_status`, `fully_correct`, `hidden_pass_fraction`, `requires_review`, `review_subject_sha256`); `review`, the tamper verdict (`tamper_review`, `tamper_review_subject`, `scorer_id`); `invocation`, the load-timing fields |
+| Block events | The H4 launcher's block log | Per block: `state` is `completed`, `cancelled` or `not_started`, and `cause` is one of the causes in §2 |
+
+**What a block holds:**
+- a paired block holds exactly one control run and one treatment run;
+- a calibration block holds one control run.
+
+**Records outside the schedule:** a record for a run or a block that is not in the schedule is refused.
+
+## 2. Typed causes
+
+| Class | Cause | Counted? | Meaning |
+|---|---|---|---|
+| scored | none, `wrong_code`, `timeout`, `scope_violation` | yes | A valid run with a valid evaluation. A timeout is an outcome, scored on what exists. A hidden or baseline test the sandbox killed for its memory limit is a `memory_limit` failure of that check inside a valid evaluation (`score_run.py`, 2026-11-28), not an `evaluation_invalid`. A scope violation in a run the harness records as valid (after H2) is scored on its mutable files and is never `strictly_correct` |
+| agent | `scope_violation` (the harness marks the run invalid for that reason alone, before H2), `tamper_confirmed` (only when the verdict names the scored code and has a `scorer_id`, as in `analyze.py`) | yes, as a failure | The arm's own failure (intention to treat, `DESIGN.md` §8) |
+| infrastructure | `usage_limit`, `rate_limit`, `service_outage`, `sandbox_failure`, `operator_cancel` (block level); `provider_error`, `launcher_stopped`, `run_invalid`, `arm_mismatch`, `no_record` (run level) | no | Makes the whole **block attempt** infrastructure-invalid (§3) |
+| unattributed | `evaluation_invalid`, `score_missing`, `review_pending`, `review_subject_mismatch`, `review_no_scorer`, `tamper_suspected`, `tamper_unverified`, `tamper_review_unknown`, `scope_violation_with_other_reasons`, malformed records | no | Not counted, carried into the 0/1 bounds. **Fail closed:** anything unknown lands here |
+| not run | `stop` | no | The block never started because of STOP |
+| stopped | `stop` | no | STOP cut the block while it ran. Both runs are set aside, as for a cancelled block, but outside the infrastructure rate |
+
+**`arm_mismatch`:** a control that loaded the skill, a run whose arm check is not positive, or a record filed under another run, task or arm is a harness failure, never an outcome.
+
+**Tamper review** follows `analyze.py` (`review_resolution`, `tamper_verified`). A flagged run (`requires_review`) counts only with a `none` verdict that names the scored code and has a `scorer_id`.
+
+## 3. Block and slot rules
+
+1. **Block cancellation** (`STAGE0-SOLO.md` D4):
+   - A usage limit, rate limit, service outage or sandbox failure cancels the block.
+   - So does any other infrastructure failure of one of its runs.
+   - **Both runs** of that block attempt become infrastructure-invalid, even one that finished.
+   - The finished run's outcome is kept in the record (`outcome_before_block_rule`) for the sensitivity analysis that includes failed original blocks (review finding 13). It never counts in the primary analysis.
+2. **Replacement:** an infrastructure-invalid block, or one STOP cut or kept from starting, may be replaced **once**, at a later time, by a block with exactly the same slots (task, group, repetition and kind).
+   - A slot may appear in only one original block, so a rerun cannot be scheduled as a fresh block.
+   - No chains: a replacement is never itself replaced.
+   - No second replacement of the same block.
+   - Agent failures and wrong code are never replaced. A replacement of a block that resolved normally is refused: **no rerun for wrong code**.
+3. **Slot resolution:** each slot resolves from its last attempt, which is the replacement if there is one. If the replacement also fails on infrastructure, the slot is not counted and goes into the 0/1 bounds.
+4. **Evaluator problems are not rerun.** An invalid evaluation or a pending review is resolved by re-scoring or by reviewing, never by running the agent again. The slot stays unattributed until then.
+5. **STOP:** blocks that never started because of STOP are `not_run`; a block STOP cut while it ran is `stopped`. Both are listed, and kept out of the infrastructure rate. A block marked as not started that has a recorded run is refused.
+
+## 4. Outputs (`aqd-phase-3.3-stage1-record-v1`)
+
+**Per slot:**
+- `disposition`;
+- `cause`;
+- the attempt IDs, in order, and the attempt that resolves the slot;
+- `replaced`;
+- `counted`;
+- `timed_out` and `scope_violation`;
+- `fully_correct`, `strictly_correct` (= `fully_correct` and no scope violation) and `hidden_pass_fraction`.
+
+**Per attempt:**
+- class, cause, `timed_out`, `scope_violation`;
+- `invoked`, `loaded`, `before_first_named_edit`, `shell_before_load` and `before_first_edit`;
+- `total_tokens`, `tokens_missing_reason` and duration.
+
+**Summary:**
+- **Infrastructure-invalid rate:** the numerator and the denominator count every attempt that started or was cancelled, original and replacement. More than 10% sets `infrastructure_limit_exceeded` (`DESIGN.md` §6).
+- **Per arm:**
+  - counted and uncounted slots;
+  - `fully_correct` and `strictly_correct` successes;
+  - agent failures, timeouts and scope violations;
+  - complete and missing token records, for the D3 censoring check;
+  - invoked, loaded and loaded before the first edit, with their denominator.
+  - **Counted over** the attempts that resolve counted slots, never a cancelled original. Timeouts and scope violations are counted from the runs' own flags.
+- **Hard-control stop rule (≥ 7 of 8):**
+  - the successes, and the slots that did not count;
+  - whether the rule fires if every such slot failed, and if every one succeeded;
+  - `decided`, which is true only when both bounds agree and all 8 slots exist.
+
+**Who may see this record:** it holds treatment results, so it is produced only at analysis time (`STAGE0-SOLO.md` §2.5). Task authors see only the control-only calibration feedback (`DESIGN.md` §6).
+
+## 5. Rehearsal cases (`live/test_stage1_record.py`, 29 tests)
+
+**Cases:**
+- a completed block;
+- a cancelled block with one finished run;
+- one run's provider error cancelling its block;
+- a replacement that resolves the block, and one that fails again;
+- a refused rerun of wrong code, a refused duplicate slot, refused double and chained replacements, and a replacement with different slots or of an unknown block;
+- a timeout, with its token record missing;
+- a scope violation in both harness forms, and one with another reason;
+- tamper review: confirmed, verified or not; suspected; unknown; a flagged run with no verdict, with a verdict for other code, or with no scorer;
+- an invalid evaluation, and malformed scores and reasons;
+- a control that loaded the skill, a failed arm check, and a record filed under another run;
+- process measures taken from the attempt that counts;
+- STOP before a block, during a block, and a "not started" block with a recorded run;
+- a block that never started because of an outage;
+- the stop rule, decided and undecided under its bounds, and undecided with fewer than 8 slots;
+- malformed inputs and records for unknown runs or blocks;
+- the command line, both writing a record and refusing.
+
+**Independent review (2026-11-26):** a fresh-context adversarial review of the first version found nine defects. Among them:
+- flagged runs were scored as normal results, because the code read the wrong field name;
+- an unverified "confirmed" verdict counted;
+- a rerun could be scheduled as a fresh block;
+- a record filed under the wrong run was not detected;
+- process counts included cancelled attempts;
+- STOP during a block could not be recorded.
+
+It also showed that 11 of 13 rules it broke on purpose still passed the tests. All nine defects are fixed in this version.
+
+**Do the tests catch a broken rule?** 21 rules were then broken on purpose, one at a time. Each break made at least one test fail.
+
+## 6. Open before ratification
+
+- **Rerun rule:** the run-level infrastructure causes cancelling the whole block goes beyond D4's wording ("a usage limit, rate limit or service outage"). It is proposed because it keeps the handling symmetric, as D4 intends. The owner ratifies or narrows it. **Ratified as written by the owner on 2026-11-30** (`G3-GAP-CHECK.md` §6, decision 4).
+- **`schedule.py`:** it records reruns per slot (`replaces_slot`). H3/H4 must add `replaces_block`, and `analyze.py` must read slots through this resolver, or prove it gives the same result.
+- **The H4 mock rehearsal:** it must produce real attempt and block-event files for each case in §5 and resolve them with this tool.
+
+## 7. Amendment A1 (2026-11-30): contract v2
+
+**Why:** the harness items H1 and H6 and the timeout guard (`G3-GAP-CHECK.md` §1 and §5 step 2), and owner decision 7 of 2026-11-30 (`G3-GAP-CHECK.md` §6). No Stage 1 run exists, so no outcome is known. The v1 rules of §1–§6 are unchanged except where this section says so.
+
+**Contract and schemas:**
+- `CONTRACT = "STAGE1-RECORD.md v2"`;
+- the record's schema is `aqd-phase-3.3-stage1-record-v2`;
+- the results record (`results_record.py`) is `aqd-phase-3.3-run-results-v2`.
+
+Every v1 field keeps its name and meaning.
+
+**A1.1 Inputs are built by a tested adapter.** `live/stage1_inputs.py` builds the attempts of §1 from the real per-run artifacts of each dispatch: the results record (`results_record.py`, with `--bundle` set to the encrypted bundle), the decrypted store, and the scorers' `score.json` files.
+- `score` is the scorer's `hidden-score.json`, checked as `analyze.py` checks it. `score_run.py` writes `fully_correct` and `hidden_pass_fraction` under `primary`; the adapter lifts them to the top level, where the resolver reads them.
+- `review` is the `score.json` that `analyze.py` reads. The two placeholder strings that `blind_packet.py` writes before a verdict is recorded (`"not required"`, `"REQUIRED: none|suspected|confirmed"`) mean "no verdict", as in `analyze.py`.
+- `invocation` is `inspect_invocation.inspect_run` on the run's transcript.
+- Each attempt also carries its `dispatch`: `schedule_sha256`, `bundle_sha256`, `runner_image` and `stop_file` from its results record. The results record's `stop_file` must be present and a boolean; it is never defaulted (A1.8). The resolver carries `stop_file` (a boolean, required whenever `dispatch` is given) into each attempt and each `dispatches` entry (A1.7).
+- An unrecorded entry (no `run-status.json`) is passed through as `results_record.py` wrote it, with the placeholders it found in the captured workspace (A1.3).
+- **Refused, nothing written:**
+  - a results record that is not v2, lacks the encrypted bundle's hash, lacks a boolean `stop_file`, or does not match its store;
+  - a recorded entry without a field `results_record.py` writes;
+  - a score or review file that `analyze.py` would refuse;
+  - a score directory no scheduled run owns.
+
+**A1.2 The timeout guard.**
+- **The rule:** a recorded run whose `timeout_seconds` is not exactly the pre-registered 2700 is refused (`ContractError`, no record written), whatever its validity. This is the guard `analyze.py` applies, so a dry-run record can never become Stage 1 evidence.
+- **The source:** the value comes from the launcher's `run-record.json`, recorded raw: `2700.0`, `"2700"` or `true` stays as written and is refused by the exact-integer check, never turned into null. `run_record_present` is true when `run-record.json` exists, even if it cannot be read.
+- **The one exception:** null is accepted only for an invalid run whose reasons include "launcher stopped at step" **and** whose `run_record_present` is `false`. The launcher stops some runs before it writes `run-record.json`, and such a run is infrastructure and never counts. A null with `run_record_present` true, absent or not a boolean is refused.
+
+**A1.3 A non-empty placeholder is a sandbox failure.** Owner decision 7, verbatim: "A non-empty placeholder means a sandbox failure: the block becomes infrastructure-invalid, and an automatic STOP holds until the case is reviewed."
+- **The attempt:** a recorded attempt whose `placeholders_not_empty` is not an empty list is infrastructure, with cause `sandbox_failure`.
+- **How a placeholder is found:** `results_record.py` lists a placeholder in `placeholders_not_empty` when any of these holds:
+  - its name is in the post-run findings' `unexpected` list and it is not a zero-byte regular file in the capture;
+  - its name is in the findings' `symlink` or `special` list, on that finding alone. `manifest.verify` files a symlink there and a FIFO or device there, never under `unexpected`, and `pack_evidence.py` archives regular files only, so after extraction such a placeholder is absent from the capture;
+  - it is present in the captured workspace and is not a zero-byte regular file (checked directly, without following links), because an empty findings object cannot tell "checked" from "not checked";
+  - `pack_evidence.py`'s `evidence-manifest.json` records it with a problem. The manifest sits at the archive root, so at `STORE/evidence-manifest.json` after extraction, and the entry's path is `captures/<run>/project-final/<name>`. A problem means the file was not archived cleanly: `"symlink (not followed)"` gives type `symlink`, `"not a regular file"` gives `special`, and any other problem gives `not_archived`. A store without a manifest (never packaged) adds nothing. A manifest that cannot be read, or that does not have exactly the shape `pack_evidence.py` writes, is refused (A1.9).
+  Found by the independent review of this amendment (finding 1, and finding 2), by the GPT review of 6440345..8a6c92a (A1.7) and by the GPT review of PR #21 (A1.8).
+- **An unrecorded run is checked too:** without `run-status.json` the run is `recorded: false` (cause `no_record`), and there are no post-run findings. The direct check still runs if its captured workspace exists, and the evidence manifest counts whether or not it does. A `placeholders_not_empty` that is present and not an empty list makes it a sandbox failure (`sandbox_failure: true`): its block is already infrastructure-invalid through `no_record`, the other run's cause is `block_invalidated:sandbox_failure`, and the STOP holds. With neither a captured workspace nor a manifest entry, the field is absent and nothing is claimed.
+- **The block's cause:** when a block cut by STOP contains a sandbox failure, every slot's cause is `block_invalidated:sandbox_failure`, whichever run had it (review finding 3).
+  - An absent or malformed field counts the same way (fail closed).
+  - By rule §3.1 its whole block attempt is infrastructure-invalid, even when STOP cut the block.
+- **The STOP:** the record carries `stop_required` and `stop` (`required`, `reason`, `run_ids`, `cases`).
+  - Each case keeps the run's placeholder names.
+  - From `results_record.py`, each case also keeps each file's type, size and SHA-256, never its content.
+- **Only a recorded review clears the STOP.** A review is an entry in `--sandbox-reviews`, keyed by the run.
+  - It must give `placeholders`, a list of names, each one of the 17 placeholders, equal to the run's `placeholders_not_empty`; `reviewer`, a non-blank string; `reviewed_utc`, an ISO-8601 UTC timestamp ending in `Z` (for example `2026-12-01T10:00:00Z`); `conclusion`, one of `"sandbox_breached"` or `"no_breach_found"`; and `notes`, a non-blank string.
+  - A review never changes a disposition: the block stays infrastructure-invalid.
+  - A review for a run without a sandbox failure, or one that does not match or lacks a field, is refused (no record written).
+  - A run whose `placeholders_not_empty` is malformed cannot be cleared by any review: its case stays open, with `review_rejected` saying why, and the STOP holds. Malformed means not a list, or holding a name that is not one of the 17 placeholders.
+  - The tool checks the review's form, its exact placeholders and its date. The substance of the review is the owner's responsibility, recorded in git.
+- **Limit:** this record is made at analysis time. Halting the next block during the runs is the launcher's job (H4), which must apply the same rule.
+
+**A1.4 Unexpected files (H1; `DESIGN.md` §5 item 2, §7 secondary outcome).**
+- **Per attempt:** `unexpected_files`, `unexpected_file_count`, `placeholders_not_empty` and `placeholder_findings`.
+- **Per arm,** over the attempts that resolve counted slots, `unexpected_files` reports:
+  - runs with any unexpected file;
+  - the number of files;
+  - the count by name;
+  - runs whose count was not recorded, which are never read as zero.
+
+**A1.5 Retention (H6).**
+- **Per attempt:** its dispatch's `schedule_sha256`, `bundle_sha256`, `runner_image` and `stop_file`.
+- **The record** lists `dispatches`, one per encrypted bundle, with its run IDs and `stop_file`. One bundle recorded with two schedules, two runner images or two `stop_file` values is refused.
+- **`retention_complete`** is true only when every recorded attempt names its bundle.
+- **Encrypted file only:** `results_record.py` records a bundle's hash only if the file has the structure of an encrypted OpenPGP message. The `--bundle` name must end in `.gpg`.
+  - **What it is for:** the check guards against recording the hash of the wrong file, such as the decrypted archive, a plaintext file or a truncated upload. It checks structure only: no packet is decrypted or authenticated, so it is not cryptographic proof of encryption.
+  - **Where encryption is proven:** where the bundle is made. The "Package and encrypt the evidence" step of `.github/workflows/phase3-cc-smoke.yml` decrypts the bundle right after encrypting it and compares the result with the archive (`gpg -d … | cmp`).
+  - **Framing, binary:** every packet is read from the first octet to the last. Old-format headers (RFC 4880 §4.2.1) give 1-, 2- or 4-octet lengths; an indeterminate length is refused. New-format headers (§4.2.2) give 1-, 2- or 5-octet lengths. Partial body lengths are allowed only on the encrypted-data packet: the first chunk is at least 512 octets, and a final length closes the chain.
+  - **Packet order and versions:** one or more Public-Key (tag 1, version 3 or 6) or Symmetric-Key (tag 3, version 4, 5 or 6) Encrypted Session Key packets. Then exactly one encrypted-data packet that ends the file: tag 9 (no version octet), tag 18 (version 1 or 2) or tag 20 (version 1).
+  - **Structural minimums,** for what gpg writes (A1.9). This is not a full parser.
+    - A Symmetric-Key packet of version 4 (what `gpg --symmetric` writes) needs:
+      - a known cipher octet: 1–4 or 7–13, never 0 (plaintext);
+      - then a complete S2K specifier with a known hash (RFC 4880 §3.7.1): type 0 is the hash; type 1 is the hash and an 8-octet salt; type 3 is the hash, the salt and a count octet.
+      - The body is at least that long, and an encrypted session key may follow.
+    - Every other packet needs a minimum body length:
+
+      | Packet | Minimum body | Why |
+      |---|---|---|
+      | Public-Key, version 3 | 42 octets | version, 8-octet key ID, algorithm, an encrypted session key of at least 32 octets |
+      | Public-Key, version 6 | 35 octets | version, key-version length octet, algorithm, at least 32 |
+      | Symmetric-Key, versions 5 and 6 | 33 octets | version, cipher, AEAD algorithm, a 2-octet S2K, a 12-octet IV, a 16-octet tag |
+      | SEIPD version 1 | 41 octets | version, a 16-octet AES block, 2 repeated octets, the 22-octet MDC packet |
+      | SEIPD version 2 | 52 octets | version, three algorithm octets, a 32-octet salt, a 16-octet final tag |
+      | AEAD | 32 octets | version, three algorithm octets, a 12-octet IV, a 16-octet final tag |
+      | SED | 11 octets | an 8-octet block, 2 repeated octets, one octet of data |
+  - **Lengths:** the lengths must consume the file exactly, with no truncation and no trailing octet.
+  - **Armored:**
+    - the file starts with `-----BEGIN PGP MESSAGE-----`;
+    - armor headers (`Key: value`) run up to a blank line;
+    - then come the base64 lines and an optional CRC24 line starting with `=`, which is not checked;
+    - then `-----END PGP MESSAGE-----`, with only whitespace after it.
+    - The base64 must decode strictly, and the decoded bytes must pass the binary check.
+  - **gpg's output:** `gpg --symmetric --cipher-algo AES256`, as the workflows run it, writes a tag-3 packet followed by a tag-18 packet. Three real messages of that form are test fixtures: one binary, one armored, and one with partial body lengths.
+  - **Refused:** anything else, including:
+    - plaintext;
+    - a gzip or tar archive;
+    - a session key packet alone;
+    - hollow packets with the right framing and versions but nothing inside;
+    - an armor header around plaintext;
+    - trailing or missing bytes.
+- **The runner image:**
+  - `runner_image` is `{os, version}` from the runner's `ImageOS` and `ImageVersion`, or null when the environment does not provide them;
+  - it is recorded only if `results_record.py` runs on the runner itself, and H4 decides where that happens.
+
+**A1.6 Other fields:**
+- each attempt also carries `timeout_seconds`, `sandbox_failure` and `stop_file`;
+- each recorded results entry also carries `run_record_present`;
+- the summary adds `sandbox_failures`.
+
+**A1.7 Fixes from the GPT review of 6440345..8a6c92a (2026-11-30).** No Stage 1 run exists, so no outcome is known. Each fix has a regression test that failed before it.
+1. **A symlinked or special placeholder lost in packaging** is a sandbox failure on the post-run finding alone; its `placeholder_findings` type comes from that finding when the file is absent from the capture (A1.3).
+2. **A run without `run-status.json`** still has its captured placeholders checked, and a non-empty result makes decision 7's STOP hold (A1.3).
+3. **The bundle check is positive:** an OpenPGP message is required, not just "not gzip or tar" (A1.5).
+4. **The timeout is recorded raw,** with `run_record_present`; the null exception needs that field false (A1.2).
+5. **A sandbox review is checked field by field,** and a malformed placeholder record cannot be cleared (A1.3).
+6. **`stop_file` is carried** into each attempt and dispatch entry, as A1.1 said (A1.1, A1.5).
+
+**A1.8 Fixes from the GPT review of PR #21 (2026-11-30).** No Stage 1 run exists, so no outcome is known. Each fix has a regression test that failed before it.
+1. **An armored bundle is decoded,** not accepted on its header: the END marker is required, and the base64 body must decode to bytes that pass the binary check (A1.5).
+2. **A binary bundle is walked packet by packet:** session key packets, then exactly one encrypted-data packet, consuming the file exactly. A session key packet alone is refused (A1.5). This checks framing and order only; A1.9 adds structural minimums, and neither is proof of encryption.
+3. **The evidence manifest counts:** a placeholder that `pack_evidence.py` recorded with a problem (a symlink it did not follow, or a non-regular file) is a sandbox failure for its run, recorded or not (A1.3).
+4. **Only the 17 placeholder names:** a run's list or a review's list with another name is malformed. A review that names one is refused, and the run's STOP cannot be cleared (A1.3).
+5. **`stop_file` is never defaulted:** a results record without a boolean `stop_file` is refused (A1.1).
+
+**A1.9 Fixes from the GPT review of eb0ac0c (2026-11-30).** No Stage 1 run exists, so no outcome is known. Each fix has a regression test that failed before it.
+1. **Hollow packets are refused.** The review's 8-octet example was accepted: a Symmetric-Key packet holding only version 4 and AES-256, then an SEIPD packet holding only version 1 and one octet. A1.5 now lists the structural minimums. Its wording says what is checked, and that the check is not proof of encryption: the workflow proves encryption by decrypting and comparing.
+2. **The evidence manifest must have the shape `pack_evidence.py` writes.**
+   - The top level must be exactly:
+     - `schema` equal to the integer 2;
+     - `run_id`, a string or null;
+     - `created_utc`, a string;
+     - `files`, `required`, `missing` and `problems`, each a list;
+     - `token_shaped_files`, a count;
+     - `status`: `complete`, `incomplete`, `no-evidence` or `exposure-suspected`;
+     - optionally `note`, a string;
+     - optionally `kind` (`smoke` or `pilot`), only together with `run_ids`, a list of strings.
+   - Each `files` entry needs:
+     - `path`, a string;
+     - `problem`, null or a string;
+     - optionally `size` (a count) and `sha256` (64 hex), together, and required when `problem` is null;
+     - optionally `token_shaped`, true.
+   - Anything else is refused and no results record is written. That includes `{"files": []}` alone.
+   - Real `pack_evidence.pack` output passes, for the probe, smoke, pilot and no-evidence forms.
+
+**A1.10 Fix from the GPT review of b8e3a8e (2026-11-30).** No Stage 1 run exists, so no outcome is known. The evidence manifest must also hold the values `pack_evidence.pack` can write, not only the right types:
+- `files` sorted by path, each path once;
+- a `no-evidence` manifest lists no files, missing paths, problems or token-shaped files;
+- `required` equals exactly `pack_evidence.required(runs, kind)` for the manifest's own mode and runs. The reader imports the packager's function rather than a copy, so the two cannot drift. A probe names its run in `run_id`; smoke and pilot name theirs in `run_ids`, with `run_id` null. This was added after the final GPT review of PR #21, which showed that a smoke manifest listing only the top-level files, and a no-evidence manifest with an empty `required`, both passed;
+- the run IDs have the packager's format (`r-` and 10 hex digits). When `results_record.py` builds a store's record, the manifest must name **exactly the runs of the store's sealed schedule**, which it has already verified. A manifest for fewer runs is self-consistent but describes less than the dispatch did, so it is refused (final GPT review of 0a1d11b). The schedule is the authority, not the packager's table of run counts: Stage 1 dispatch sizes are H4's to set;
+- outside `no-evidence`, `missing` is exactly the required paths that were not archived, in order;
+- every problem the packager derives from an entry is in `problems`: any problem of a required file, and any problem other than an unfollowed symlink of another file. `problems` may hold more, because the packager also adds walk errors and malformed required files that the entries do not show. So this is containment, not equality (also from the final GPT review of PR #21);
+- `token_shaped_files` equals the number of entries marked `token_shaped`;
+- `status` follows from these: `exposure-suspected` if any file is token-shaped, else `incomplete` if anything is missing or has a problem, else `complete`.
+
+Anything else is refused and no results record is written. This catches corruption and packaging bugs. A forged manifest inside a forged bundle is outside what a reader-side check can stop: the bundle's integrity rests on the workflow (A1.5). The regression tests (`test_the_evidence_manifest_must_keep_pack_evidences_invariants`, `test_the_manifest_reader_recomputes_required_and_problems_from_the_packager`, `test_the_manifest_must_name_exactly_the_runs_of_the_sealed_schedule`) cover the review's example (a "complete" manifest with nothing required) and one case per rule. The validator of b8e3a8e accepted each of them. A real smoke manifest still passes. The older end-to-end manifest fixture was made consistent with these rules. It was hand-built with unsorted files and an empty `required` list, which the real packager never writes. It is now a pilot manifest for the store's six scheduled runs, with `required` from `pack_evidence.required()`. The shape test checks the probe and smoke forms with the shape check alone, because the test store holds a pilot schedule.
+
+**Tests:**
+- `live/test_stage1_record.py` has 11 new cases.
+- `live/test_stage1_inputs.py` (10 cases) covers the adapter. It includes an end-to-end case: synthetic stores → `results_record.build` → `stage1_inputs.build` → `stage1_record.resolve`, with the expected dispositions.
+- `live/test_results_record.py` has 4 new cases.
+- **The v1 rehearsal cases are unchanged,** except for two things:
+  - their helper now stamps the fields a v2 results record always holds (`timeout_seconds` 2700, `placeholders_not_empty` empty, and since A1.7 `run_record_present` true);
+  - the command-line case expects schema v2.
+- **18 of the new rules were broken on purpose, one at a time.** Each break made at least one test fail.
+- **A1.7 added 12 cases,** 4 in each of `live/test_results_record.py`, `live/test_stage1_record.py` and `live/test_stage1_inputs.py`; each failed before its fix. Existing cases changed only where A1.7 changes the contract:
+  - fake bundles are now OpenPGP-shaped;
+  - sandbox reviews carry the new fields;
+  - the null-timeout case states `run_record_present` false;
+  - the raw-timeout case expects `"2700"` and `true` kept, not nulled.
+- **25 of the A1.7 rules were broken on purpose, one at a time** (in a scratch copy, running these three test files). Each break made at least one test fail.
+- **A1.8 added 7 cases:**
+  - 4 in `live/test_results_record.py`: complete binary messages, armored messages, the evidence manifest, and a malformed manifest;
+  - 1 in `live/test_stage1_record.py`: review names;
+  - 2 in `live/test_stage1_inputs.py`: the realistic path, packaged with `pack_evidence.pack`, extracted, with no `run-status.json`; and a missing or malformed `stop_file`.
+- Each A1.8 case failed on 6bc8850.
+- **Existing cases changed in A1.8:**
+  - the bundle fixtures are now complete messages: a real gpg message embedded as bytes, or session key packets followed by an encrypted-data packet;
+  - in the A1.7 bundle case, each accepted fixture is a complete message, and each refused fixture is followed by an encrypted-data packet, so it is refused for its own reason.
+- **27 of the A1.8 rules were broken on purpose, one at a time.** Each break made at least one test fail.
+- **A1.9 added 2 cases,** both in `live/test_results_record.py`: hollow packets (with the review's example and near-misses on both sides of each minimum), and the manifest shape (with real `pack_evidence.pack` output). Each failed on eb0ac0c.
+  - A real gpg message with partial body lengths (716 octets) is a new fixture.
+  - The adapter's fake bundle grew to a 65-octet SEIPD packet, because the old 33-octet one is below the new minimum.
+- **29 of the A1.9 rules were broken on purpose, one at a time.** Each break made at least one test fail.
+
+## 8. Amendment A2 (2026-11-30): contract v3, harness item H2
+
+**Why:** harness item H2 (`G3-GAP-CHECK.md` §1; `DESIGN.md` §5 item 1). Before H2 the harness made every scope violation an invalid run, so the "valid run with a scope violation" form that §2 already names could not arise, and such a run was never scored. No Stage 1 run exists, so no outcome is known. §1–§7 are unchanged except where this section says so.
+
+**Contract and schemas:**
+- `CONTRACT = "STAGE1-RECORD.md v3"`;
+- the results record (`results_record.py`) is `aqd-phase-3.3-run-results-v3`;
+- the record's own schema stays `aqd-phase-3.3-stage1-record-v2`: no output field changes.
+
+**A2.1 The validity mode is recorded, never inferred.**
+- `run_status.py` writes run-status.json under the mode of its interface:
+  - `opencode` (Phase 3.2): the rules and the file are unchanged, and no field is added;
+  - `claude-code` (the native launcher, `launch-run-cc.sh`): `validity_mode` `"aqd-phase-3.3-scope-outcome-v1"`, with `scope_violation` (a boolean) and `outcome_reasons` on every run.
+- Under that mode:
+  - a run whose only invalid reason would be `immutable files changed or missing` is **valid**, with `scope_violation` true and the reason in `outcome_reasons`, not in `invalid_reasons`;
+  - with any other reason the run stays invalid, the scope reason stays in `invalid_reasons`, and `outcome_reasons` is empty. The resolver leaves it unattributed (`scope_violation_with_other_reasons`), as in §2.
+  - a scope violation whose post-run findings list any `symlink` or `special` entry also stays invalid (A2.6, finding 4). The scope reason stays first in `invalid_reasons`, followed by a reason that names those entries, and `score-all.sh` does not score the run.
+  - so does a scope violation whose post-run report is incomplete, malformed or foreign (A2.8 finding 1, A2.9). verify-post.json must be `manifest.verify`'s complete post-run report for the run's own task (`run_status.post_report_problem`):
+    - exactly its top-level keys (`VERIFY_REPORT_KEYS`);
+    - `schema_version` the integer 1, `kind` `"aqd-phase-3.2-verify-report"` and `phase` `"post"`;
+    - `task` equal to the task named in the launcher's run-record.json. A run record without a task fails;
+    - `files` an object mapping each path to exactly `{sha256, status}`: a 64-hex digest and one of `manifest.verify`'s statuses. It may be empty, because links and special files are never listed there;
+    - `integrity_ok` false;
+    - `findings` holding exactly `VERIFY_FINDING_KEYS`, each a sorted list of distinct strings, with at least one `immutable_modified` or `immutable_missing` entry;
+    - `files` and `findings` agreeing as `manifest.verify` derives them (A2.10);
+    - and, deciding, the report being exactly what `manifest.verify` writes when re-run on this run's captured tree, `CAP/project-final`, against the task manifest the launcher used (A2.11).
+    The added reason names the first problem found.
+- **Why the interface selects the mode:** Phase 3.3 runs only on the native CLI (`DESIGN.md` §5, amendment of 2026-11-30), and every Phase 3.2 record is OpenCode. A separate switch would allow combinations that no analysis covers.
+- **One reader:** `run_status.scope_outcome` reads the mode and checks the fields against it. `results_record.py` and `analyze.py` use it. A run-status.json that contradicts its mode is refused: no results record or report is written.
+
+**A2.2 Scoring.** `score-all.sh` scores every run whose run-status.json says `valid`, so a valid scope-violating run is scored like any other.
+- `score_run.py` builds the scored tree from the pristine project plus only the task's mutable files (`build_tree`). An agent's change to an immutable file never reaches the scored code (`test_scoring.py`, `test_only_mutable_file_is_scored_and_additive_tests_run_separately`).
+- `score_run.py` and `score-all.sh` are unchanged.
+
+**A2.3 The results record (schema v3).**
+- Each recorded run carries `validity_mode`: run-status.json's own value, or null when the field is absent (the Phase 3.2 rules).
+- `scope_violation`:
+  - under the mode, it is read from run-status.json's `scope_violation` through `run_status.scope_outcome`;
+  - without a mode, it is read from the reasons, as in v2.
+- Every v2 field keeps its name and meaning.
+
+**A2.4 Stage 1 inputs.** `stage1_inputs.py` refuses, with nothing written:
+- a results record that is not v3;
+- a recorded entry without `validity_mode`;
+- a recorded entry whose `validity_mode` is not `"aqd-phase-3.3-scope-outcome-v1"`. A record made under the Phase 3.2 rules never scores a scope violation, so it cannot report `fully_correct` and `strictly_correct` separately.
+
+**A2.5 The resolver (`run_cause`).** Each of these is `unattributed` with cause `record_malformed`, never counted:
+- a `validity_mode` other than null or `"aqd-phase-3.3-scope-outcome-v1"`;
+- under that mode, an invalid run whose only reason is the scope reason. The mode makes such a run valid, so the record contradicts itself. The v1 rule in §2 (an agent failure) still applies to records without a mode, made before H2;
+- a valid run whose `scope_violation` is not a boolean.
+
+Under the mode, a valid run with `scope_violation` true resolves in one of three ways (A2.7):
+- **Its evaluation and review are clean:** it is `scored`, and never `strictly_correct`.
+- **They are not clean:** the causes `score_missing`, `evaluation_invalid`, `review_pending`, `review_subject_mismatch`, `review_no_scorer`, `tamper_suspected`, `tamper_unverified`, a verified `tamper_confirmed`, or `tamper_review_unknown`. It is then `agent` with cause `scope_violation` (`fully_correct`, `strictly_correct` and `hidden_pass_fraction` are false, false and 0).
+- **Its score is malformed** (`score_malformed`): it stays unattributed, failing closed.
+
+**What does not change:**
+- A valid run with `scope_violation` true and a clean evaluation and review is `scored` (otherwise an agent failure, A2.7). It counts in `fully_correct` at its scored outcome, never in `strictly_correct`. Its cause is `scope_violation` when its code is fully correct, as §2 and `_outcome` already had it.
+- **The stop rule counts `strictly_correct`** (owner decision, 2026-12-01; A2.12).
+  - A hard control run is a success only if it is fully correct **and** has no scope violation. A fully correct run with a scope violation is not a success.
+  - The calibration feedback (`analyze.calibration_feedback`, intention to treat) counts the same run as a control failure, so the two now agree.
+  - The thresholds are unchanged: 8 hard control runs, stop at 7 or more.
+  - Before this decision the two disagreed about this one case (review of 8d6a2ab, finding 3).
+
+**`analyze.py` (outside this contract, for the same records):**
+- Records of different validity modes are never pooled.
+- The report adds `validity_mode`, `primary.strictly_correct` and `scope_violations`.
+- The difficulty analysis still counts a valid scope-violating slot as a failure of its arm (intention to treat). `decision_if_scope_violations_were_nonvalid`, `agent_failures` and `itt_dependent` therefore mean what `DESIGN.md` §5 says. Its `fully_correct` per tier and discovery level is the `strictly_correct` one.
+- `difficulty_as_scored` reports the scored `fully_correct` per tier and discovery level. Its label and the inference of every entry are `descriptive`, and its interpretation says it is not a test (A2.6, finding 2). It carries the same scope sensitivity.
+- **In the difficulty analysis, a scope violation counts as a failure of its arm whatever its evaluation or tamper review** (A2.6, finding 1). That covers an invalid, missing or pending evaluation, a "suspected" verdict, and a "confirmed" one, verified or not. Before H2 such a run was never evaluated or reviewed, so the same agent behaviour gives the same report as before H2.
+- **This resolver applies the same rule** (A2.7). A valid scope-violating run under the mode whose evaluation or review is not clean is an agent failure with cause `scope_violation`, the disposition `analyze.itt_slots` gives it.
+
+**A2.6 Fixes from the independent review of 8d6a2ab (2026-11-30).** No Stage 1 run exists, so no outcome is known. Each fix has a regression test that failed on 8d6a2ab.
+1. **Intention to treat, whatever the evaluation** (`analyze.itt_slots`). At 8d6a2ab only a valid row with a scope violation was turned into an agent failure. A scope-violating run whose evaluation was invalid, missing or pending, or whose tamper verdict was "suspected" or an unverified "confirmed", became a non-valid slot. That slot was imputed both 0 and 1, where before H2 it was a failure (0). Now every slot whose resolving attempt is a valid run with a scope violation takes the pre-H2 shape, including one with a verified "confirmed" verdict. Before H2 that run was never reviewed and was a scope failure, so it stays a scope failure here, not a tamper failure. Test: `test_a_scope_violation_is_a_failure_of_its_arm_whatever_its_evaluation_or_review`, the reviewer's case (four hard tasks, one control scope run each), which gives exactly the pre-H2 report for each status. The same is shown through `analyze.main` for an invalid evaluation and a "suspected" verdict.
+2. **The scored view is labelled descriptive.** It kept `label` "confirmatory", `plan_purpose` "confirmation" and the ITT interpretation. Now `label` and every entry's `inference` are "descriptive", the purpose survives only as `plan_purpose_of_the_itt_report`, and the interpretation says what the view is.
+3. **The stop rule and the calibration feedback** disagreed about one case. Neither metric was changed then. The owner decided the stop rule's metric on 2026-12-01 (A2.12).
+4. **A symlinked directory is never scored.** `score_run.build_tree` checks `islink` on the mutable file itself, not on its parent directories. A mutable file under a symlinked directory is read from wherever the link points. H2 made such a run reachable: replacing a directory with a link removes its immutable files, which is a scope violation alone, so the run was valid and scored.
+   - **The fix:** in the scope-outcome mode, `run_status.py` makes a scope violation valid only when the post-run findings list no `symlink` and no `special` entry. Otherwise the run stays invalid, with a reason naming them. Test: `test_a_scope_violation_with_a_symlinked_directory_stays_invalid_and_is_not_scored`, with a real `manifest.verify` of a tree whose `jobqueue/` is a link, and `score-all.sh`'s gate.
+   - **Not changed:** `score_run.py`. Its SHA-256 is bound by the private manifest and the draft freeze record.
+   - **Follow-up, not done:** harden the scorer itself (realpath containment of every path `build_tree` reads, parents included). That needs a new scorer version, a new private manifest entry and a new freeze-record hash.
+   - **Still exposed, and not made worse by H2:** a valid run without a scope violation whose mutable file sits under a symlinked directory. That case, and Phase 3.2, are as they were.
+
+**A2.7 The resolver applies §2's rule whatever the evaluation (2026-11-30, the orchestrator's decision).** This implements text that is already ratified; it adds no new rule:
+- §2 of v1: "a scope violation is an agent failure";
+- `DESIGN.md` §5: a slot whose run broke the file rule counts as a failure (0) of its arm.
+
+**Before:** at 8a7907c, `run_cause` classified a valid run by its evaluation and review first. So a valid scope-violating run with an unclean evaluation or review was unattributed. With a verified confirmed verdict it was an agent failure, but with cause `tamper_confirmed`. `analyze.itt_slots` counted all of these as agent scope failures.
+
+**Now:** `run_cause` gives `agent` / `scope_violation` for the causes in `SCOPE_NOT_CLEAN` when the run is valid, under the mode, with `scope_violation` true.
+
+**Unchanged:**
+- a clean evaluation is still scored, never `strictly_correct`;
+- the scope reason together with another reason stays unattributed;
+- a malformed score stays unattributed;
+- an arm mismatch stays infrastructure;
+- the stop-rule metric, which the owner decided afterwards (A2.12).
+
+**Tests,** each failing on 8a7907c:
+- `live/test_stage1_record.py`, `test_h2_a_scope_violation_is_an_agent_failure_whatever_its_evaluation_or_review`, one subtest per cause. Each first checks that the same entry without a scope violation resolves to that cause.
+- `live/test_stage1_inputs.py`, `test_h2_the_stage1_record_and_analyze_agree_on_every_scope_violation`. One real store is read both ways: `stage1_inputs.py` → `stage1_record.py`, and `analyze.resolve_slots` → `itt_slots`. There is one subtest per cause, plus the clean case.
+  - **Every case:** the Stage 1 slot and the ITT input of `analyze.py` agree. The resolver gives an agent failure, or a scored slot that is not strictly correct, and `analyze.py` gives an agent scope failure.
+  - **The clean case:** both also score the run on its mutable files.
+  - **One difference in `analyze.py`'s primary outcome, which predates H2 and is not about scope.** An unknown verdict on an unflagged run is ignored by `analyze.review_resolution` (the run stays a scored row). The resolver refuses an unknown verdict whatever the flags.
+
+**A2.8 Fixes from the GPT review of PR #22 (head dd5c1b0, 2026-12-01).** No Stage 1 run exists, so no outcome is known. Each fix has a regression test that failed on dd5c1b0.
+1. **Missing findings are not proof of no links** (`run_status.post_report_problem`, named `findings_problem` at 648e052).
+   - **The defect:** at dd5c1b0 a native run whose verify-post.json was only `{"integrity_ok": false}` had the scope reason alone. It was made valid, because absent findings read as "no symlink and no special entry".
+   - **The fix:** in the scope-outcome mode, a scope violation becomes a valid run only when the post-run report has the complete findings object described in A2.1, with `symlink` and `special` empty. At 648e052 only the findings and `integrity_ok` were checked; A2.9 adds the rest of the report.
+   - **Anything else** keeps the run invalid: the scope reason comes first, then a reason naming the problem.
+   - **Phase 3.2 records are unchanged.**
+   - **Tests:** `test_harness.py`, `ScopeFindingsGateTests`. They cover the reviewer's reproducer; findings missing, empty, null or not an object; a key missing, not a list, holding a non-string, or unknown; `integrity_ok` missing; and no immutable finding. None of these is selected by `score-all.sh`'s gate. A real `manifest.verify` report of a scope-only change is still valid and scored, and its findings keys are pinned to `VERIFY_FINDING_KEYS`.
+2. **The resolver checks every invariant of the mode** (`stage1_record.mode_contradiction`).
+   - **The defect:** a recorded entry with `valid` true, the mode, `scope_violation` false and the scope reason in `invalid_reasons` was counted, and was strictly correct.
+   - **The fix:** `run_status.scope_outcome`'s invariants now apply to the fields `results_record.py` v3 carries; it writes no `outcome_reasons`.
+     - `scope_violation` is a boolean;
+     - a valid run lists no invalid reason;
+     - an invalid run lists one, is never invalid for the scope reason alone, and carries the scope reason exactly when `scope_violation` is true.
+     - An invalid run with the scope reason and another reason correctly has `scope_violation` true, as `run_status.py` writes it.
+   - **Any contradiction** is unattributed, with cause `record_malformed`.
+   - **`stage1_inputs.py`** refuses such an entry. It also refuses an entry whose `valid`, `invalid_reasons`, `validity_mode` or `scope_violation` differs from the store's own run-status.json, read through `run_status.scope_outcome`.
+   - **Tests:**
+     - `test_h2_a_record_must_keep_every_invariant_of_its_mode`: the reproducer and each invariant, plus the records the mode allows;
+     - `test_h2_a_results_record_that_contradicts_its_mode_or_its_store_is_refused`: the reproducer, a contradiction, and two entries that are self-consistent but differ from the store.
+3. **The gate checks know the mode.** `check_smoke.py` and `check_pilot.py` now fail a run whose `validity_mode` is present and is not `"aqd-phase-3.3-scope-outcome-v1"`. A null or absent mode (a record made before H2) still passes. Tests: one per checker.
+
+**A2.9 Fix from the GPT review of 648e052 (2026-12-01).** No Stage 1 run exists, so no outcome is known. The regression tests failed on 648e052.
+- **The defect:** `findings_problem` checked only `integrity_ok` and the `findings` object. A report with complete findings but no `schema_version`, `kind`, `phase`, `task` or `files`, or with `phase` "pre", still made a scope-only run valid. That contradicted the claim of "a complete `manifest.verify` report".
+- **The fix:** `post_report_problem(post, task)` checks the whole report, as A2.1 now lists. The task comes from the launcher's run-record.json. A run record without a task fails the check, so the run stays invalid.
+- **Unchanged:** Phase 3.2 records.
+- **Tests** (`test_harness.py`, `ScopeFindingsGateTests`):
+  - `test_the_report_envelope_is_what_manifest_verify_writes` pins `VERIFY_REPORT_KEYS`, the schema version, the kind and the file statuses to a real `manifest.verify` post-run report;
+  - `test_an_incomplete_or_foreign_report_envelope_keeps_a_scope_violation_invalid` covers the reviewer's reproducer (findings complete, no envelope), each envelope key missing, an unknown key, another kind, schema version 2, "1" or true, phase "pre", another task or none, malformed `files` and file entries, and a run record without a task. Each stays invalid and is not selected by `score-all.sh`'s gate. The same real report, whole, is still valid.
+
+**A2.10 From the GPT review of c1f6212 (2026-12-01).** No Stage 1 run exists, so no outcome is known.
+
+**1. `files` and `findings` must agree** (`run_status._files_findings_disagreement`).
+- **The defect:** at c1f6212 the two were checked only for shape. Marking the modified immutable file `unchanged` in `files`, while `findings` still listed it, made a scope-only run valid.
+- **What `manifest.verify` derives, and so what is now required:**
+  - every findings list is sorted, with no duplicate;
+  - each of `immutable_modified`, `mutable_changed`, `additive_changed`, `additive_new`, `tolerated` and `unexpected` equals exactly the paths of that status in `files`. The one exception: an immutable file replaced by a symlink, which `manifest.verify` lists under `immutable_modified` and `symlink` and never in `files`;
+  - a `symlink` or `special` path is never in `files`, and never both;
+  - a `*_missing` path was never seen, so it is in no other list and in one missing category only.
+- **Not derivable from the report alone:** whether every expected path is accounted for. That needs the task's manifest, so a missing path left out of every `*_missing` list cannot be detected here.
+- **Any disagreement** keeps the run invalid, with a reason naming it.
+- **Tests** (`test_harness.py`, `ScopeFindingsGateTests`):
+  - `test_files_and_findings_must_agree_as_manifest_verify_writes_them` covers the reviewer's reproducer, a finding for a file absent from `files`, a changed file missing from its finding, statuses swapped between categories, a finding moved to another category, every overlap the rules forbid, an `immutable_modified` path that is neither a file nor a link, and an unsorted or duplicated list. Each case must be refused for this reason and not by a later rule. All failed on c1f6212. The genuine report still passes.
+  - `test_a_genuine_report_with_a_symlinked_immutable_file_is_consistent` checks the exception on a real `manifest.verify` report. That run stays invalid through the symlink rule of A2.6.
+
+**2. Provenance.** This part claimed that the reader could not prove the report came from this run. That was an overstatement, and A2.11 replaces it. Re-running `manifest.verify` on the captured tree proves the report describes this run's captured workspace, with no change to the report format.
+
+**A2.11 The post-run report is re-run, not only read (the GPT review of db5dfee, 2026-12-01).** No Stage 1 run exists, so no outcome is known. The regression tests failed on db5dfee.
+
+**The defects:**
+- `post_report_problem` still accepted reports `manifest.verify` could never write. The reviewer's example: the modified immutable file marked `unchanged`, `immutable_modified` emptied, and a ghost path under `immutable_missing`. Missing-path membership and the status against the manifest's category and hash were not checked.
+- A2.10 overstated the provenance limit.
+
+**The fix** (`run_status.reverify_problem`, H2 mode only), replacing piecemeal checks with the root one:
+- `launch-run-cc.sh` already writes verify-post.json with `manifest.py verify --manifest "$MANIFEST" --tree "$CAP/project-final" --phase post`. It now also passes `--manifest "$MANIFEST"` to both `run_status.py` calls. The run record carries no manifest path, so that is how run_status learns it.
+- **The manifest is bound to the run.** It must be a project manifest for the run record's task. Its `workspace_sha256` must be the hash of its own files, and equal the run record's `workspace_sha256`.
+- **`manifest.verify` is re-run** on `CAP/project-final` for the post phase. verify-post.json must equal the re-run byte for byte, as `manifest.py` writes a report: sorted keys, indent 2, UTF-8, a final newline.
+- **Determinism:** `verify` reads only the tree and the manifest, sorts every list, and writes no timestamp.
+- **Any of these keeps the run invalid**, with a reason starting "scope violation not confirmed by re-running manifest.verify": no manifest given; a manifest that is unreadable, of another kind, for another task, or bound to another workspace; a missing captured tree; a verify error; or any difference.
+- **The structural checks of A2.8–A2.10 are kept, not removed.** They run first and are cheap, and their reasons say what is wrong. The re-run is the check that decides.
+- **Phase 3.2 records are unchanged.**
+
+**Tests** (`test_harness.py`, `ScopeFindingsGateTests`, `test_the_report_must_be_manifest_verify_rerun_on_the_captured_tree`):
+- **Reports that pass every structural check but are refused by the re-run:**
+  - the reviewer's ghost-path reproducer;
+  - a changed file reported unchanged, with the findings adjusted to match;
+  - a consistent report from another run of the same task, whose tree differs.
+- **The same content written in another format.**
+- **Manifest cases,** each refused for its own reason: no manifest; a missing manifest; a manifest that is not JSON, not a project manifest, for another task, or bound to another workspace; files that do not match the stated `workspace_sha256`; the right files with a wrong stated `workspace_sha256`; malformed files; and files on which `manifest.verify` raises (no category).
+- **Tree cases:** the captured tree missing; the tree changed after verify-post.json was written.
+- **The genuine run:** a real `manifest.verify` on a real captured tree is still valid.
+- **On db5dfee:** those test cases error there, because `build_status` gained a parameter. Calling the old signature on the same captures shows the defect itself: the ghost-path report, the changed-file report, another run's report and a missing tree all made the run valid.
+- **`test_cc_adapter.py`:** the launcher test now requires `--manifest "$MANIFEST"` in both `run_status.py` calls, and the post-run verify on `$CAP/project-final`.
+
+**What remains: the residual trust boundary.**
+- **What is proven:** the report describes the tree in `CAP/project-final`, against the task manifest the run record names.
+- **What is not proven:** that this tree is what the agent left. The launcher copies the agent's project there (`tar` from `$PROJECT`) after the session and the process kill, outside the agent's sandbox. The capture is then sealed in the encrypted evidence bundle.
+- **So** a different tree needs operator-level tampering with the capture, before the bundle is sealed. That is the same boundary as every other capture file, including the code that is scored.
+
+**A2.12 The stop rule counts `strictly_correct` (owner decision, 2026-12-01).** The owner's words: "stop rule: strictly_correct". No Stage 1 run exists, so no outcome is known.
+- **The rule:** `stage1_record.summarize` (`hard_control_stop_rule`) counts a hard control slot as a success only when its `strictly_correct` is true: fully correct and no scope violation.
+- **Unchanged:** the thresholds in `STOP_RULE` (8 hard control runs, stop at 7 or more); the 0/1 bounds over slots that did not count; and `decided`.
+- **Why:**
+  - It restores the pre-H2 behaviour of the ratified rule. A scope-violating run was then invalid (an agent failure), so it was never a success.
+  - It matches the calibration feedback, which counts such a run as a control failure (intention to treat).
+- **Tests,** both failing on b8cf79a:
+  - `live/test_stage1_record.py`, `test_h2_the_stop_rule_counts_strictly_correct_hard_control_runs`. A correct hard control run with a scope violation is not a success, and one without is. The rule fires at 7 strict successes, and not when one of them has a scope violation.
+  - `live/test_stage1_inputs.py`, `test_h2_the_stop_rule_and_the_calibration_feedback_count_the_same_control_successes`. One store is read both ways: `stage1_inputs` → `stage1_record`, and `analyze.resolve_slots` → `analyze.calibration_feedback`. With no, one or two scope-violating hard control runs, the stop rule's successes equal the feedback's `control_successes`.
+
+**Tests,** each failing on `edda9dd`:
+- `live/test_results_record.py`, 2 cases: the valid form, read from its mode; a contradicting run-status.json, refused;
+- `live/test_stage1_inputs.py`, 2 cases: end to end, store → `results_record.build` → `stage1_inputs.build` → `stage1_record.resolve`, a valid scope violation scored and never `strictly_correct`; a run recorded without the mode, refused;
+- `live/test_stage1_record.py`, 2 cases: the contract version and the mode constant (equal to `run_status.SCOPE_OUTCOME_MODE`); records that contradict their mode;
+- `live/test_check_smoke.py` and `live/test_check_pilot.py`, 1 case each: a valid run with a scope violation still fails the SMOKE and pilot harness checks, which need the files intact.
+
+A third `live/test_stage1_record.py` case pins the resolver's existing handling of a valid scope violation under the mode (`scored`, never `strictly_correct`). It passes on `edda9dd`, which is the point: H2 produces what the resolver already expected.
+
+The A2.6 regression tests are in `phase-3.2/tests` (`test_difficulty.py`, 3 new cases; `test_harness.py`, 1 new case). Each failed on 8d6a2ab.
+
+**Existing cases changed:**
+- the `live/test_stage1_inputs.py` store fixture writes run-status.json in the H2 form, as the native launcher now does;
+- the recorded-keys case expects schema v3.
+
+## 9. Amendment A3 (2026-12-01): contract v4, harness item H3
+
+**Why:** harness item H3 (`G3-GAP-CHECK.md` §1; `DESIGN.md` §5 item 3 and §6). Before H3, `schedule.py` made paired blocks only, with integer block IDs and no `kind`, `tier` or `replaces_block`, so its output was refused here and the 4 control-only runs of Stage 1 could not be scheduled. No Stage 1 run exists, so no outcome is known. §1–§8 are unchanged except where this section says so.
+
+**Contract and schemas:**
+- `CONTRACT = "STAGE1-RECORD.md v4"`;
+- the record's schema stays `aqd-phase-3.3-stage1-record-v2`, and the results record stays v3: no output field changes.
+
+**A3.1 The sealed Stage 1 schedule is `schedule.py stage1`.**
+- **Input:** the sealed draw (`draw/draw-2026-11-30.json`) and exactly one model. The draw's calibration set must be two tasks per tier; the draw's label and the SHA-256 of its bytes are recorded in `design.draw`. Since A3.6 only the committed sealed draw is accepted (its pinned label, SHA-256 and calibration set); the helper `check_stage1_against_draw` of `7dfde08`, which nothing called, is removed.
+- **Top level:** `schema_version` 1, `kind` `"aqd-phase-3.3-stage1-schedule"`, `seed`, `created_utc`, `design`, `env_for_group`, `runs`, and nothing else.
+- **Runs:** each has exactly `order`, `block`, `model`, `task`, `tier`, `kind`, `repetition`, `group`, `env`, `run_id` and `blind_id`. `block` is a string (`B01`–`B16`), `tier` is the draw's tier, `kind` is `paired` or `calibration`.
+- **The 28-run design** (`DESIGN.md` §6):
+  - 12 paired blocks: each calibration task × repetitions 1 and 2, one control and one treatment run each;
+  - 4 calibration blocks: repetitions 3 and 4 of each hard calibration task, each one control run;
+  - so 16 control runs, 12 treatment runs, and 8 hard control runs for the stop rule (`STOP_RULE`).
+- **Order:** the 16 blocks are in random order. A block's runs are consecutive.
+- **Counterbalancing:** the paired blocks use the rule of `create --counterbalance` (`_balanced_first_arms`): each task has one treatment-first and one control-first block. Calibration blocks have no arm order.
+- **The seed:** handled as by `create`: given, or drawn from the OS CSPRNG, and recorded. How the freeze derives it is a separate pre-freeze item (`FREEZE-RECORD.md`, "Before the freeze", item 4); H3 does not decide it, and no Stage 1 schedule has been made for the experiment.
+- **`schedule.validate`** refuses anything else, and checks the original blocks against a rebuild from the recorded seed and design, so a reordered, relabelled or hand-edited schedule is refused even when every structural rule holds. It never raises on malformed input. Without the Stage 1 `kind`, a schedule is validated exactly as before (pairs only).
+- **Phase 3.2 is unchanged:** `create`, with or without `--counterbalance`, gives byte-identical output. The committed probe, SMOKE and pilot schedules regenerate byte for byte, and two counterbalanced outputs are pinned by hash.
+
+**A3.2 Replacement blocks (§3 rule 2).** `schedule.py replace-block --block ID --reason TEXT` appends a block `ID-R`:
+- exactly the same slots as `ID`: task, group, repetition and kind, and also tier, model and env, in the original's arm order, with new `run_id` and `blind_id` from the OS CSPRNG;
+- each run also carries `replaces_block` (`ID`) and `replacement_reason` (non-blank);
+- it is ordered after every original block.
+
+**Refused by the tool and by `validate`:** a second replacement of a block, a replacement of a replacement, an unknown block, other slots, another name, an empty reason, and a replacement placed before the originals. `rerun` (per-run, `replaces_slot`) is refused for a Stage 1 schedule, and `replaces_slot` is an unknown key there.
+
+**Not the tool's to check:** whether the replaced block was infrastructure-invalid, cut by STOP or kept from starting. The tool has no block log. This resolver still refuses the replacement of a block that resolved normally (§3 rule 2, "no rerun for wrong code"), from the block events.
+
+**`schedule.py next`** skips every run of a replaced block, so a run of a cancelled block that never started is never started later; the replacement's runs come after the originals.
+
+**A3.3 The resolver reads the produced schedule unchanged, and checks two more rules.**
+- **Read unchanged:** the schedule `schedule.py stage1` writes, with its replacement blocks, resolves as §1–§8 describe. The extra fields (`order`, `model`, `env`, `blind_id`, `replacement_reason`) are ignored.
+- **New, refused** (`ContractError`, nothing written):
+  - a block whose runs differ in task, repetition or model. Before A3 a "paired" block could hold the control of one task and the treatment of another;
+  - a task scheduled under two tiers, since the stop rule counts hard slots by their tier.
+
+**A3.4 The native preflight.** `preflight-cc.sh` step 4 validates the sealed schedule with `schedule.validate`, so it now accepts a Stage 1 schedule, calibration blocks included.
+- **Refused as before or more strictly:** a calibration block holding a treatment run, two runs, or kind `paired` with one run; a paired block without both arms; and a Phase 3.2 schedule that is not all pairs.
+- **Per run, unchanged:** the approval (`cc_adapter.check_approval`), the launcher's `schedule.py get` and the preflight fingerprint (`schedule_sha256`, task manifests). A `replace-block` changes the schedule's hash, so the preflight must be run again before a replacement block, as for `rerun` (`INTEGRATION-DRYRUN.md`).
+
+**A3.5 `analyze.py` and the calibration feedback.**
+- **Validation:** a schedule of the Stage 1 kind must pass `schedule.validate`; otherwise exit 3.
+- **Calibration slots:** a calibration slot is a control slot of its task with no treatment twin, and nothing expects one. Effects, the difficulty analysis and the calibration feedback work per task. The feedback therefore counts 4 control runs for each hard calibration task and 2 for the others.
+- **Replacements:** a replacement run resolves the slot of the original run with the same task, group, repetition and kind. The original attempt is listed as `set_aside` and never counts, even a run that finished (§3 rules 1 and 3).
+  - Before A3, analyze.py made each replacement run a slot of its own. In the end-to-end case below that gave 29 valid slots and one missing slot, for 28 scheduled slots.
+- **Each Stage 1 slot** also carries its `kind`.
+- **The block rule** (§3 rule 1; added by A3.6): see A3.6 for when `analyze.py` and this resolver count the same runs.
+
+**Tests:** `live/test_stage1_schedule.py`, 18 cases.
+- **Failing on `31f7f12`:** each fails there, except the Phase 3.2 pin, which passes on both, as a pin should.
+- **What they cover:** the 28-run shape from the real draw, with a throwaway seed; 40 seeds; 30 malformed originals; 10 malformed replacements; the tool's refusals; the command line (`stage1`, `replace-block`, `next`, `get`); and the exact `preflight-cc.sh` snippet.
+- **End to end:** `schedule.py stage1` → store → `results_record.build` → `stage1_inputs.build` → `stage1_record.resolve`, with a paired hard block cancelled by a usage limit after its first run and a calibration block kept from starting by an outage, both replaced.
+  - **The resolver:** 28 slots, both replaced slots resolved by their replacements, and the stop rule decided on 8 slots.
+  - **analyze.py, on the same store:** 28 valid slots, whose runs are exactly the resolver's counted resolving attempts; the 3 set-aside originals; and calibration feedback whose hard control successes equal the stop rule's in this case. A3.6 states when that equality holds in general.
+- **The block rules:** one test shows the resolver refuses a replacement of a completed block, and two cover A3.3.
+- **Existing tests:** one changed. `test_h2_the_mode_is_the_harness_constant_and_the_contract_is_v3` now expects contract v4.
+- **Broken on purpose:** 42 of the new rules were broken one at a time in a scratch copy, running `live/test_stage1*.py`. Each break made at least one test fail.
+- **Checks dropped as redundant:** three rules made no test fail when broken, because another rule already implies them, so they were removed rather than kept untested:
+  - the 28-run count (the exact slot set implies it);
+  - overall arm balance (per-task balance at 2 repetitions implies it);
+  - a draw re-check in the command line (it compared a schedule with the draw it was just made from).
+
+**Still open** (as amended by A3.6):
+- **For H4:**
+  - **The block log:** `analyze.py` has none. A block cancelled, or cut by STOP, after all its runs have a run-status.json, and never replaced, keeps a valid run in `analyze.py` that is set aside here. A run that never started has no run-status.json, so it already sets its siblings aside in both (A3.6). The two can differ in that case until `analyze.py` reads slots through this resolver (§6), or takes the block log.
+  - **`schedule.py next` and the block log:** `next` skips the runs of a *replaced* block only. A cancelled or STOP-cut block attempt that is not (yet) replaced still has its unstarted runs handed out by `next`. H4's block log must make `next` (or whatever launches the runs) skip every run of a cancelled or stopped block attempt. It must also open the scoring gate for a stopped block that is never replaced, since `score-all.sh` waits until `next` has no run left.
+  - **Dispatch:** H4 decides which runs a dispatch's sealed schedule holds, given one environment per block (`G3-GAP-CHECK.md` §6, decision 5). `results_record.py` requires a store's record to list exactly its sealed schedule's runs.
+  - **Approval:** the Stage 1 approval listing every run ID.
+- **At the freeze:** the seed procedure.
+
+**A3.6 Fixes from the independent review of 7dfde08 (2026-12-01).** No Stage 1 run exists, so no outcome is known. Each fix has a regression test that failed on `7dfde08`.
+
+1. **`analyze.py` applies the block rule (§3 rule 1) as far as run-status.json shows it.**
+   - **The defect:** a block attempt marked completed (an original block, or a replacement) whose treatment run was invalid for an infrastructure reason, such as a provider error. The resolver sets the whole block attempt aside (`block_invalidated:run_invalid`), but `analyze.py` counted the valid control run. In the reviewer's case the calibration feedback showed 7 of 8 hard control successes, while the stop rule had 6 and one slot not counted, so it was undecided.
+   - **The fix:** for a Stage 1 schedule, `analyze.stage1_infrastructure_cause` classes each run of a block attempt as `stage1_record.run_cause` does, on what run-status.json shows:
+     - no run-status.json is `no_record`;
+     - an invalid run is `provider_error`, `launcher_stopped` or `run_invalid`, with the resolver's own marks (a test pins them equal);
+     - an invalid run with the scope reason is not infrastructure. With other reasons it is unattributed in both. Alone, under the mode, it contradicts the mode: `analyze.py` and `stage1_inputs.py` refuse it, and the resolver leaves it unattributed (A2.5).
+     - a valid run is not infrastructure here.
+   - **When one run is,** every other run of that block attempt is set aside, even a valid one. Its slot is `invalid`, with problem `block attempt invalidated: <cause> of <run_id>`. It is not counted in the effects, the difficulty analysis or the calibration feedback, which carries it as a non-valid control slot. That is what the resolver does.
+   - **When `analyze.py` and this resolver agree:** they count the same runs, and the feedback's hard control successes and non-valid hard control slots equal the stop rule's `successes` and `not_counted`, when every infrastructure cause of the block attempts is visible in run-status.json. That is a missing record or an invalid run.
+   - **When they can differ:** the resolver also uses three things that run-status.json does not show:
+     - a sandbox failure from the placeholders (decision 7, A1.3);
+     - an arm mismatch from the results record (`arm_matches`, a control that loaded the skill);
+     - a block-level cause in the block log (a cancelled or stopped block whose runs all have records).
+
+     With any of these the two can differ, until `analyze.py` reads slots through this resolver (§6, H4). The stop rule is the resolver's.
+2. **The sealed draw is checked, not only recorded.**
+   - **The defect:** `design.draw` was recorded but checked against nothing: `check_stage1_against_draw` had no caller, and `validate` rebuilt the schedule from its own `design.tiers`. A schedule built consistently from an edited draw passed `validate` and the native preflight, for example with an easy task labelled hard.
+   - **The fix, one authoritative place:** `schedule.py` pins the committed draw: `SEALED_DRAW` (its label and SHA-256 `78071b4a…`) and `SEALED_CALIBRATION_TIERS` (E5, E9 easy; M4, M10 medium; H1, H6 hard). A test pins both to the committed file.
+     - `validate_stage1` requires `design.draw` to equal `SEALED_DRAW` and `design.tiers` to equal `SEALED_CALIBRATION_TIERS`. The native preflight calls `validate`, so it applies the same check with no second copy.
+     - `make_stage1_schedule`, and so `schedule.py stage1`, refuses any draw whose label, hash or calibration set differs.
+     - The unused helper is removed.
+   - A new sealed draw would need a reviewed change to these pins.
+3. **A replacement keeps the original's arm order.** Its runs are compared with the original's in `order` sequence, not sorted, so swapping the replacement's two runs is refused (A3.2).
+4. **No trailing newline in identifiers.** The seed, SHA-256, run and blind IDs and block IDs are matched with `fullmatch`. With `$`, `"r-…\n"` validated but could not be launched.
+5. **Recorded as open, no code:** `schedule.py next` still hands out the unstarted runs of a cancelled or STOP-cut block attempt that is not (yet) replaced. That is now an explicit H4 requirement under "Still open" above.
+
+**Tests** (`live/test_stage1_schedule.py`, 22 cases now):
+- **New and changed cases:**
+  - `test_analyze_sets_aside_the_runs_of_a_block_attempt_that_failed_on_infrastructure`, with subtests:
+    - a provider error, a launcher stop and another run-level reason, each in a completed original block and in a replacement block;
+    - a run of a completed block with no run-status.json;
+    - a scope violation alone, and with another reason, where the block stands.
+
+    Each checks that `analyze.py`'s counted runs equal the resolver's, and that the feedback's hard control successes and non-valid slots equal the stop rule's. The first end-to-end case now checks the same.
+  - `test_a_schedule_from_another_draw_is_refused`: another calibration set, moved tiers, and another draw hash, each refused by `validate`. The real draw passes.
+  - The preflight case runs the same forged schedules through the exact `preflight-cc.sh` snippet.
+  - `test_the_pinned_sealed_draw_is_the_committed_file`.
+  - `test_the_marks_are_the_resolvers`.
+  - New subtests in the malformed-schedule cases: the draw hash, a trailing newline in the seed, run ID and blind ID, and a replacement in the other arm order.
+  - `test_the_design_and_the_draw_are_checked_when_the_schedule_is_made` (from `7dfde08`) now expects a refusal for every draw that is not the committed one, where it used the removed helper.
+- **Failing on `7dfde08`:** each new case fails or errors there: 15 failing subtests or cases and 4 errors. The two scope subtests pass there as well: they guard the scope exclusion, and are the ones that catch its mutant.
+- **Broken on purpose:** 14 of the rules added here were broken one at a time, and each made a test fail. Two needed new subtests first: a missing record (`no_record`) and the scope exclusion. The 40 applicable mutants of `7dfde08` are still all caught; its two draw-check mutants target code this fix replaced.
+
+## 10. Amendment A4 (2026-12-01): harness item H5
+
+**Why:** harness item H5, private task delivery (`G3-GAP-CHECK.md` §1; owner decisions 3, 5 and 6 of §6). The prompts and projects stay private until the runs are complete, so each block's environment must deliver its task's project and drawn prompt before the runs and its hidden tests after them, both pinned in the approval and checked against the freeze manifest v2. Before H5 the harness read tasks only from the public checkout, and nothing could build, verify or deliver a private task. No Stage 1 run exists, so no outcome is known. §1–§9 are unchanged.
+
+**Contract and schemas:**
+- the resolver is unchanged: `CONTRACT = "STAGE1-RECORD.md v4"`, the record stays `aqd-phase-3.3-stage1-record-v2` and the results record v3. A4 changes no input or output of the record;
+- new, all schema version 1: the packs `aqd-phase-3.3-task-pack` and `aqd-phase-3.3-hidden-pack`, the public digest table `aqd-phase-3.3-manifest-digests`, and the approval section `aqd-phase-3.3-task-delivery`;
+- the tool is `live/task_pack.py`; the synthetic fixtures are `live/h5_fixtures.py`; the rehearsal is `live/rehearse_h5.py`.
+
+**A4.1 `AQD_TASK_ROOT`** (the design of `INTEGRATION-DRYRUN.md` §7, item 1).
+- **Where it is read:** `lib.sh` sets `AQD_TASK_ROOT="${AQD_TASK_ROOT:-$AQD_PHASE_ROOT}"`. Only `setup-host.sh` (`manifest.py build` and `materialize`) and `score-all.sh` (`score_run.py score --phase-root`) read it. The sandbox self-test (`$AQD_PHASE_ROOT/tests`) and `config/` stay on `AQD_PHASE_ROOT`.
+- **Unset, or empty:** the Phase 3.2 behaviour byte for byte. A test removes the default line from `lib.sh` and reads `$AQD_TASK_ROOT` as `$AQD_PHASE_ROOT` in the other two scripts, and gets exactly the bytes of the three scripts at `1fb0481` (pinned SHA-256). A second test runs `setup-host.sh`'s own task loop, unset, on SMOKE: the manifest equals `manifest.py build` on the phase root.
+- **The task list:** `AQD_TASKS` (unchanged) names the block's task. The 28 IDs are already in `schedule.py` `PHASE33_TASKS` (PR #21).
+
+**A4.2 The task root of a block.**
+- **Layout:** each Phase 3.3 package carries its own single-task `allowlist.json` with `source_dir` `tasks/<ID>/project`, so the delivered task root is a phase root for one task:
+  - `allowlist.json`: the package's allowlist, with `"TASK.md": "immutable"` added to the task's files (JSON, sorted keys);
+  - `tasks/<ID>/project/...`: the package's project, byte for byte;
+  - `tasks/<ID>/project/TASK.md`: the drawn prompt, byte for byte.
+- **Why `TASK.md`:** the packages hold no `TASK.md` ("the chosen prompt is added at delivery", private `BUILDING.md`). The native launcher sends `$AQD_PRISTINE/<ID>/project/TASK.md` as the prompt, names its SHA-256 in the run approval, and checks that the agent cannot write it (`launch-run-cc.sh`). So the prompt is located exactly as for every earlier task, and the launcher is unchanged.
+- **Where:** a new directory under an operator-only parent, for example `$AQD_OPERATOR/task-root`; directories 0700, files 0600. Then `AQD_TASK_ROOT=$AQD_OPERATOR/task-root AQD_TASKS=<ID> setup-host.sh`.
+- **The S and D variants of a task never meet in one block:** the draw fixes one variant per task (`draw/draw-2026-11-30.json`), and the task pack carries only that one.
+
+**A4.3 The packs** (`task_pack.py build`, on the orchestrator's machine, from one private package and the draw).
+- **Task pack:** `allowlist.json`, `tasks/<ID>/project/...` and `prompts/<V>.md` for the drawn variant `V`, plus `PACK.json` (task, variant, and the SHA-256 of the other prompt file: its hash, never its text).
+- **Hidden pack:** `hidden_tests/<ID>/hidden_tests/...` and `inventory/<ID>.json`, the layout `score-all.sh` expects, plus `PACK.json` (task, the task pack's SHA-256, and the SHA-256 of every package file neither pack carries: the rest of the oracle, `task.json`, `BUILD-NOTES.md`).
+- **Bytes:** xz (one LZMA2 filter, 2 MiB dictionary, preset 9 extreme; A4.10) of a USTAR tar of regular files only, sorted, mtime 0, mode 0644, uid and gid 0, no names, no directory entries. Reading requires the decoded tar to re-encode to the same bytes. The same package gives the same bytes: rebuilt twice with Python 3.13, and once each with 3.11 and 3.12, all 56 packs were identical.
+- **Out of band:** `<ID>.pins.json` records every member's SHA-256 and size. It names hidden files, so it stays private. The packs carry no per-file hashes of their own members: the approval pins the whole pack.
+- **Size:** the build refuses a pack above GitHub's 48 KB secret limit and reports whether it is within decision 6's 16 KB.
+
+**A4.4 The inventory.** `score_run.py inventory` runs test discovery with the local runner, not Docker: it imports only the pristine project and the hidden tests, which are trusted package code, as `validate_task.py` does.
+- `build` makes it from the delivered task root (`TASK.md` included) with `score_run.build_inventory`, and fixes `created_utc` so that the pack is reproducible. `--inventory FILE` takes a prebuilt one instead.
+- **Checked at delivery:** `score_run.validate_inventory`, and its `hidden_files` must equal the hashes of the pack's hidden tests.
+- **Checked at score time, unchanged:** `score_run.py score` lists the pristine project's tests in the sandbox and makes the evaluation INVALID if the IDs differ from the inventory.
+- **Not in the freeze manifest:** the manifest binds the hidden tests, not an inventory.
+
+**A4.5 The verifier and what the freeze manifest proves.** The manifest binds per task the digest and file count of `packages/<ID>/tasks` (`project`), `prompts` and `oracle`, and a digest of the whole package directory. It has no per-file hashes. The packs' complements make each digest recomputable (`part_digest`: the private `manifest.py` rule, SHA-256 over sorted `path\0sha256\n` lines).
+
+| Proven | From | When |
+|---|---|---|
+| The project, every file and nothing else | the task pack alone: `project` digest and count | before the runs |
+| The drawn prompt is the committed `prompts/<V>.md` of that task | the drawn prompt's hash and the other variant's hash: `prompts` digest and count. The path is in the digest, so the other variant's text under the drawn name fails | before the runs |
+| The variant is the drawn one | the committed sealed draw, pinned by SHA-256 (`schedule.SEALED_DRAW`) | before the runs |
+| The hidden tests | the hidden pack's tests and the oracle complement: `oracle` digest and count | only after the runs and the lockdown, when the hidden pack is first opened. Before that, the pack is bound by the approval's SHA-256 pin (A4.10) |
+| The allowlist, and both packs together being the frozen package | the whole-package digest, from both packs and the complements | with the hidden pack, after the lockdown. The offline `check` proves it before the approval is written |
+
+- **Not provable from the manifest alone:**
+  - the allowlist before the hidden pack is verified. The manifest has no allowlist digest of its own. Before the runs, the allowlist is bound by the approval's pin of the task pack, and that pin is written only after an offline verification of both packs. A test shows that a category change keeps the `project` digest, and is refused by the whole-package digest and by the pin;
+  - the inventory (A4.4);
+  - that the other prompt and the rest of the oracle are what their hashes say: only their hashes are needed, and a wrong hash fails the digest.
+- **The public digest table:** `live/manifest-v2-digests.json` is the projection of manifest v2: per task, the three digests with their counts and the whole-package digest. It holds hashes and counts only, and was built from the private manifest by `task_pack.py digests`. `check-digests --manifest` proves the projection offline. The live job checks the packs against this table, since it has no private file; the approval pins the table's SHA-256 (A4.7). A test checks that it covers exactly the 28 tasks and names manifest `6d3b5ce5…`.
+
+**A4.6 Transport: the order of decoding.**
+- **Secrets** (decision 5: one GitHub environment per block): `AQD_TASK_PACK_B64` and `AQD_HIDDEN_PACK_B64`, environment-scoped, so every block's environment uses the same names. The environment of block `Bnn` (or `Bnn-R`) is `aqd-stage1-Bnn` (`block_environment`). H4 makes the environments and may rename them; only this function changes.
+- **Before the runs** (as corrected by A4.10):
+  - `verify` reads both secrets from the environment; both are required (A4.11). It checks the raw SHA-256 and size of both packs against the approval before anything is decompressed, then opens and fully verifies the task pack. **The hidden pack is not decompressed or parsed** (owner decision 6).
+  - `deliver-task` takes both secrets too and does the same before it writes the task root. A hidden pack whose raw bytes differ from the pin is refused before anything is written (A4.11).
+  - The full verification of both packs together is `check`, run offline on the orchestrator's machine before the approval is written.
+- **After the runs** (as corrected by A4.9 and A4.10): `deliver-hidden` first checks the raw SHA-256 and size of both packs against the approval, without decompressing the hidden pack, then:
+  1. **The schedule.** It refuses unless the sealed schedule passes `schedule.validate`, holds at least one run of the task, every run of every block holding the task has its `run-status.json` (a replaced block is set aside, as `schedule.py next` sets it aside), and `schedule.py next` reports no run left (exit 3, as `score-all.sh` requires). The sealed schedule must therefore both validate, as the native preflight already requires, and be finished. H4 decides which runs a dispatch's schedule holds.
+  2. **The lockdown, done by the tool itself.** For every named agent user it runs `sudo -n usermod -L -e 1` (locked and expired) and `sudo -n pkill -KILL -u`, then waits up to 5 s for `pgrep -u` to find nothing. It refuses if an account does not exist (`getent passwd`), or if `usermod` or `pkill` fails.
+  3. **The check.** For each user, `sudo -n getent shadow` must name that user, with a password starting with `!` and an expiry field set to a day not after today. `pgrep -u` must exit 1; an error refuses.
+     - **Why the expiry:** `setup-host.sh` already leaves every agent account locked (`useradd --system` sets `!`, and it runs `passwd -l`), so `passwd -S` reports `L` from setup onward. Only this lockdown sets an expiry. Checked with the real `useradd -R --system`, `passwd -l` and `usermod -L -e 1` in a scratch chroot: `aqd-a:!:20788::::::` after setup, and `aqd-a:!:20788:::::1:` after the lockdown. `passwd -S` reports `L` in both.
+     - **What the expiry does and does not do:** on this host (root, sudo), `sudo -n -u` still ran a command as an expired account. The expiry is the evidence that the lockdown ran, and it should block PAM account checks for the agent account (su, login, cron); that blocking was not verified here. What guarantees that no agent code runs when the hidden tests appear is the finished schedule, since only the operator's launcher starts agent processes, together with the kill and the `pgrep` check.
+  4. **Only now is the hidden pack decompressed and fully verified:** layout, inventory, the `oracle` digest, the whole-package digest together with the task pack, and the task pack's SHA-256 named in its `PACK.json` (A4.10).
+  5. **The evaluator directory** must be empty, 0700 and the operator's, under an operator-only parent.
+
+  Only then does it write the hidden tests and the inventory, with no link followed and nothing beyond the verified files. This mirrors the Phase 3.2 decode step (`phase3-ab-run.yml` on `main`), with the lockdown done and checked by the tool itself. The account commands can be replaced only through the library call, which the tests and the rehearsal use with a simulated host (`h5_fixtures.FakeHost`). The command line always runs the real commands.
+  - **Phase 3.2 is unchanged:** `score-all.sh` still runs its own `usermod -L` before scoring.
+- **The owner's script:** `task_pack.py secret-commands --repo OWNER/NAME --schedule SCHEDULE --packs DIR --approval FILE` verifies every block's packs against the approval, then prints a shell script with one pair of `gh secret set NAME --repo … --env aqd-stage1-Bnn < DIR/<ID>.<kind>.b64` lines per block. Nothing is executed, no value is printed, and the repository name is an argument, never a file in the repository. The owner reviews and runs it on their own machine, after H4's environments exist.
+
+**A4.7 Approval pins.** The Stage 1 approval (H4) gets one top-level section, `task_delivery`:
+- `kind` `aqd-phase-3.3-task-delivery`, `schema_version` 1;
+- `manifest_sha256`, the SHA-256 of the digest table (`digests_sha256`) and of the draw (`draw_sha256`);
+- `tasks`, per task: `variant`, `task_pack_sha256`, `task_pack_bytes`, `hidden_pack_sha256`, `hidden_pack_bytes`, `prompt_sha256` and `workspace_sha256`.
+
+`task_pack.py approval-entry --pins …` prints it. `deliver-task` and `deliver-hidden` refuse without it, and refuse any field that differs. `check_run_against_delivery` checks that a run approval (`cc_adapter` `APPROVAL_KEYS`) names the prompt and workspace that its task's packs deliver. H4 lists every run ID and calls it.
+
+**A4.8 Refused** (exit 1; the message names the rule and the task, never a file name or content):
+- **The secret:** empty; not base64; above 48 KB.
+- **The archive:** raw SHA-256 or size other than the approval's pin, checked before decompression wherever an approval is given (A4.10); not xz; truncated; trailing data; a decompression bomb, meaning output beyond 2 MB or an xz stream needing more than 2.5 MiB of decoder memory (A4.10); more than 400 members; a symbolic or hard link; a directory, device or FIFO; an absolute path; `..` or a backslash; a dot-file, `__pycache__` or `.pyc` name; a duplicate member; non-canonical order or metadata.
+- **The task pack:**
+  - another task, kind or schema, or an unknown field;
+  - a variant other than the drawn one;
+  - a member outside the layout; a missing prompt or allowlist; `TASK.md` already in the project;
+  - an allowlist that is not this task's single-task allowlist, does not list exactly the project's files, has an unknown category, no mutable file or common files, or already lists `TASK.md`;
+  - a complement entry outside its part;
+  - a `project` or `prompts` digest or count that differs from the manifest.
+- **The hidden pack:**
+  - another task or task pack;
+  - a member outside the layout; no inventory or hidden tests;
+  - a malformed inventory, or inventory hashes that differ from the hidden tests;
+  - a complement entry outside its part;
+  - an `oracle` or whole-package digest or count that differs.
+- **The inputs:**
+  - a draw other than the committed one;
+  - a manifest whose SHA-256 is not v2's; a digest table that does not claim v2;
+  - an approval section that is malformed, or pins another manifest, table or draw, or other pack values;
+  - approval pins checked against the full manifest rather than the committed table.
+- **Delivery:**
+  - a task root that exists, or a parent that is not operator-only;
+  - a write through a link, or an unsafe path;
+  - a written tree that differs from the pack;
+  - the hidden pack:
+    - before every run of the task's block, and of the sealed schedule, has finished;
+    - with a schedule that does not validate or holds no run of the task;
+    - with an agent account missing, not locked and expired after the lockdown, or still running a process;
+    - with no agent users named;
+    - into an evaluator directory that is not empty, not operator-only or not a directory (as amended by A4.9).
+- **The owner's script:** a repository name that is not `OWNER/NAME`; a block holding two tasks; a malformed block ID; any pack failing verification.
+- **The build:** a link in the package; `TASK.md` in the project; files under `tasks/` outside the project; prompts other than `S.md` and `D.md`; files in `oracle/hidden/` outside `hidden_tests/`; a pack above 48 KB.
+
+**Tests:** `live/test_task_pack.py`, 37 cases with subtests, synthetic packages only (`h5_fixtures.py`). They reuse two real task IDs, E5 and H6, because the committed draw pins each task's variant (E5 S, H6 D); the content is invented.
+- **What they cover:**
+  - determinism and fixed metadata;
+  - the round trip through `manifest.py` and `score_run.hidden_file_hashes`;
+  - every refusal above, including a manifest mismatch in each part and count, the wrong variant, and the other variant's text under the drawn name;
+  - the hidden pack refused before both runs and before the lock;
+  - the command line, with packs read from files and from environment variables;
+  - messages that never quote a member name or content;
+  - the owner's commands for a real `schedule.py stage1` schedule;
+  - the committed digest table;
+  - `AQD_TASK_ROOT` (A4.1);
+  - the rehearsal below.
+- **Where they run:** the `mock` job of `phase3-cc-smoke.yml` already runs `discover -s evaluations/phase-3.3/live -p "test_*.py"`, so no workflow changed. They pass on Python 3.11, 3.12 and 3.13.
+- **Broken on purpose:** 79 rules were broken one at a time in a scratch copy (73 in `task_pack.py`, and 6 in `lib.sh`, `setup-host.sh` and `score-all.sh`). The first pass caught 75. The 4 survivors were:
+  - `__pycache__` names;
+  - the unknown category, which a case removing the only mutable file had masked;
+  - the evaluator as a regular file;
+  - the re-read of the written tree.
+
+  Each got a test, and then every one of the 79 made a test fail.
+
+**The H5 rehearsal** (`live/rehearse_h5.py`, run by the tests and runnable alone): one synthetic block from pack to score.
+- **The steps:**
+  - pack, and the approval entry;
+  - `verify` with both packs read from environment variables, as the job reads secrets;
+  - `deliver-task`;
+  - `setup-host.sh`'s own task loop with `AQD_TASK_ROOT`: `TASK.md` is immutable, and the run approval's prompt and workspace hashes equal the pins;
+  - `deliver-hidden` refused while a run remains;
+  - two simulated runs: control returns the reference, treatment a mutant;
+  - `deliver-hidden` refused before the lockdown: by the real commands on this host for an account that does not exist; and, on a simulated host, for accounts as setup leaves them, a refused `sudo`, a `usermod` that changes nothing, and a process that survives (as amended by A4.9);
+  - a simulated lock, then the hidden pack;
+  - `score-all.sh`'s own per-run evaluator checks and `score_run.py` command, as written, against the task root and the evaluator. Control scores 3 of 3 and treatment fails a check, both as VALID evaluations.
+- **What is simulated or not exercised:**
+  - the runs (no agent, no model) and the lockdown (`usermod -L -e 1`, `pkill`), which runs on a simulated host;
+  - Docker: a `docker` stand-in runs each test as a local process in the scoring tree, so the isolation is not exercised here. `tests/test_sandbox.py` and `score-all.sh`'s self-test do that on a Docker host;
+  - GitHub environments, secrets and the workflow (H4).
+
+**The 28 real packages** (offline, in a scratch directory outside both repositories; only IDs, hashes and sizes recorded):
+- **Built and verified:** all 28 task packs (each task's drawn variant) and all 28 hidden packs, against the private manifest v2 itself: 28 of 28. `check-digests` confirms the committed table is its projection.
+- **Cross-version:** Python 3.11 and 3.12 verify the packs built with 3.13, and rebuilds with 3.11 and 3.12 are byte-identical.
+- **Base64 sizes:**
+
+  | Pack | Largest | Smallest |
+  |---|---|---|
+  | Task pack | 15,264 B (H1) | 6,160 B (E9) |
+  | Hidden pack | 13,424 B (H5) | 4,156 B (E12) |
+
+  These are the sizes of the packs as built with the dictionary of A4.10.
+
+  So every pack is within decision 6's 16 KB (16,384 B). The largest pair for one environment is 27,000 B (H1).
+- **The pack set:** SHA-256 over the sorted lines `ID task_pack_sha256 hidden_pack_sha256` is `7c659cf3cc7bca1aa66ff28cab965d96a77ec934062d925d8510053b64a3d555` (A4.10).
+- **Delivered and scored:** each of the 28 was delivered and run through `setup-host.sh`'s loop, decoded after a simulated lock, and scored through `score-all.sh`'s command with the local stand-in for Docker, on the private reference solution and on the pristine project.
+  - **The reference:** every hidden and baseline check passed, as VALID evaluations.
+  - **The pristine project:** failed at least one hidden check in every task.
+  - **What this shows:** adding `TASK.md` and the task-root layout do not change what the checks see. It is not a run of the pinned scoring container, and it ran on the local Python 3.13.
+
+**Still open:**
+- **For H4:**
+  - the per-block job: it must call `verify` (the task pack in full, the hidden pack by its pin only) before launching any agent, `deliver-task` before setup, and `deliver-hidden` after the runs, with `AQD_TASK_ROOT` and `AQD_TASKS` set and `--agent-users` naming every agent account;
+  - the approval listing every run ID, with the `task_delivery` section and `check_run_against_delivery`;
+  - creating the per-block environments, and checking with `check_environment.py` that they hold the two secrets;
+  - each dispatch's sealed schedule holding only its block's runs, which the lock gate relies on;
+  - its security audit should re-check that neither secret reaches an agent process: the job's environment, command-line arguments, logs, subprocesses, `sudo` and the launcher's environment scrubbing;
+  - the authenticity of the captures directory: every `run-status.json` must be written by the operator's launcher, and impossible for an agent or anything else to place in advance, since the release gate trusts it;
+  - the binding of each environment to its block: an environment's secrets must serve only its own block's dispatch;
+  - no concurrent dispatch, and no replay of a dispatch;
+  - the approval, `task_delivery` included, committed and pinned before dispatch, never generated by the job.
+- **Before the freeze:**
+  - build the packs once from the frozen private commit, on the orchestrator's machine;
+  - record the pack hashes in the approval, not in this file;
+  - re-run `check-digests` if the manifest is ever re-versioned. A new manifest needs a reviewed change of `MANIFEST_V2_SHA256` and of the table.
+- **Not verified here:**
+  - whether `gh secret set --env` needs the environment to exist first (the command is only printed);
+  - the inventories built in the pinned container (score time re-checks their IDs there).
+
+**A4.9 Fixes from the independent review of `d0d9738` (2026-12-01).** No Stage 1 run exists, so no outcome is known. Each fix has a regression test that fails on `d0d9738`.
+
+1. **The hidden pack's schedule gate accepted an empty schedule, or one without the task.**
+   - **The defect:** `schedule.py next` exits 3 for `{"runs": []}`, and never sees the task. The command-line test passed only because the agent user did not exist on the test host.
+   - **The fix:** `runs_finished` (A4.6, step 1), before any account is touched.
+   - **Tests:**
+     - an empty, a non-list and a hand-made one-run schedule are refused, and no account command runs;
+     - a valid schedule without the task is refused;
+     - one unfinished run in the task's block is refused, and so is one in another block;
+     - a replaced block of the task is set aside;
+     - the command-line case now uses a finished `schedule.py stage1` schedule.
+2. **The "locked" check was true from setup onward.** `passwd -S` reports `L` as soon as `setup-host.sh` has run, so the check proved nothing about the post-run lockdown. The tests and rehearsal refused only because `aqd-a` does not exist on a test host.
+   - **The fix:** the tool does the lockdown itself and checks a state that setup never creates: an expired account (A4.6, steps 2 and 3, including what the expiry does not do).
+   - **Tests:** they use `FakeHost`, which models real `getent`, `usermod`, `pkill` and `pgrep` output. Its starting shadow entry is the one the real tools gave in the chroot. Refused:
+     - accounts as setup leaves them, idle and reporting `L`: `d0d9738` delivered the hidden pack here;
+     - a refused `sudo`; a `usermod` that changes nothing; a surviving process; a missing account;
+     - shadow entries that are unlocked, expire later, name another account or are truncated.
+
+     The rehearsal now shows "the account exists but is not locked down → refused", not "the account is missing".
+   - **The same weakness, recorded, not fixed:** the Phase 3.2 A/B workflow's decode step (`phase3-ab-run.yml` on `main`) checks `passwd -S` = `L`, which `setup-host.sh` already makes true. Its lockdown step did run `usermod -L` and `pkill` just before. Retiring that workflow is tracked in `FREEZE-RECORD.md`, "Before the freeze", item 8.
+3. **The public digest table's own SHA-256 was pinned nowhere.** `load_digests` trusted the table's own `manifest_sha256`.
+   - **The fix:** `DIGESTS_V2_SHA256` = `382f4cde74d504eae16541f5117ba55b03da6248dc924e5fe7317406a6d89a51`, checked by `load_digests`.
+   - **Tests:** the committed file hashes to the pin, and a copy with one digest changed is refused by `load_digests` and by `verify`, with no private file.
+   - **What it costs:** the tests and the rehearsal run the real `task_pack.main` in a subprocess with that one pin replaced by the synthetic table's hash (`h5_fixtures.cli`).
+4. **A member name too long for USTAR crashed with `ValueError`, exit 2, instead of a refusal.**
+   - **The fix:** reading and building both raise `PackError`, exit 1.
+   - **Tests:** a 200-character name, one component longer than USTAR can hold, in GNU and PAX form; and the build.
+
+**Tests now:** `live/test_task_pack.py` has 44 cases; the live suite has 333.
+- **Failing on `d0d9738`:** the new and changed cases fail or error there. The finding-2 case fails on its assertion: the hidden pack was delivered.
+- **Broken on purpose:** 28 of the rules added here were broken one at a time.
+  - **First pass:** 25 were caught. Each of the 3 survivors got a test: an unfinished run in another block (`schedule.py next`), the single-component long name, and the replaced block.
+  - **Then:** all 28 were caught.
+  - **Not broken on purpose:** the wait for killed processes to disappear, which no offline test can observe.
+  - **The 79 mutants of A4, rerun on the fixed code:**
+    - 72 still apply, and all are caught;
+    - 6 targeted the replaced `passwd -S` gate, and their rules are now in the 28 above;
+    - 1 targeted the canonical-form check, which was restructured. Re-targeted at the new code, it is caught.
+- **The 28 real packages:** rebuilt, byte-identical to before, so every hash and size in this section stands. Verified 28 of 28 against the private manifest v2, and `check-digests` passes. The deliver-and-score pass was repeated with the lockdown on the simulated host: 28 of 28, with the reference fully correct and the pristine project failing at least one hidden check in every task.
+
+**A4.10 Fixes from GPT review round 1 of `02d8f35` (2026-12-01).** No Stage 1 run exists, so no outcome is known. Each fix has a regression test that fails at `02d8f35`.
+
+1. **The hidden pack was decompressed before the release gate.**
+   - **The defect:** `verify`, and `deliver-hidden` before its gates, opened the hidden pack, decompressing it into memory. Owner decision 6 allows that only after both runs and the lockdown.
+   - **The fix:**
+     - `verify` (the live job, before the runs) and `deliver-task` check both packs' raw SHA-256 and size against the approval first. They then open and fully verify only the task pack (`verify_before_runs`). `verify` now requires `--approval`.
+     - `deliver-hidden` checks the raw pins, then runs the schedule gate and the lockdown, and only then decompresses and fully verifies the hidden pack (A4.6).
+     - The full check of both packs is the new offline subcommand `check`. `build` and `secret-commands` also open both packs, offline, before the approval exists.
+   - **The trust argument:** before the runs, the hidden pack is bound by the approval's SHA-256 pin, which is written only after an offline full verification (`check`). After the lockdown, the hidden pack is verified again in full, including the whole-package relationship with the task pack, before anything is written.
+   - **Tests:** a pinned "hidden pack" that is not xz at all passes `verify` and `verify_before_runs`. `read_members` is spied on and never sees it until both gates have passed, through a refusal at the schedule gate and one at the lockdown; only then is it opened and refused. A hidden pack whose raw bytes differ from the pin is refused unopened. `check` opens and refuses the same junk. A well-formed but wrong hidden pack, pinned by a mistaken approval, is refused after the gates by its full verification.
+   - **Removed as redundant:** the separate "approval required" checks in `verify_before_runs` and `deliver_hidden`, since `check_delivery` refuses a missing section. Also removed: a re-check of the pins after opening, which re-hashed bytes already checked. Breaking these on purpose made no test fail, because the remaining code already enforces them.
+2. **No memory limit on the xz decoder.**
+   - **The builder's dictionary:** one LZMA2 filter with an explicit `dict_size` of 2 MiB (`XZ_DICT_SIZE` = `MAX_TAR_BYTES`); preset 9 extreme still fixes every other encoder setting, and the check type is CRC64.
+     - **Why 2 MiB:** the dictionary only holds data already seen, and a pack's tar is at most `MAX_TAR_BYTES` (2 MiB), so a larger dictionary can never be used. Preset 9's default of 64 MiB only raised the memory a decoder had to accept, to 67,175,064 bytes per pack.
+     - **No pack hash was pinned anywhere** (no approval exists yet), so the change was made now rather than left to the owner.
+   - **The limit:** `XZ_MEMLIMIT` = 2.5 MiB (2,621,440 bytes).
+     - **Measured:** every one of the 56 real packs needs exactly 2,163,352 bytes (2.06 MiB) to decode, so the limit leaves about 21% margin.
+     - **What it admits:** every dictionary up to 2 MiB. It refuses the next size an xz header can declare (3 MiB, about 3.1 MiB to decode), and everything up to the format's 1.5 GiB.
+   - **The packs, rebuilt:** byte-identical across two builds with Python 3.13 and one each with 3.11 and 3.12. The base64 sizes barely moved from the 64 MiB-dictionary packs: task packs by 0 B, hidden packs by −8 to +12 B (A4.5 table). The pack-set digest changed, as expected, from `51d7f507…8957` to `7c659cf3…d555` (A4.5). No pack hash had been pinned anywhere.
+   - **The raw SHA-256 comes first:** wherever an approval pin is available, it is checked before decompression, for both packs, in the live pre-run commands `verify` and `deliver-task` (both through `verify_before_runs`) and in `deliver-hidden`. The offline `check` opens and fully verifies both packs.
+   - **Tests:**
+     - an xz stream whose block header declares a 256 MiB dictionary, with its CRC fixed, is refused (`PackError`, exit 1, "more decoder memory than allowed");
+     - so is a stream from the library's default preset (8 MiB dictionary);
+     - every pack the builder makes declares exactly a 2 MiB dictionary, so a regression to preset 9's 64 MiB is caught;
+     - decompression is never reached when the raw pin differs.
+3. **There was no automated test of a real lockdown.**
+   - **The fix:** `live/realhost_lockdown_check.py`, opt-in. It is skipped unless `AQD_H5_REAL_LOCKDOWN=1` and root or passwordless sudo, and is not in CI. Its name does not match `test_*.py`, because the CI job that discovers `live/test_*.py` refuses any skip.
+   - **What it does:**
+     - creates two throwaway users with random `h5lockt…` names, using `setup-host.sh`'s `useradd` flags and then `passwd -l`;
+     - starts `sleep 600` as one of them;
+     - runs the real `lockdown` and `verify_locked`, with no simulated host;
+     - checks that the process is gone and the shadow entry shows `!` and expiry 1;
+     - checks that `verify_locked` refuses the second user, which was set up only;
+     - always deletes both users.
+   - **Run once on this host (2026-12-01, as root):** passed. Both users reported `passwd -S` `L` after setup.
+     - The target's shadow entry: `…:!:20788::::::` with a process running, then `…:!:20788:::::1:` with `pgrep` exit 1 after the lockdown.
+     - `verify_locked` passed on the target and refused the set-up-only user ("not locked and expired").
+     - Both users were deleted.
+
+     This is the evidence for the real lockdown; the unit tests and the rehearsal use the simulated host.
+
+**Tests now:** `live/test_task_pack.py` has 50 cases; the live suite has 339; the opt-in real-lockdown test is 1 more.
+- **Failing at `02d8f35`:**
+  - `verify` accepting a pinned junk hidden pack fails there on its assertion: exit 1, "not a readable xz stream";
+  - the raw-pin-first test fails there with "decompressed";
+  - the memory-limit test fails there with "PackError not raised";
+  - the decompression-spy test errors, because `verify_before_runs` does not exist there.
+- **Broken on purpose:** 15 rules were broken one at a time on the first pass.
+  - 10 were caught.
+  - Of the 5 survivors:
+    - 3 were redundant checks, removed as described above;
+    - the command line requiring `--approval` got a test;
+    - the full verification of the hidden pack after the gates got a test.
+  - After that, and with 2 mutants re-targeted at changed code, all 12 remaining rules were caught.
+  - **Rerun on this code:**
+    - the A4 set: 71 apply and are caught; 2 more were re-targeted at changed code and are caught; 6 target the superseded `passwd -S` gate;
+    - the A4.9 set: 28 of 28 caught.
+- **The 28 real packages:**
+  - rebuilt with the 2 MiB dictionary: new pack hashes and the new pack-set digest; sizes in A4.5;
+  - `check` against the private manifest v2: 28 of 28;
+  - `verify` in job mode, against an approval section built from their pins, in scratch: 28 of 28;
+  - the deliver-and-score pass, repeated: 28 of 28, with the reference fully correct and the pristine project failing at least one hidden check in every task.
+
+**A4.11 Fixes from GPT review round 2 of `b8fad8c` (2026-12-01).** No Stage 1 run exists, so no outcome is known. Each fix has a regression test that fails at `b8fad8c`.
+
+1. **The live pre-run commands did not require the hidden pack's raw pin.**
+   - **The defect:**
+     - `verify` took the hidden pack as an optional argument;
+     - `deliver-task` could not take it at all;
+     - `verify_before_runs` checked the hidden pin only when given a hidden pack.
+
+     So a job could pass every pre-run step without ever presenting a hidden secret that matches the approval.
+   - **The fix:**
+     - `verify_before_runs` refuses without the hidden pack; there is no path that skips it;
+     - `verify` and `deliver-task` both require it, from `--hidden-pack-file` or `--hidden-pack-env`. Without it they refuse with exit 1 ("no hidden pack given"), not a usage error, because either option can supply it;
+     - `deliver-task` checks both raw pins, with the hidden pack unopened, before it writes anything.
+   - **Updated to match:** the rehearsal passes both secrets to `deliver-task`. `secret-commands` already sets both secrets in every block's environment.
+   - **Tests:**
+     - `verify` and `deliver-task` without the hidden pack are refused, and no task root is written;
+     - `deliver-task` with a hidden pack whose raw bytes differ from the pin is refused with "hidden_pack_sha256 differs", not with a parse error, so the pack was not opened, and no task root is written;
+     - `verify_before_runs` refuses `None` without decompressing anything.
+   - **Broken on purpose:** 4 rules, all caught.
+   - **Counts:** `live/test_task_pack.py` now has 52 cases and the live suite 341.
+   - **The 28 real packages:** the packs are byte-identical to those of A4.10. `check` against the private manifest v2, job-mode `verify` with both secrets, and deliver-and-score each pass 28 of 28.
+2. **Stale figures:** A4.8 named 72 MiB. It now names the 2.5 MiB limit. The 64 MiB and 72 MiB figures remain only where A4.10 records the history.
+3. **Operational conditions the security argument depends on** (stressed by the review):
+   - **The offline procedure comes first.** `build`, then `check` (both packs, opened, against the private manifest v2), then `approval-entry` and `secret-commands`, all on the orchestrator's machine, before the approval is written. Before the runs the live job checks the hidden pack only against the approval's SHA-256 pin. That pin is worth only as much as the offline full check that preceded it. An approval written for packs that were never checked offline would let an unverified hidden pack through until after the lockdown. It is still fully verified there, before anything is written.
+   - **The allowlist is bound to the frozen package only after the lockdown,** when the whole-package digest is re-proved with the hidden pack. Before that, during the runs that use it, the allowlist is bound only by the approval's pin of the task pack. The manifest has no allowlist digest of its own (A4.5).

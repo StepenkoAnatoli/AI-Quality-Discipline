@@ -74,8 +74,16 @@ import statistics
 PLAN_KIND = "aqd-difficulty-plan"
 RUBRIC_KIND = "aqd-difficulty-rubric"
 RATINGS_KIND = "aqd-difficulty-ratings"
+DRAW_KIND = "aqd-phase-3.3-sealed-draw"  # written by evaluations/phase-3.3/draw/sealed_draw.py
+VARIANTS = ("S", "D")
+# mean-sum-v2: every rater states its role; the two primaries make the consensus, the third decides only a factor
+# gap or a boundary. Taking the pair by list position would let the order of a file change a tier.
+RATER_ROLES = ("primary", "third")
 SETS = ("historical", "calibration", "confirmatory")
 PROVENANCE = ("prospective", "post_hoc")
+# "integer": the original format, an integer consensus per factor stated in the file and checked against the raters.
+# "mean-sum-v2": the ratified rule of 2026-11-26, computed from the raters, never stated (consensus_mean_sum_v2).
+CONSENSUS_RULES = ("integer", "mean-sum-v2")
 OUTCOMES = ("fully_correct", "hidden_pass_fraction")
 DECISIONS = ("benefit", "harm", "no_meaningful_effect", "inconclusive")
 ARMS = ("control", "treatment")
@@ -265,6 +273,93 @@ def discovery_for(rubric, scores):
     return next(v["name"] for v in rubric["discovery_levels"] if total <= v["max_score"]), total
 
 
+def _check_v2_rubric(rubric, where):
+    """The boundary test 'strictly between two cut points' is `max_score < x < max_score + 1`. That is exact only when
+    every weight is 1 and every cut point below the top one is an integer: then sums are whole or half points, and the
+    only values between two tiers (or two discovery levels) are the half points just above a cut. The top cut is never
+    a boundary. Any other rubric is refused rather than guessed at."""
+    for f in rubric["factors"]:
+        if f["weight"] != 1:
+            raise DifficultyError(f"{where}: consensus_rule 'mean-sum-v2' needs every factor weight to be 1 "
+                                  f"(factor {f['id']} has {f['weight']})")
+    for t in list(rubric["tiers"][:-1]) + list((rubric.get("discovery_levels") or [])[:-1]):
+        if not float(t["max_score"]).is_integer():
+            raise DifficultyError(f"{where}: consensus_rule 'mean-sum-v2' needs integer cut points "
+                                  f"({t['name']} has max_score {t['max_score']})")
+
+
+def _v2_roles(raters, where):
+    roles = [r.get("role") for r in raters]
+    if any(role not in RATER_ROLES for role in roles):
+        raise DifficultyError(f"{where}: consensus_rule 'mean-sum-v2' needs every rater's role, one of {RATER_ROLES}")
+    primary = [r for r in raters if r["role"] == "primary"]
+    third = [r for r in raters if r["role"] == "third"]
+    if len(primary) != 2 or len(third) > 1:
+        raise DifficultyError(f"{where}: consensus_rule 'mean-sum-v2' takes exactly two primary raters and at most "
+                              f"one third (got {len(primary)} primary, {len(third)} third)")
+    return primary[0]["scores"], primary[1]["scores"], (third[0]["scores"] if third else None)
+
+
+def _between(value, cuts):
+    return any(c["max_score"] < value < c["max_score"] + 1 for c in cuts[:-1])
+
+
+def consensus_mean_sum_v2(rubric, raters, where):
+    """The consensus rule ratified on 2026-11-26 (REVIEW-2026-11-26.md §3 rules 1 and 2, amended; D2-REBRIEF.md §1).
+
+    Each rater has a role: exactly two are "primary", at most one is the fresh "third". List order does not matter.
+    - Each factor's consensus is the mean of the two primary raters, unrounded. A factor where they differ by more
+      than one point takes the median of all three raters (a third rater is then required).
+    - The composite is the unrounded sum of the intrinsic factors' consensus values.
+    - A composite strictly between two tiers (for the shipped rubric: 6.5 or 12.5) is a boundary case: the tier
+      follows from the median of the three raters' own composites (a third rater is then required).
+    - Gates (require_min) apply to the consensus values, as in tier_for.
+    - The discovery axis uses the same consensus (rule 2). A discovery value strictly between two levels (for the
+      shipped rubric: F6 = 1.5) is a boundary case too: the level and the reported value follow from the median of
+      the three raters' own discovery sums (the E6 precedent, REVIEW-2026-11-26.md §6: 2, 1 and 2 give 2).
+    Only rubrics whose weights are all 1 and whose cut points are integers are accepted (_check_v2_rubric).
+    Returns (tier, composite, discovery level or None, discovery value or None).
+    """
+    _check_v2_rubric(rubric, where)
+    if len(raters) not in (2, 3):
+        raise DifficultyError(f"{where}: consensus_rule 'mean-sum-v2' takes two primary raters and at most one third")
+    a, b, third = _v2_roles(raters, where)
+    everyone = [a, b] + ([third] if third is not None else [])
+    values = {}
+    for f in rubric["factors"]:
+        fid = f["id"]
+        if abs(a[fid] - b[fid]) > 1:
+            if third is None:
+                raise DifficultyError(f"{where}: factor {fid} differs by more than one point ({a[fid]} vs {b[fid]}); "
+                                      "the rule needs a third rater")
+            values[fid] = float(statistics.median([a[fid], b[fid], third[fid]]))
+        else:
+            values[fid] = (a[fid] + b[fid]) / 2
+    total = sum(f["weight"] * values[f["id"]] for f in rubric["factors"] if f.get("axis") != "discovery")
+    tiers = rubric["tiers"]
+    if _between(total, tiers):
+        if third is None:
+            raise DifficultyError(f"{where}: composite {total} lies between two tiers; the rule needs a third rater")
+        decided = statistics.median([composite(rubric, s) for s in everyone])
+        index = next(i for i, t in enumerate(tiers) if decided <= t["max_score"])
+    else:
+        index = next(i for i, t in enumerate(tiers) if total <= t["max_score"])
+    while index > 0 and any(values[f] < m for f, m in (tiers[index].get("require_min") or {}).items()):
+        index -= 1
+    level, discovery = None, None
+    discovery_factors = [f for f in rubric["factors"] if f.get("axis") == "discovery"]
+    if discovery_factors:
+        levels = rubric["discovery_levels"]
+        discovery = sum(f["weight"] * values[f["id"]] for f in discovery_factors)
+        if _between(discovery, levels):
+            if third is None:
+                raise DifficultyError(f"{where}: discovery value {discovery} lies between two levels; the rule needs "
+                                      "a third rater")
+            discovery = float(statistics.median([discovery_for(rubric, s)[1] for s in everyone]))
+        level = next(v["name"] for v in levels if discovery <= v["max_score"])
+    return tiers[index]["name"], total, level, discovery
+
+
 def tier_for(rubric, scores):
     """Tier from the composite score; a tier whose gate fails demotes the task to the tier below."""
     total = composite(rubric, scores)
@@ -310,22 +405,35 @@ def validate_ratings(ratings, rubric, rubric_sha, where="ratings"):
             if not isinstance(rater, dict) or not isinstance(rater.get("rater_id"), str) or not rater["rater_id"]:
                 raise DifficultyError(f"{w}: rater without rater_id")
             _check_scores(rubric, rater.get("scores"), f"{w}: rater {rater['rater_id']}")
+            if "role" in rater and rater["role"] not in RATER_ROLES:
+                raise DifficultyError(f"{w}: rater {rater['rater_id']}: role must be one of {RATER_ROLES}")
             rater_ids.append(rater["rater_id"])
         if len(rater_ids) != len(set(rater_ids)):
             raise DifficultyError(f"{w}: duplicate rater ids")
         if entry["set"] == "confirmatory" and len(raters) < 2:
             raise DifficultyError(f"{w}: a confirmatory task needs at least two independent raters")
-        consensus = entry.get("consensus")
-        _check_scores(rubric, consensus, f"{w}: consensus")
-        for factor_id, value in consensus.items():
-            given = [r["scores"][factor_id] for r in raters]
-            if not min(given) <= value <= max(given):
-                raise DifficultyError(f"{w}: consensus {factor_id} = {value} is outside the raters' range {given}")
-        computed, total = tier_for(rubric, consensus)
+        if "variant" in entry and entry["variant"] not in VARIANTS:
+            raise DifficultyError(f"{w}: variant must be one of {VARIANTS}")
+        rule = entry.get("consensus_rule", "integer")
+        if rule not in CONSENSUS_RULES:
+            raise DifficultyError(f"{w}: consensus_rule must be one of {CONSENSUS_RULES}")
+        if rule == "integer":
+            consensus = entry.get("consensus")
+            _check_scores(rubric, consensus, f"{w}: consensus")
+            for factor_id, value in consensus.items():
+                given = [r["scores"][factor_id] for r in raters]
+                if not min(given) <= value <= max(given):
+                    raise DifficultyError(f"{w}: consensus {factor_id} = {value} is outside the raters' range {given}")
+            computed, total = tier_for(rubric, consensus)
+            level, discovery_score = discovery_for(rubric, consensus)
+        else:
+            if "consensus" in entry:
+                raise DifficultyError(f"{w}: consensus_rule {rule!r} computes the consensus from the raters; "
+                                      "a stated consensus is not accepted")
+            computed, total, level, discovery_score = consensus_mean_sum_v2(rubric, raters, w)
         if entry.get("tier") != computed:
             raise DifficultyError(f"{w}: stated tier {entry.get('tier')!r} but the rubric gives {computed!r} "
                                   f"(score {total}); tiers are computed, never overridden")
-        level, discovery_score = discovery_for(rubric, consensus)
         if "discovery" in entry and entry["discovery"] != level:
             raise DifficultyError(f"{w}: stated discovery level {entry['discovery']!r} but the rubric gives "
                                   f"{level!r}; levels are computed, never overridden")
@@ -337,6 +445,8 @@ def validate_ratings(ratings, rubric, rubric_sha, where="ratings"):
                      "raters": len(raters), "gaps": gaps}
         if level is not None:
             out[task].update(discovery=level, discovery_score=discovery_score)
+        if "variant" in entry:
+            out[task]["variant"] = entry["variant"]
     return out
 
 
@@ -372,6 +482,25 @@ def contrast_names(tier_order):
     for i, low in enumerate(tier_order):
         names += [f"{high} - {low}" for high in tier_order[i + 1:]]
     return names
+
+
+def check_against_draw(tasks, draw, where):
+    """Every rated task must be in the sealed draw and every drawn task rated, with the drawn tier, set and variant:
+    the draw exists so that the author cannot steer tasks between sets (DESIGN.md §4)."""
+    drawn = draw.get("tasks")
+    if not isinstance(drawn, dict) or not drawn:
+        raise DifficultyError(f"{where}: no tasks")
+    missing, extra = sorted(set(drawn) - set(tasks)), sorted(set(tasks) - set(drawn))
+    if missing or extra:
+        raise DifficultyError(f"{where}: the rated tasks differ from the drawn tasks (drawn but not rated: "
+                              f"{missing or 'none'}; rated but not drawn: {extra or 'none'})")
+    for task in sorted(drawn):
+        want = drawn[task] if isinstance(drawn[task], dict) else {}
+        got = tasks[task]
+        for key in ("tier", "set", "variant"):
+            if got.get(key) != want.get(key):
+                raise DifficultyError(f"{where}: task {task} has {key} {got.get(key)!r} in the ratings but "
+                                      f"{want.get(key)!r} in the sealed draw")
 
 
 def load_plan(path):
@@ -418,14 +547,22 @@ def load_plan(path):
     refs = plan.get("ratings")
     if not isinstance(refs, list) or not refs:
         raise DifficultyError(f"{path}: no rating files")
+    draw_ref = plan.get("sealed_draw")
+    draw_path, draw_sha = pinned(draw_ref, "sealed_draw") if draw_ref is not None else (None, None)
     for ref in refs:
         ratings_path, digest = pinned(ref, "ratings")
         ratings_sha.append(digest)
-        for task, info in validate_ratings(_load_json(ratings_path, RATINGS_KIND), rubric, rubric_sha,
-                                           ratings_path).items():
+        ratings_doc = _load_json(ratings_path, RATINGS_KIND)
+        if "draw_sha256" in ratings_doc and ratings_doc["draw_sha256"] != draw_sha:
+            raise DifficultyError(f"{path}: ratings {ref['path']} were built from the draw "
+                                  f"{ratings_doc['draw_sha256']}, but the plan pins "
+                                  f"{draw_sha if draw_sha else 'no sealed_draw'}")
+        for task, info in validate_ratings(ratings_doc, rubric, rubric_sha, ratings_path).items():
             if task in tasks:
                 raise DifficultyError(f"{path}: task {task} is rated in more than one file")
             tasks[task] = info
+    if draw_path is not None:
+        check_against_draw(tasks, _load_json(draw_path, DRAW_KIND), f"{path}: sealed_draw {draw_ref['path']}")
     if plan.get("purpose") == "confirmation":
         power = plan["power"]
         pinned(power["source"], "power source")

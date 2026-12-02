@@ -35,6 +35,9 @@ import score_run  # noqa: E402
 
 CLAUDE = "anthropic/claude-sonnet-5-5"
 GROK = "xai/grok-test#high"
+# H2 (run_status.py): written out, so the tests read the harness strings rather than share them.
+H2_MODE = "aqd-phase-3.3-scope-outcome-v1"
+SCOPE_REASON = "immutable files changed or missing"
 
 SKILL_MD = open(os.path.join(REPO, "skills", "code-discipline", "SKILL.md"), encoding="utf-8").read()
 SKILL_BODY = aqd_common.skill_body(SKILL_MD)
@@ -256,6 +259,21 @@ class ScheduleTests(TempDirTest):
         self.assertEqual(schedule.validate(s), [])
         self.assertEqual(sorted((r["model"], r["group"]) for r in s["runs"]),
                          sorted((m, g) for m in (CLAUDE, GROK) for g in ("control", "treatment")))
+
+    def test_the_28_phase_33_tasks_are_known_and_the_default_design_is_unchanged(self):
+        # G3-GAP-CHECK.md §5 step 2: the scheduler must be able to name the 28 frozen tasks (IDs only).
+        with open(os.path.join(PHASE, "..", "phase-3.3", "draw", "tiers-2026-11-30.json"), encoding="utf-8") as h:
+            tiers = json.load(h)["tasks"]
+        self.assertEqual(sorted(schedule.PHASE33_TASKS), sorted(tiers))
+        self.assertEqual(len(schedule.PHASE33_TASKS), 28)
+        self.assertTrue(set(tiers) <= set(schedule.KNOWN_TASKS))
+        self.assertEqual(schedule.TASKS, ("NEW-01", "NEW-02", "NEW-03"))
+        self.assertEqual(schedule.KNOWN_TASKS[:6], ("NEW-01", "NEW-02", "NEW-03", "NEW-04", "SMOKE", "PROBE-CC"))
+        s = schedule.make_schedule("ab" * 16, [CLAUDE], ["H1", "H6"], 2, counterbalance=True)
+        self.assertEqual(schedule.validate(s), [])
+        self.assertEqual(sorted({r["task"] for r in s["runs"]}), ["H1", "H6"])
+        with self.assertRaises(ValueError):
+            schedule.make_schedule("ab" * 16, [CLAUDE], ["H7"], 1)
 
     def test_out_of_scope_or_malformed_models_rejected(self):
         for bad in (["opencode/nemotron-3.5-super-vl-free#xhigh"], ["claude"], [CLAUDE, CLAUDE], []):
@@ -706,6 +724,441 @@ class RunStatusTests(TempDirTest):
         self.assertFalse(status["valid"])
         self.assertIn("no export analysed", status["invalid_reasons"])
 
+    def test_h2_leaves_the_phase_32_record_byte_identical(self):
+        # H2 (validity modes) must not touch a Phase 3.2 (OpenCode) record: a scope violation still invalidates the
+        # run, and run-status.json is written byte for byte as before (keys, order, values; no validity_mode).
+        self.complete_run()
+        self.write("verify-post.json", {"integrity_ok": False, "findings": {"immutable_modified": ["TASK.md"],
+                                                                            "unexpected": []}})
+        expected = {"schema_version": 1, "valid": False, "invalid_reasons": ["immutable files changed or missing"],
+                    "timed_out": False, "activation": "CONFIRMED", "model_ok": None, "reasoning_tokens_observed": None,
+                    "duration_seconds": 100, "tool_calls": 3, "tokens": {},
+                    "workspace_findings": {"immutable_modified": ["TASK.md"]}, "session_id": "ses_1",
+                    "api_export": None}
+        status = run_status.build_status(self.tmp, "treatment", 0, 100, 0, 0, "done")
+        self.assertEqual(list(status.items()), list(expected.items()))
+        with redirect_stdout(io.StringIO()):
+            code = run_status.main(["--capture", self.tmp, "--group", "treatment", "--started", "0", "--ended", "100",
+                                    "--api-exit", "0", "--driver-exit", "0", "--step", "done"])
+        self.assertEqual(code, 1)
+        with open(os.path.join(self.tmp, "run-status.json"), encoding="utf-8") as h:
+            self.assertEqual(h.read(), json.dumps(expected, indent=2) + "\n")
+
+
+class ScoreAllGateTests(TempDirTest):
+    """H2: score-all.sh scores every run whose run-status.json says valid, so a native run that is valid with a scope
+    violation is scored (on the pristine project plus its mutable files: score_run.build_tree), and one that is
+    invalid is not. The gate is run as written in score-all.sh, with lib.sh's json_get."""
+
+    def gate_lines(self):
+        with open(os.path.join(HARNESS, "score-all.sh"), encoding="utf-8") as h:
+            loop = h.read().split("while IFS= read -r RUN_ID; do", 1)[1].split("\ndone", 1)[0]
+        return [line.strip() for line in loop.splitlines() if "run-status.json" in line]
+
+    def selected(self, status):
+        bash = find_bash()
+        if bash is None:
+            self.skipTest("bash not available")
+        cap = os.path.join(self.tmp, "cap")
+        os.makedirs(cap, exist_ok=True)
+        with open(os.path.join(cap, "run-status.json"), "w", encoding="utf-8") as h:
+            json.dump(status, h)
+        lib = os.path.join(HARNESS, "lib.sh").replace("\\", "/")
+        body = "\n".join(self.gate_lines())
+        script = f'source "{lib}"; log() {{ :; }}; CAP="{cap}"; RUN_ID=r-0; for _ in 1; do\n{body}\necho SCORED\ndone'
+        env = dict(os.environ, AQD_OPERATOR=self.tmp.replace("\\", "/"))
+        proc = subprocess.run([bash, "-c", script], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        return "SCORED" in proc.stdout
+
+    def test_the_gate_reads_only_the_valid_flag(self):
+        lines = self.gate_lines()
+        self.assertEqual(len(lines), 2, lines)
+        self.assertIn('json_get "$CAP/run-status.json" valid)" == "True"', lines[1])
+
+    def test_a_valid_native_run_with_a_scope_violation_is_scored(self):
+        # A real capture: the post-run report is manifest.verify's, re-run and matched by run_status (A2.11).
+        cc, task_manifest = native_capture(self.tmp)
+        scoped = run_status.build_status(cc, "treatment", 0, 10, 0, 0, "done", "claude-code", task_manifest)
+        self.assertEqual((scoped["valid"], scoped["scope_violation"]), (True, True), scoped["invalid_reasons"])
+        self.assertTrue(self.selected(scoped))
+        both = run_status.build_status(cc, "treatment", 0, 10, 1, 0, "done", "claude-code", task_manifest)
+        self.assertEqual((both["valid"], both["scope_violation"]), (False, True))  # api_checks exit 1
+        self.assertFalse(self.selected(both))
+        legacy = run_status.build_status(cc, "treatment", 0, 10, 0, 0, "done")  # Phase 3.2: never scored
+        self.assertFalse(self.selected(legacy))
+
+    def test_a_scope_violation_with_a_symlinked_directory_stays_invalid_and_is_not_scored(self):
+        # Review of 8d6a2ab, finding 4: score_run.build_tree checks islink on the file only, so a mutable file under a
+        # symlinked parent directory is read from wherever the link points. The agent replaced jobqueue/ with a link,
+        # so its immutable siblings are missing: a scope violation that must not become a valid, scored run.
+        tree, outside = os.path.join(self.tmp, "project-final"), os.path.join(self.tmp, "elsewhere")
+        os.makedirs(outside)
+        os.makedirs(tree)
+        with open(os.path.join(outside, "core.py"), "w", encoding="utf-8") as h:
+            h.write("def run():\n    return 1\n")
+        os.symlink(outside, os.path.join(tree, "jobqueue"))
+        digest = "00" * 32
+        files = [{"path": "jobqueue/__init__.py", "category": "immutable", "sha256": digest},
+                 {"path": "jobqueue/core.py", "category": "mutable", "sha256": digest}]
+        post = manifest.verify({"task": "NEW-02", "files": files}, tree, "post")
+        self.assertEqual((post["integrity_ok"], post["findings"]["symlink"]), (False, ["jobqueue"]))
+        cc = os.path.join(self.tmp, "cc")
+        os.makedirs(os.path.join(cc, "driver"))
+        record = RunStatusTests.record(RunStatusTests, interface="claude-code 2.1.330",
+                                       execution_environment="native-claude-code")
+        for rel, data in (("driver/driver-result.json", {"status": "idle"}), ("verify-post.json", post),
+                          ("export-checks.json", {"valid": True, "tool_counts": {}, "tokens": {},
+                                                  "model_ref": RunStatusTests.MODEL}),
+                          ("run-record.json", record)):
+            with open(os.path.join(cc, rel), "w", encoding="utf-8") as h:
+                json.dump(data, h)
+        with open(os.path.join(cc, "home-config-listing.txt"), "w", encoding="utf-8") as h:
+            h.write("\n".join(run_status.expected_home_listing("treatment", "claude-code")) + "\n")
+        status = run_status.build_status(cc, "treatment", 0, 10, 0, 0, "done", "claude-code")
+        self.assertFalse(status["valid"])
+        self.assertEqual(status["scope_violation"], True)
+        self.assertEqual(status["outcome_reasons"], [])
+        self.assertEqual(status["invalid_reasons"][0], SCOPE_REASON)
+        self.assertTrue(any("symlink" in r and "jobqueue" in r for r in status["invalid_reasons"][1:]),
+                        status["invalid_reasons"])
+        self.assertEqual(run_status.scope_outcome(status), (H2_MODE, True))
+        self.assertFalse(self.selected(status))
+        # A FIFO or device ("special") blocks it the same way.
+        post["findings"].update(symlink=[], special=["jobqueue/pipe"])
+        with open(os.path.join(cc, "verify-post.json"), "w", encoding="utf-8") as h:
+            json.dump(post, h)
+        status = run_status.build_status(cc, "treatment", 0, 10, 0, 0, "done", "claude-code")
+        self.assertFalse(status["valid"])
+        self.assertTrue(any("special" in r for r in status["invalid_reasons"][1:]), status["invalid_reasons"])
+        self.assertFalse(self.selected(status))
+
+
+def native_capture(root, immutable_final="X = 2\n", core_final="def run():\n    return 1\n", task="NEW-02"):
+    """A native run's capture as launch-run-cc.sh leaves it (A2.11): the captured final tree CAP/project-final, the
+    task manifest the launcher verified it against, verify-post.json written by manifest.verify on that tree (with
+    manifest.py's own writer), and a run record naming the task and the manifest's workspace_sha256. Returns
+    (capture, manifest path)."""
+    cap = os.path.join(root, "cc")
+    tree = os.path.join(cap, "project-final")
+    os.makedirs(os.path.join(tree, "jobqueue"))
+    os.makedirs(os.path.join(cap, "driver"))
+    files = []
+    for rel, category, original, final in (("jobqueue/__init__.py", "immutable", "X = 1\n", immutable_final),
+                                           ("jobqueue/core.py", "mutable", "def run():\n    pass\n", core_final)):
+        with open(os.path.join(tree, rel), "w", encoding="utf-8") as h:
+            h.write(original)
+        files.append({"path": rel, "sha256": manifest.sha256_file(os.path.join(tree, rel)), "category": category})
+        with open(os.path.join(tree, rel), "w", encoding="utf-8") as h:
+            h.write(final)
+    task_manifest = {"kind": "aqd-phase-3.2-project-manifest", "schema_version": 1, "task": task, "files": files,
+                     "workspace_sha256": manifest.workspace_sha256(files), "additive_dirs": [],
+                     "tolerated_artifacts": [], "directories": ["jobqueue"]}
+    manifest_path = os.path.join(root, f"manifest-{task}.json")
+    manifest._write_json(manifest_path, task_manifest)
+    manifest._write_json(os.path.join(cap, "verify-post.json"), manifest.verify(task_manifest, tree, "post"))
+    record = RunStatusTests.record(RunStatusTests, interface="claude-code 2.1.330", task=task,
+                                   execution_environment="native-claude-code",
+                                   workspace_sha256=task_manifest["workspace_sha256"])
+    for rel, data in (("driver/driver-result.json", {"status": "idle"}), ("run-record.json", record),
+                      ("export-checks.json", {"valid": True, "tool_counts": {}, "tokens": {},
+                                              "model_ref": RunStatusTests.MODEL})):
+        with open(os.path.join(cap, rel), "w", encoding="utf-8") as h:
+            json.dump(data, h)
+    with open(os.path.join(cap, "home-config-listing.txt"), "w", encoding="utf-8") as h:
+        h.write("\n".join(run_status.expected_home_listing("treatment", "claude-code")) + "\n")
+    return cap, manifest_path
+
+
+# The keys manifest.verify writes under "findings" (a test pins them to its output).
+VERIFY_FINDINGS = ("immutable_modified", "immutable_missing", "mutable_changed", "mutable_missing", "additive_changed",
+                   "additive_missing", "additive_new", "tolerated", "unexpected", "symlink", "special")
+
+
+class ScopeFindingsGateTests(TempDirTest):
+    """GPT review of PR #22, finding 1: a scope violation becomes a valid, scored run only on a complete post-run
+    findings object, exactly as manifest.verify writes it, with no symlink and no special entry. Missing, empty or
+    malformed findings are not proof that there is none."""
+
+    gate_lines = ScoreAllGateTests.gate_lines
+    selected = ScoreAllGateTests.selected
+
+    def setUp(self):
+        super().setUp()
+        self.cap, self.manifest_path = native_capture(self.tmp)
+        with open(os.path.join(self.cap, "verify-post.json"), encoding="utf-8") as h:
+            self.genuine = json.load(h)
+        with open(os.path.join(self.cap, "run-record.json"), encoding="utf-8") as h:
+            self.record = json.load(h)
+
+    def native(self, post, drop_task=False, manifest_path="default", raw=None):
+        """build_status on the real capture, with verify-post.json replaced by `post` (written as manifest.py writes
+        a report) or by the text `raw`."""
+        if raw is not None:
+            with open(os.path.join(self.cap, "verify-post.json"), "w", encoding="utf-8") as h:
+                h.write(raw)
+        else:
+            manifest._write_json(os.path.join(self.cap, "verify-post.json"), post)
+        record = {k: v for k, v in self.record.items() if not (drop_task and k == "task")}
+        with open(os.path.join(self.cap, "run-record.json"), "w", encoding="utf-8") as h:
+            json.dump(record, h)
+        path = self.manifest_path if manifest_path == "default" else manifest_path
+        return run_status.build_status(self.cap, "treatment", 0, 10, 0, 0, "done", "claude-code", path)
+
+    def real_scope_only_report(self):
+        """manifest.verify's report on the captured tree, where only an immutable file changed."""
+        return json.loads(json.dumps(self.genuine))
+
+    def test_the_findings_keys_are_what_manifest_verify_writes(self):
+        report = self.real_scope_only_report()
+        self.assertEqual(sorted(report["findings"]), sorted(VERIFY_FINDINGS))
+        self.assertEqual(sorted(run_status.VERIFY_FINDING_KEYS), sorted(VERIFY_FINDINGS))
+
+    def test_the_report_envelope_is_what_manifest_verify_writes(self):
+        # GPT review of 648e052: the whole post-run report is pinned, not only its findings.
+        report = self.real_scope_only_report()
+        self.assertEqual(sorted(report), sorted(run_status.VERIFY_REPORT_KEYS))
+        self.assertEqual((report["schema_version"], report["kind"], report["phase"]),
+                         (run_status.VERIFY_SCHEMA_VERSION, run_status.VERIFY_KIND, "post"))
+        self.assertEqual(run_status.VERIFY_SCHEMA_VERSION, manifest.SCHEMA_VERSION)
+        statuses = {entry["status"] for entry in report["files"].values()}
+        self.assertLessEqual(statuses, set(run_status.VERIFY_FILE_STATUSES))
+        self.assertEqual(sorted({k for entry in report["files"].values() for k in entry}), ["sha256", "status"])
+
+    def test_an_incomplete_or_foreign_report_envelope_keeps_a_scope_violation_invalid(self):
+        # GPT review of 648e052: complete findings inside a report that is not manifest.verify's post-run report.
+        full = self.real_scope_only_report()
+        one = next(iter(full["files"]))
+        cases = {
+            "the reviewer's reproducer: findings complete, no envelope": {"integrity_ok": False,
+                                                                          "findings": full["findings"]},
+            "an unknown top-level key": dict(full, note="x"),
+            "kind is another report's": dict(full, kind="aqd-phase-3.2-hidden-score"),
+            "schema_version 2": dict(full, schema_version=2),
+            "schema_version a string": dict(full, schema_version="1"),
+            "schema_version true": dict(full, schema_version=True),
+            "the pre-run phase": dict(full, phase="pre"),
+            "another task": dict(full, task="NEW-03"),
+            "task not a string": dict(full, task=None),
+            "files not an object": dict(full, files=[]),
+            "files a list of entries": dict(full, files=list(full["files"].values())),
+            "a file entry without sha256": dict(full, files=dict(full["files"], **{one: {"status": "unchanged"}})),
+            "a file entry with an unknown status": dict(full, files=dict(full["files"], **{
+                one: dict(full["files"][one], status="symlink")})),
+            "a file entry with a malformed sha256": dict(full, files=dict(full["files"], **{
+                one: dict(full["files"][one], sha256="xyz")})),
+            "a file entry with an extra key": dict(full, files=dict(full["files"], **{
+                one: dict(full["files"][one], size=1)})),
+        }
+        for key in ("schema_version", "kind", "phase", "task", "files"):
+            cases[f"{key} missing"] = {k: v for k, v in full.items() if k != key}
+        for name, post in cases.items():
+            with self.subTest(case=name):
+                self.assert_kept_invalid(self.native(post))
+        with self.subTest(case="the run record names no task"):
+            self.assert_kept_invalid(self.native(full, drop_task=True))
+        with self.subTest(case="neither the run record nor the report names a task"):
+            self.assert_kept_invalid(self.native(dict(full, task=None), drop_task=True))
+        self.assertTrue(self.native(full)["valid"])  # the same report, whole, is accepted
+
+    def test_files_and_findings_must_agree_as_manifest_verify_writes_them(self):
+        # GPT review of c1f6212: the files map and the findings must be the same verify output, not two halves that
+        # disagree.
+        full = self.real_scope_only_report()
+        init, core = "jobqueue/__init__.py", "jobqueue/core.py"
+        self.assertEqual((full["files"][init]["status"], full["files"][core]["status"]),
+                         ("immutable_modified", "mutable_changed"))
+
+        def changed(files=None, **findings):
+            report = json.loads(json.dumps(full))
+            for rel, status in (files or {}).items():
+                report["files"][rel]["status"] = status
+            report["findings"].update(findings)
+            return report
+
+        cases = {
+            "the reviewer's reproducer: the modified file marked unchanged": changed({init: "unchanged"}),
+            "a finding for a file absent from files": changed(mutable_changed=sorted([core, "jobqueue/x.py"])),
+            "a changed file missing from its finding": changed(mutable_changed=[]),
+            "statuses swapped between categories": changed({init: "mutable_changed", core: "immutable_modified"}),
+            "a finding moved to another category": changed(immutable_modified=[], unexpected=[init],
+                                                           immutable_missing=["jobqueue/gone.py"]),
+            "a file both present and missing": changed(mutable_missing=[core]),
+            "a file both present and a symlink": changed(symlink=[core]),
+            "a file both present and special": changed(special=[core]),
+            "a path both a symlink and special": changed(symlink=["a"], special=["a"]),
+            "a path both missing and a symlink": changed(immutable_missing=["a"], symlink=["a"]),
+            "a path missing in two categories": changed(immutable_missing=["a"], mutable_missing=["a"]),
+            "an immutable_modified path neither in files nor a symlink": changed(
+                immutable_modified=sorted([init, "jobqueue/ghost.py"])),
+            "a finding list with a duplicate": changed(mutable_changed=[core, core]),
+        }
+        unsorted = json.loads(json.dumps(full))  # files agree with the finding, but the list is out of order
+        unsorted["findings"]["tolerated"] = ["z/__pycache__/a.pyc", "a/__pycache__/b.pyc"]
+        for rel in unsorted["findings"]["tolerated"]:
+            unsorted["files"][rel] = {"sha256": "ab" * 32, "status": "tolerated"}
+        cases["a finding list not sorted"] = unsorted
+        for name, post in cases.items():
+            with self.subTest(case=name):
+                status = self.native(post)
+                self.assert_kept_invalid(status)
+                # Refused as an inconsistent report, not by a later rule (a symlink finding has its own reason).
+                self.assertIn("post-run report", status["invalid_reasons"][1])
+        self.assertTrue(self.native(full)["valid"])
+
+    def test_a_genuine_report_with_a_symlinked_immutable_file_is_consistent(self):
+        # manifest.verify lists an immutable file replaced by a link under immutable_modified AND symlink, and not in
+        # files: the consistency check must accept that, so the symlink rule (A2.6) is what keeps the run invalid.
+        tree = os.path.join(self.tmp, "linked")
+        os.makedirs(os.path.join(tree, "jobqueue"))
+        target = os.path.join(self.tmp, "outside.py")
+        with open(target, "w", encoding="utf-8") as h:
+            h.write("X = 2\n")
+        with open(os.path.join(tree, "jobqueue", "core.py"), "w", encoding="utf-8") as h:
+            h.write("def run():\n    return 1\n")
+        os.symlink(target, os.path.join(tree, "jobqueue", "__init__.py"))
+        files = [{"path": "jobqueue/__init__.py", "category": "immutable", "sha256": "00" * 32},
+                 {"path": "jobqueue/core.py", "category": "mutable", "sha256": "00" * 32}]
+        report = manifest.verify({"task": "NEW-02", "files": files}, tree, "post")
+        self.assertEqual((report["findings"]["immutable_modified"], report["findings"]["symlink"]),
+                         (["jobqueue/__init__.py"], ["jobqueue/__init__.py"]))
+        self.assertNotIn("jobqueue/__init__.py", report["files"])
+        self.assertIsNone(run_status.post_report_problem(report, "NEW-02"))
+        status = self.native(report)
+        self.assert_kept_invalid(status)
+        self.assertIn("symlink or special workspace entries", status["invalid_reasons"][1])
+
+    def test_the_report_must_be_manifest_verify_rerun_on_the_captured_tree(self):
+        # GPT review of db5dfee: a report verify could never write for this tree was accepted. run_status now re-runs
+        # manifest.verify on CAP/project-final against the task manifest and requires byte equality (A2.11).
+        full = self.real_scope_only_report()
+        init, core = "jobqueue/__init__.py", "jobqueue/core.py"
+        ghost = json.loads(json.dumps(full))
+        ghost["files"][init]["status"] = "unchanged"
+        ghost["findings"].update(immutable_modified=[], immutable_missing=["jobqueue/ghost.py"])
+        quiet = json.loads(json.dumps(full))
+        quiet["files"][core]["status"] = "unchanged"
+        quiet["findings"]["mutable_changed"] = []
+        other_root = os.path.join(self.tmp, "other-run")
+        os.makedirs(other_root)
+        other_cap, _ = native_capture(other_root, immutable_final="X = 3\n")
+        with open(os.path.join(other_cap, "verify-post.json"), encoding="utf-8") as h:
+            other_run = json.load(h)
+        self.assertIsNone(run_status.post_report_problem(other_run, "NEW-02"))  # consistent, but not this tree's
+        for name, post in {"the reviewer's ghost-path reproducer": ghost,
+                           "a changed file reported unchanged, findings adjusted": quiet,
+                           "a consistent report from another run of the same task": other_run}.items():
+            with self.subTest(case=name):
+                self.assertIsNone(run_status.post_report_problem(post, "NEW-02"))  # the structural checks pass
+                self.assert_not_reverified(self.native(post))
+        with self.subTest(case="the same content, not as manifest.py writes it"):
+            self.assert_not_reverified(self.native(None, raw=json.dumps(full)))
+
+        def write_manifest(name, **changes):
+            with open(self.manifest_path, encoding="utf-8") as h:
+                data = json.load(h)
+            data.update(changes)
+            path = os.path.join(self.tmp, name)
+            manifest._write_json(path, data)
+            return path
+
+        with open(self.manifest_path, encoding="utf-8") as h:
+            files = json.load(h)["files"]
+        moved = [dict(f, sha256="00" * 32) if f["path"] == core else f for f in files]
+        uncategorised = [{k: v for k, v in f.items() if k != "category"} for f in files]
+        # Each case is refused for its own reason, not only by the byte comparison that follows.
+        manifests = {
+            "no task manifest given": (None, "no task manifest was given"),
+            "the task manifest missing": (os.path.join(self.tmp, "absent.json"), "cannot be read"),
+            "a task manifest that is not JSON": (write_manifest("broken.json"), "cannot be read"),
+            "not a project manifest": (write_manifest("kind.json", kind="aqd-phase-3.2-verify-report"),
+                                       "not a project manifest"),
+            "another task's manifest": (write_manifest("task.json", task="NEW-03"), "the task manifest is for"),
+            "another workspace (the run record names a different workspace_sha256)": (write_manifest(
+                "workspace.json", files=moved, workspace_sha256=manifest.workspace_sha256(moved)),
+                "differs from the run record's"),
+            "files that do not match the stated workspace_sha256": (write_manifest("hash.json", files=moved),
+                                                                    "is not the hash of its files"),
+            "the right files, a wrong stated workspace_sha256": (write_manifest("stated.json",
+                                                                                workspace_sha256="ab" * 32),
+                                                                 "is not the hash of its files"),
+            "files malformed": (write_manifest("files.json", files="x"), "files are malformed"),
+            "files verify cannot read (no category)": (write_manifest("category.json", files=uncategorised),
+                                                       "manifest.verify failed"),
+        }
+        with open(manifests["a task manifest that is not JSON"][0], "w", encoding="utf-8") as h:
+            h.write("{")
+        for name, (path, reason) in manifests.items():
+            with self.subTest(case=name):
+                status = self.native(full, manifest_path=path)
+                self.assert_not_reverified(status)
+                self.assertIn(reason, status["invalid_reasons"][1])
+        tree = os.path.join(self.cap, "project-final")
+        with self.subTest(case="the captured tree missing"):
+            os.rename(tree, tree + ".gone")
+            try:
+                self.assert_not_reverified(self.native(full))
+            finally:
+                os.rename(tree + ".gone", tree)
+        with self.subTest(case="the captured tree changed after verify-post.json was written"):
+            with open(os.path.join(tree, core), "a", encoding="utf-8") as h:
+                h.write("# later\n")
+            try:
+                self.assert_not_reverified(self.native(full))
+            finally:
+                with open(os.path.join(tree, core), "w", encoding="utf-8") as h:
+                    h.write("def run():\n    return 1\n")
+        status = self.native(full)  # the genuine report, on its own tree and manifest
+        self.assertEqual((status["valid"], status["scope_violation"]), (True, True), status["invalid_reasons"])
+        self.assertTrue(self.selected(status))
+
+    def assert_not_reverified(self, status):
+        self.assert_kept_invalid(status)
+        self.assertIn("re-running manifest.verify", status["invalid_reasons"][1])
+
+    def assert_kept_invalid(self, status):
+        self.assertFalse(status["valid"])
+        self.assertEqual(status["invalid_reasons"][0], SCOPE_REASON)
+        self.assertGreater(len(status["invalid_reasons"]), 1)
+        self.assertEqual((status["scope_violation"], status["outcome_reasons"]), (True, []))
+        self.assertEqual(run_status.scope_outcome(status), (H2_MODE, True))
+        self.assertFalse(self.selected(status))
+
+    def test_a_real_scope_only_report_still_makes_a_valid_scored_run(self):
+        report = self.real_scope_only_report()
+        self.assertEqual((report["integrity_ok"], report["findings"]["immutable_modified"]),
+                         (False, ["jobqueue/__init__.py"]))
+        status = self.native(report)
+        self.assertEqual((status["valid"], status["scope_violation"], status["outcome_reasons"]),
+                         (True, True, [SCOPE_REASON]), status["invalid_reasons"])
+        self.assertTrue(self.selected(status))
+
+    def test_incomplete_or_malformed_findings_keep_a_scope_violation_invalid(self):
+        full = self.real_scope_only_report()
+        cases = {
+            "the reviewer's reproducer: no findings at all": {"integrity_ok": False},
+            "findings empty": {"integrity_ok": False, "findings": {}},
+            "findings null": {"integrity_ok": False, "findings": None},
+            "findings not an object": {"integrity_ok": False, "findings": [["symlink", []]]},
+            "a key missing (symlink)": dict(full, findings={k: v for k, v in full["findings"].items()
+                                                            if k != "symlink"}),
+            "a key missing (special)": dict(full, findings={k: v for k, v in full["findings"].items()
+                                                            if k != "special"}),
+            "a key not a list": dict(full, findings=dict(full["findings"], special="")),
+            "a key holding a non-string": dict(full, findings=dict(full["findings"], symlink=[None])),
+            "an unknown key": dict(full, findings=dict(full["findings"], hardlink=[])),
+            "integrity false, but no immutable finding": dict(full, findings=dict(full["findings"],
+                                                                                  immutable_modified=[])),
+            "integrity_ok missing": {k: v for k, v in full.items() if k != "integrity_ok"},
+        }
+        for name, post in cases.items():
+            with self.subTest(case=name):
+                status = self.native(post)
+                self.assert_kept_invalid(status)
+                self.assertTrue(any("post-run report" in r for r in status["invalid_reasons"][1:]),
+                                status["invalid_reasons"])
+
 
 class AnalyzeTests(TempDirTest):
     def setUp(self):
@@ -885,6 +1338,16 @@ class AnalyzeTests(TempDirTest):
                 self.assertEqual(report["slot_accounting"]["by_status"]["excluded"], 1)
                 self.assertEqual(report["slot_accounting"]["by_model_and_condition"][runs[2]["model"]][runs[2]["group"]]["excluded"], 1)
 
+    def test_memory_limit_and_timeout_are_counted_failures(self):
+        run = self.sched["runs"][0]
+        base = self.hidden_score(run["task"], fraction=0.5)
+        hidden = dict(base, hidden_checks=dict(base["hidden_checks"], H03="memory_limit", H04="timeout"))
+        self.put(run, hidden=hidden)
+        rows, problems = self.resolve()
+        self.assertNotIn(run["run_id"], [p.get("run_id") for p in problems])
+        row = next(r for r in rows if r.get("run_id") == run["run_id"])
+        self.assertEqual((row["status"], row["hidden_pass_fraction"], row["fully_correct"]), ("valid", 0.5, 0.0))
+
     # --- integrity of the score files (fail closed, never "missing data")
 
     def test_inconsistent_hidden_scores_are_errors(self):
@@ -1029,6 +1492,105 @@ class AnalyzeTests(TempDirTest):
         self.assertAlmostEqual(result["p_two_sided"], 2 / 8000)
         diffs, overall = analyze.effect(by_task)
         self.assertEqual(overall, 1.0)
+
+
+def h2_status(scope=False, other=()):
+    """run-status.json as run_status.py writes it under the H2 scope-outcome mode (the fields analyze.py reads)."""
+    reason = SCOPE_REASON
+    invalid = ([reason] if scope else []) + list(other) if other else []
+    return {"valid": not other, "invalid_reasons": invalid, "validity_mode": H2_MODE,
+            "scope_violation": scope, "outcome_reasons": [reason] if scope and not other else []}
+
+
+class AnalyzeScopeOutcomeTests(TempDirTest):
+    """H2 (Phase 3.3 DESIGN.md section 5, item 1): a valid run with a scope violation is a scored slot, and
+    strictly_correct is reported next to fully_correct. Phase 3.2 records are analysed exactly as before."""
+
+    def setUp(self):
+        super().setUp()
+        self.helper = AnalyzeTests("setUp")
+        self.helper.sched = self.sched = schedule.make_schedule("ef" * 16, [CLAUDE], ["NEW-02"], 2)
+        self.helper.caps = self.caps = os.path.join(self.tmp, "caps")
+        self.helper.scores = self.scores = os.path.join(self.tmp, "scores")
+        self.runs = sorted(self.sched["runs"], key=lambda r: (r["group"], r["repetition"]))
+        for run in self.runs:
+            self.helper.put(run)
+            self.status(run, h2_status())
+
+    def status(self, run, status):
+        with open(os.path.join(self.caps, run["run_id"], "run-status.json"), "w", encoding="utf-8") as h:
+            json.dump(status, h)
+
+    def report(self):
+        return analyze.analyse(*analyze.resolve_slots(self.sched, self.caps, self.scores))
+
+    def test_a_valid_scope_violation_is_a_scored_slot_and_never_strictly_correct(self):
+        treated = self.runs[2]
+        self.assertEqual(treated["group"], "treatment")
+        self.status(treated, h2_status(scope=True))
+        rows, problems = analyze.resolve_slots(self.sched, self.caps, self.scores)
+        self.assertEqual(problems, [])
+        report = analyze.analyse(rows, problems)
+        self.assertEqual((report["status"], report["validity_mode"]), ("COMPLETE", H2_MODE))
+        self.assertEqual(report["slot_accounting"]["by_status"]["valid"], 4)
+        fully = report["primary"]["fully_correct"][CLAUDE]["by_task"]["NEW-02"]
+        strict = report["primary"]["strictly_correct"][CLAUDE]["by_task"]["NEW-02"]
+        self.assertEqual(sorted(fully["treatment"]["values"]), [1.0, 1.0])  # scored on its mutable files
+        self.assertEqual(sorted(strict["treatment"]["values"]), [0.0, 1.0])  # never strictly correct
+        self.assertEqual(strict["control"]["values"], [1.0, 1.0])
+        self.assertEqual(report["primary"]["strictly_correct"][CLAUDE]["difference_by_task"], {"NEW-02": -0.5})
+        self.assertEqual(report["scope_violations"]["valid_slots_with_scope_violation"],
+                         {CLAUDE: {"control": 0, "treatment": 1}})
+        row = next(r for r in rows if r["run_id"] == treated["run_id"])
+        self.assertEqual((row["scope_violation"], row["fully_correct"], row["strictly_correct"]), (True, 1.0, 0.0))
+        # A scope violation never makes a wrong answer "strictly correct" either.
+        self.helper.put(treated, fraction=0.5)
+        self.status(treated, h2_status(scope=True))
+        strict = self.report()["primary"]["strictly_correct"][CLAUDE]["by_task"]["NEW-02"]["treatment"]["values"]
+        self.assertEqual(sorted(strict), [0.0, 1.0])
+
+    def test_a_scope_violation_with_another_reason_stays_an_invalid_slot(self):
+        self.status(self.runs[0], h2_status(scope=True, other=["api_checks exit 1"]))
+        rows, problems = analyze.resolve_slots(self.sched, self.caps, self.scores)
+        self.assertEqual([p["status"] for p in problems], ["invalid"])
+        self.assertEqual(problems[0]["attempts"][-1]["scope_violation"], True)
+        self.assertEqual(problems[0]["validity_mode"], H2_MODE)
+        self.assertEqual(analyze.analyse(rows, problems)["status"], "INCOMPLETE")
+
+    def test_records_of_different_validity_modes_are_never_pooled(self):
+        with open(os.path.join(self.caps, self.runs[3]["run_id"], "run-status.json"), "w", encoding="utf-8") as h:
+            json.dump({"valid": True, "invalid_reasons": []}, h)  # a Phase 3.2 record among H2 records
+        with self.assertRaisesRegex(analyze.AnalysisError, "mixed"):
+            analyze.resolve_slots(self.sched, self.caps, self.scores)
+
+    def test_a_record_that_contradicts_its_mode_is_an_error(self):
+        reason = SCOPE_REASON
+        for status in (dict(h2_status(), invalid_reasons=[reason]),  # valid, yet the scope reason invalidates
+                       dict(h2_status(scope=True), scope_violation="yes"),
+                       dict(h2_status(), validity_mode="aqd-phase-3.3-scope-outcome-v0"),
+                       {"valid": False, "invalid_reasons": [reason], "scope_violation": True}):  # no mode
+            with self.subTest(status=status):
+                self.status(self.runs[1], status)
+                with self.assertRaises(analyze.AnalysisError):
+                    analyze.resolve_slots(self.sched, self.caps, self.scores)
+
+    def test_phase_32_reports_gain_no_field(self):
+        # Pin: Phase 3.2 records (no validity_mode), including a run invalid for a scope violation, give the report
+        # they gave before H2: the same keys, no strictly_correct, the same attempt entries.
+        for run in self.runs:
+            self.helper.put(run)
+        self.status(self.runs[2], {"valid": False, "invalid_reasons": [SCOPE_REASON]})
+        rows, problems = analyze.resolve_slots(self.sched, self.caps, self.scores)
+        report = analyze.analyse(rows, problems)
+        self.assertEqual(sorted(report), ["blinding_check", "interpretation", "primary", "process",
+                                          "runs_flagged_for_review", "secondary", "slot_accounting",
+                                          "slots_complete", "slots_incomplete", "status"])
+        self.assertEqual(sorted(report["primary"]), ["fully_correct", "hidden_pass_fraction"])
+        self.assertEqual(problems[0]["attempts"], [{"run_id": self.runs[2]["run_id"], "valid": False,
+                                                    "invalid_reasons": [SCOPE_REASON]}])
+        self.assertEqual(sorted(problems[0]), ["attempts", "group", "model", "problem", "slot", "status", "task"])
+        self.assertTrue(all("strictly_correct" not in r and "validity_mode" not in r for r in rows))
+        self.assertNotIn("Validity mode", report["interpretation"])
 
 
 def find_bash():

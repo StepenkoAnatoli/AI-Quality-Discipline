@@ -1,0 +1,186 @@
+{
+ "calibration_per_tier": {
+  "easy": 2,
+  "hard": 2,
+  "medium": 2
+ },
+ "counts": {
+  "easy": {
+   "calibration": {
+    "D": 1,
+    "S": 1
+   },
+   "confirmatory": {
+    "D": 3,
+    "S": 2
+   }
+  },
+  "hard": {
+   "calibration": {
+    "D": 1,
+    "S": 1
+   },
+   "confirmatory": {
+    "D": 3,
+    "S": 3
+   }
+  },
+  "medium": {
+   "calibration": {
+    "D": 1,
+    "S": 1
+   },
+   "confirmatory": {
+    "D": 6,
+    "S": 5
+   }
+  }
+ },
+ "input_sha256": "4fb70e617a8a05f799985baca3fc7a94d0b1c5ea14873096e5e0c12b188091b2",
+ "kind": "aqd-phase-3.3-sealed-draw",
+ "label": "aqd-phase-3.3-sealed-draw-v1",
+ "schema_version": 1,
+ "seed_hex": "639729da34ea84f0",
+ "tasks": {
+  "E1": {
+   "set": "confirmatory",
+   "tier": "medium",
+   "variant": "D"
+  },
+  "E10": {
+   "set": "confirmatory",
+   "tier": "medium",
+   "variant": "D"
+  },
+  "E11": {
+   "set": "confirmatory",
+   "tier": "medium",
+   "variant": "D"
+  },
+  "E12": {
+   "set": "confirmatory",
+   "tier": "easy",
+   "variant": "S"
+  },
+  "E2": {
+   "set": "confirmatory",
+   "tier": "medium",
+   "variant": "D"
+  },
+  "E3": {
+   "set": "confirmatory",
+   "tier": "easy",
+   "variant": "D"
+  },
+  "E4": {
+   "set": "confirmatory",
+   "tier": "easy",
+   "variant": "D"
+  },
+  "E5": {
+   "set": "calibration",
+   "tier": "easy",
+   "variant": "S"
+  },
+  "E6": {
+   "set": "confirmatory",
+   "tier": "easy",
+   "variant": "S"
+  },
+  "E7": {
+   "set": "confirmatory",
+   "tier": "medium",
+   "variant": "D"
+  },
+  "E8": {
+   "set": "confirmatory",
+   "tier": "easy",
+   "variant": "D"
+  },
+  "E9": {
+   "set": "calibration",
+   "tier": "easy",
+   "variant": "D"
+  },
+  "H1": {
+   "set": "calibration",
+   "tier": "hard",
+   "variant": "S"
+  },
+  "H2": {
+   "set": "confirmatory",
+   "tier": "hard",
+   "variant": "D"
+  },
+  "H3": {
+   "set": "confirmatory",
+   "tier": "hard",
+   "variant": "S"
+  },
+  "H4": {
+   "set": "confirmatory",
+   "tier": "hard",
+   "variant": "D"
+  },
+  "H5": {
+   "set": "confirmatory",
+   "tier": "hard",
+   "variant": "S"
+  },
+  "H6": {
+   "set": "calibration",
+   "tier": "hard",
+   "variant": "D"
+  },
+  "M1": {
+   "set": "confirmatory",
+   "tier": "medium",
+   "variant": "S"
+  },
+  "M10": {
+   "set": "calibration",
+   "tier": "medium",
+   "variant": "D"
+  },
+  "M2": {
+   "set": "confirmatory",
+   "tier": "medium",
+   "variant": "S"
+  },
+  "M3": {
+   "set": "confirmatory",
+   "tier": "hard",
+   "variant": "S"
+  },
+  "M4": {
+   "set": "calibration",
+   "tier": "medium",
+   "variant": "S"
+  },
+  "M5": {
+   "set": "confirmatory",
+   "tier": "medium",
+   "variant": "S"
+  },
+  "M6": {
+   "set": "confirmatory",
+   "tier": "hard",
+   "variant": "D"
+  },
+  "M7": {
+   "set": "confirmatory",
+   "tier": "medium",
+   "variant": "D"
+  },
+  "M8": {
+   "set": "confirmatory",
+   "tier": "medium",
+   "variant": "S"
+  },
+  "M9": {
+   "set": "confirmatory",
+   "tier": "medium",
+   "variant": "S"
+  }
+ }
+}

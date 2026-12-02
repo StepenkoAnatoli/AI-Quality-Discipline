@@ -32,7 +32,7 @@
 | `schedule.py` (sealed, counterbalanced), `manifest.py` (immutable manifests), `score_run.py` (private, sandboxed scoring), `difficulty.py` | **Reused unchanged** |
 | `lib.sh` helpers: OS users per group, `assert_*`, `kill_user_processes`, `agent_path` | **Reused unchanged** |
 | Project build from the manifest (root-owned 0444 immutable files in sticky dirs), pre/post manifest verification, diff capture, evaluator-must-be-empty rule, preflight and STOP gates, run-root removal | **Reused**: the same code, copied into `launch-run-cc.sh` |
-| `run_status.py` | **Reused with one opt-in parameter.** `--interface claude-code` selects the interface string, requires `execution_environment`, and expects the skills listing. The default (`opencode`) is unchanged and tested |
+| `run_status.py` | **Reused with one opt-in parameter.** `--interface claude-code` selects the interface string, requires `execution_environment`, and expects the skills listing. Since H2 (2026-11-30) it also selects the validity mode `aqd-phase-3.3-scope-outcome-v1`, recorded in run-status.json, under which a scope violation alone is a valid, scored run (`STAGE1-RECORD.md` §8). The default (`opencode`) is unchanged and tested |
 | `analyze.py check_run_records` | **Reused with one addition.** Execution environments are never pooled; native records must also agree on `claude_cli_sha256` and `max_turns` |
 | `launch-run.sh`, `drive_session.py`, `api_checks.py`, `export_checks.py`, `install-opencode.sh` | **Untouched** (historical reference) |
 | `cc_adapter.py` (new) | Environment and token checks, `auth status` check, one command for both arms, the session driver, and the transcript checker that writes `export-checks.json` in the existing schema |

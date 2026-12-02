@@ -173,6 +173,276 @@ class RatingsTests(unittest.TestCase):
             d.validate_ratings(self.ratings(T=rated(scores(1, 1, 1))), self.r, "cd" * 32)
 
 
+def v2(*rater_scores, tier, task_set="confirmatory", roles=None):
+    roles = roles or (["primary", "primary", "third"] + ["primary"] * len(rater_scores))[:len(rater_scores)]
+    return {"provenance": "prospective", "set": task_set, "consensus_rule": "mean-sum-v2", "tier": tier,
+            "raters": [{"rater_id": f"r{i}", "role": role, "scores": s}
+                       for i, (s, role) in enumerate(zip(rater_scores, roles))]}
+
+
+def shipped_rubric():
+    with open(os.path.join(PHASE33, "difficulty-rubric.json"), "rb") as h:
+        raw = h.read()
+    return d.validate_rubric(json.loads(raw)), hashlib.sha256(raw).hexdigest()
+
+
+class ConsensusRuleV2Tests(unittest.TestCase):
+    """The ratified consensus rule (REVIEW-2026-11-26 §3 rule 1, amended): unrounded mean sum, third rater at a
+    boundary (median of three composites) and on a factor gap above one (median of three for that factor)."""
+
+    def setUp(self):
+        self.r = d.validate_rubric(rubric())
+
+    def check(self, entry):
+        ratings = {"kind": d.RATINGS_KIND, "schema_version": 1, "rubric_sha256": "ab" * 32, "tasks": {"T": entry}}
+        return d.validate_ratings(ratings, self.r, "ab" * 32)["T"]
+
+    def refused(self, entry, message):
+        with self.assertRaisesRegex(d.DifficultyError, message):
+            self.check(entry)
+
+    def test_half_point_sum_inside_a_tier_is_not_rounded(self):
+        out = self.check(v2(scores(2, 2, 1), scores(2, 1, 1), tier="medium"))
+        self.assertEqual(out["score"], 4.5)
+        self.refused(v2(scores(2, 2, 1), scores(2, 1, 1), tier="easy"), "stated tier 'easy'")
+
+    def test_boundary_needs_a_third_rater(self):
+        self.refused(v2(scores(1, 1, 1), scores(2, 1, 1), tier="medium"), "between two tiers; the rule needs a third")
+
+    def test_boundary_is_decided_by_the_median_of_three_composites(self):
+        # composites 3, 4, 5 -> median 4 -> medium, although the two-rater sum 3.5 would round either way
+        self.assertEqual(self.check(v2(scores(1, 1, 1), scores(2, 1, 1), scores(2, 2, 1), tier="medium"))["tier"],
+                         "medium")
+        # composites 3, 4, 3 -> median 3 -> easy
+        self.assertEqual(self.check(v2(scores(1, 1, 1), scores(2, 1, 1), scores(1, 1, 1), tier="easy"))["tier"],
+                         "easy")
+
+    def test_factor_gap_needs_a_third_rater_and_takes_the_median(self):
+        self.refused(v2(scores(0, 1, 1), scores(2, 1, 1), tier="easy"), "differs by more than one point")
+        # F1 median(0, 2, 1) = 1 -> total 3 -> easy
+        self.assertEqual(self.check(v2(scores(0, 1, 1), scores(2, 1, 1), scores(1, 3, 3), tier="easy"))["score"], 3)
+
+    def test_gate_applies_to_the_consensus_values(self):
+        # total 3 + 3 + 1.5 = 7.5 (hard), but F3 = 1.5 < 2: demoted to medium
+        self.assertEqual(self.check(v2(scores(3, 3, 1), scores(3, 3, 2), tier="medium"))["tier"], "medium")
+
+    def test_a_stated_consensus_is_refused(self):
+        entry = v2(scores(2, 2, 1), scores(2, 1, 1), tier="medium")
+        entry["consensus"] = scores(2, 2, 1)
+        self.refused(entry, "a stated consensus is not accepted")
+
+    def test_unknown_rule_and_too_many_raters_are_refused(self):
+        entry = v2(scores(2, 2, 1), scores(2, 1, 1), tier="medium")
+        entry["consensus_rule"] = "rounded"
+        self.refused(entry, "consensus_rule must be one of")
+        self.refused(v2(*[scores(1, 1, 1)] * 4, tier="easy"), "at most one third")
+
+    def test_discovery_level_uses_the_unrounded_mean_on_the_shipped_rubric(self):
+        with open(os.path.join(HERE, "..", "..", "phase-3.3", "difficulty-rubric.json"), "rb") as h:
+            raw = h.read()
+        real = d.validate_rubric(json.loads(raw))
+        ids = [f["id"] for f in real["factors"]]
+
+        def s(f6, **over):
+            base = {i: 1 for i in ids}
+            base["F6_requirement_discovery"] = f6
+            base.update(over)
+            return base
+        sha = hashlib.sha256(raw).hexdigest()
+        ratings = {"kind": d.RATINGS_KIND, "schema_version": 1, "rubric_sha256": sha,
+                   "tasks": {"T": v2(s(2), s(3), tier="medium")}}
+        out = d.validate_ratings(ratings, real, sha)["T"]
+        self.assertEqual((out["score"], out["discovery"], out["discovery_score"]), (7.0, "discovered", 2.5))
+
+
+class ConsensusRuleV2ReviewTests(unittest.TestCase):
+    """Breaker review of 752f426 (2026-11-30): the discovery boundary, explicit rater roles, the weight restriction
+    and the plan's sealed-draw pin."""
+
+    def setUp(self):
+        self.real, self.sha = shipped_rubric()
+        self.ids = [f["id"] for f in self.real["factors"]]
+
+    def s(self, f6, **over):
+        base = {i: 1 for i in self.ids}  # intrinsic composite 6 (easy) with F8 at 0
+        base["F8_existing_coverage"] = 0
+        base["F6_requirement_discovery"] = f6
+        base.update(over)
+        return base
+
+    def check(self, entry, rubric=None, sha=None):
+        rubric, sha = rubric or self.real, sha or self.sha
+        ratings = {"kind": d.RATINGS_KIND, "schema_version": 1, "rubric_sha256": sha, "tasks": {"T": entry}}
+        return d.validate_ratings(ratings, rubric, sha)["T"]
+
+    # finding 2: rule 2 applies the same consensus to F6; 1.5 lies between "specified" (0-1) and "discovered" (2-3)
+    def test_discovery_between_levels_needs_a_third_rater(self):
+        with self.assertRaisesRegex(d.DifficultyError, "between two levels; the rule needs a third"):
+            self.check(v2(self.s(2), self.s(1), tier="easy"))
+
+    def test_discovery_boundary_is_the_median_of_three_e6_precedent(self):
+        out = self.check(v2(self.s(2), self.s(1), self.s(2), tier="easy"))
+        self.assertEqual((out["discovery"], out["discovery_score"]), ("discovered", 2.0))
+        out = self.check(v2(self.s(1), self.s(2), self.s(1), tier="easy"))
+        self.assertEqual((out["discovery"], out["discovery_score"]), ("specified", 1.0))
+
+    def test_discovery_inside_a_level_does_not_need_a_third_rater(self):
+        out = self.check(v2(self.s(2), self.s(3), tier="easy"))
+        self.assertEqual((out["discovery"], out["discovery_score"]), ("discovered", 2.5))
+        out = self.check(v2(self.s(0), self.s(1), tier="easy"))
+        self.assertEqual((out["discovery"], out["discovery_score"]), ("specified", 0.5))
+
+    # finding 3: the primary pair is named by role, so the order of a file cannot change a tier
+    def test_rater_order_does_not_change_the_result(self):
+        # composites 6, 6 and 8: taking the third rater as a primary would give (8 + 6) / 2 = 7, medium
+        p1, p2, t = self.s(1), self.s(1), self.s(1, F1_interacting_requirements=2, F2_state_space=2)
+        first = self.check(v2(p1, p2, t, tier="easy"))
+        moved = self.check(v2(t, p1, p2, tier="easy", roles=["third", "primary", "primary"]))
+        self.assertEqual((first["tier"], first["score"]), ("easy", 6.0))
+        self.assertEqual((moved["tier"], moved["score"]), ("easy", 6.0))
+
+    def test_roles_are_required_and_counted(self):
+        entry = v2(self.s(1), self.s(1), tier="easy")
+        del entry["raters"][1]["role"]
+        with self.assertRaisesRegex(d.DifficultyError, "needs every rater's role"):
+            self.check(entry)
+        for roles in (["primary", "third"], ["primary", "primary", "primary"], ["third", "third", "primary"]):
+            with self.assertRaisesRegex(d.DifficultyError, "exactly two primary raters"):
+                self.check(v2(*[self.s(1)] * len(roles), tier="easy", roles=roles))
+        entry = v2(self.s(1), self.s(1), tier="easy")
+        entry["raters"][0]["role"] = "lead"
+        with self.assertRaisesRegex(d.DifficultyError, "role must be one of|needs every rater's role"):
+            self.check(entry)
+
+    # finding 4: the boundary test is only exact for unit weights and integer cut points
+    def test_non_unit_weights_and_fractional_cuts_are_refused(self):
+        r = rubric()
+        r["factors"][0]["weight"] = 2
+        r["tiers"][-1]["max_score"] = 12
+        weighted = d.validate_rubric(r)
+        with self.assertRaisesRegex(d.DifficultyError, "every factor weight to be 1"):
+            self.check(v2(scores(1, 1, 1), scores(1, 1, 1), tier="easy"), weighted, "ab" * 32)
+        r = rubric()
+        r["tiers"][0]["max_score"] = 3.5
+        with self.assertRaisesRegex(d.DifficultyError, "integer cut points"):
+            self.check(v2(scores(1, 1, 1), scores(1, 1, 1), tier="easy"), d.validate_rubric(r), "ab" * 32)
+        r = rubric()
+        r["tiers"][-1]["max_score"] = 9.5  # the top cut is never a boundary
+        self.assertEqual(self.check(v2(scores(1, 1, 1), scores(1, 1, 1), tier="easy"), d.validate_rubric(r),
+                                    "ab" * 32)["tier"], "easy")
+
+    def test_variant_is_checked_and_carried(self):
+        entry = v2(self.s(0), self.s(0), tier="easy")
+        entry["variant"] = "S"
+        self.assertEqual(self.check(entry)["variant"], "S")
+        entry["variant"] = "X"
+        with self.assertRaisesRegex(d.DifficultyError, "variant must be one of"):
+            self.check(entry)
+
+
+class SealedDrawPinTests(unittest.TestCase):
+    """Finding 1 of the 752f426 review: a plan that pins a sealed draw is refused unless the draw's hash matches and
+    every rated task has the drawn tier, set and variant."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="aqd-draw-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        shutil.copy(os.path.join(PHASE33, "difficulty-rubric.json"), self.tmp)
+        real, self.rubric_sha = shipped_rubric()
+        ids = [f["id"] for f in real["factors"]]
+        low = {i: 0 for i in ids}
+        self.drawn = {"A": {"tier": "easy", "set": "calibration", "variant": "S"},
+                      "B": {"tier": "easy", "set": "confirmatory", "variant": "S"}}
+        self.tasks = {}
+        for task, info in self.drawn.items():
+            entry = v2(dict(low), dict(low), tier=info["tier"], task_set=info["set"])
+            entry["variant"] = info["variant"]
+            self.tasks[task] = entry
+
+    def build(self, edit_ratings=None, edit_draw=None, pin_draw=True, ratings_draw_sha=True):
+        draw = {"kind": d.DRAW_KIND, "schema_version": 1, "tasks": json.loads(json.dumps(self.drawn))}
+        if edit_draw:
+            edit_draw(draw)
+        draw_path = os.path.join(self.tmp, "draw.json")
+        with open(draw_path, "w", encoding="utf-8") as h:
+            json.dump(draw, h)
+        draw_sha = hashlib.sha256(open(draw_path, "rb").read()).hexdigest()
+        ratings = {"kind": d.RATINGS_KIND, "schema_version": 1, "rubric_sha256": self.rubric_sha,
+                   "tasks": json.loads(json.dumps(self.tasks))}
+        if ratings_draw_sha:
+            ratings["draw_sha256"] = draw_sha
+        if edit_ratings:
+            edit_ratings(ratings)
+        ratings_path = os.path.join(self.tmp, "ratings.json")
+        with open(ratings_path, "w", encoding="utf-8") as h:
+            json.dump(ratings, h)
+        with open(os.path.join(PHASE33, "analysis-plan-phase3.3.json"), encoding="utf-8") as h:
+            plan = json.load(h)
+        plan["ratings"] = [{"path": "ratings.json",
+                            "sha256": hashlib.sha256(open(ratings_path, "rb").read()).hexdigest()}]
+        if pin_draw:
+            plan["sealed_draw"] = {"path": "draw.json", "sha256": draw_sha}
+        else:
+            plan.pop("sealed_draw", None)
+        path = os.path.join(self.tmp, "plan.json")
+        with open(path, "w", encoding="utf-8") as h:
+            json.dump(plan, h)
+        return path
+
+    def test_matching_draw_loads(self):
+        out = d.load_plan(self.build())
+        self.assertEqual({k: (v["set"], v["variant"]) for k, v in out["tasks"].items()},
+                         {"A": ("calibration", "S"), "B": ("confirmatory", "S")})
+
+    def test_changed_or_missing_draw_is_refused(self):
+        path = self.build()
+        with open(os.path.join(self.tmp, "draw.json"), "a", encoding="utf-8") as h:
+            h.write(" ")
+        with self.assertRaisesRegex(d.DifficultyError, "plan pins"):
+            d.load_plan(path)
+        os.remove(os.path.join(self.tmp, "draw.json"))
+        with self.assertRaisesRegex(d.DifficultyError, "not found"):
+            d.load_plan(path)
+
+    def test_a_task_moved_between_sets_is_refused(self):
+        def move(r):
+            r["tasks"]["A"]["set"] = "confirmatory"
+        with self.assertRaisesRegex(d.DifficultyError, "task A has set 'confirmatory' in the ratings but "
+                                                       "'calibration' in the sealed draw"):
+            d.load_plan(self.build(edit_ratings=move))
+
+    def test_a_changed_or_missing_variant_is_refused(self):
+        def flip(r):
+            r["tasks"]["B"]["variant"] = "D"
+        with self.assertRaisesRegex(d.DifficultyError, "task B has variant 'D'"):
+            d.load_plan(self.build(edit_ratings=flip))
+
+        def drop(r):
+            del r["tasks"]["B"]["variant"]
+        with self.assertRaisesRegex(d.DifficultyError, "task B has variant None"):
+            d.load_plan(self.build(edit_ratings=drop))
+
+    def test_rated_and_drawn_tasks_must_be_the_same(self):
+        def extra(dr):
+            dr["tasks"]["C"] = {"tier": "easy", "set": "confirmatory", "variant": "D"}
+        with self.assertRaisesRegex(d.DifficultyError, "drawn but not rated: \\['C'\\]"):
+            d.load_plan(self.build(edit_draw=extra))
+
+    def test_ratings_built_from_another_draw_are_refused(self):
+        def other(r):
+            r["draw_sha256"] = "00" * 32
+        with self.assertRaisesRegex(d.DifficultyError, "were built from the draw"):
+            d.load_plan(self.build(edit_ratings=other))
+        with self.assertRaisesRegex(d.DifficultyError, "no sealed_draw"):
+            d.load_plan(self.build(pin_draw=False))
+
+    def test_committed_plan_pins_the_committed_draw(self):
+        with open(os.path.join(PHASE33, "analysis-plan-phase3.3.json"), encoding="utf-8") as h:
+            plan = json.load(h)
+        with open(os.path.join(PHASE33, plan["sealed_draw"]["path"]), "rb") as h:
+            self.assertEqual(hashlib.sha256(h.read()).hexdigest(), plan["sealed_draw"]["sha256"])
+
+
 class CommittedPlanTests(unittest.TestCase):
     """Pins the committed Phase 3.3 draft files: they load, hash-match and keep the post-hoc labels."""
 
@@ -978,6 +1248,227 @@ class ReviewDefectIntegrationTests(IntegrationBase):
         self.assertTrue(all(i["conclusion"] == "inconclusive" for i in out["interaction"].values()))
 
 
+def scored_scope_row(task, group, value, model=MODEL):
+    """A valid slot with a scope violation as analyze.resolve_slots reports it under the H2 scope-outcome mode:
+    scored on its mutable files (`value`), never strictly correct."""
+    out = row(task, group, value, model)
+    out.update(slot=f"{task}-{group}-scope", scope_violation=True, strictly_correct=0.0,
+               validity_mode=th.H2_MODE,
+               attempts=[{"run_id": out["run_id"], "valid": True, "invalid_reasons": [], "scope_violation": True}])
+    return out
+
+
+class ScopeOutcomeDifficultyTests(unittest.TestCase):
+    """H2: with scope violations recorded as valid, scored runs, the difficulty analysis must still mean what
+    DESIGN.md section 5 says: intention to treat (a scope violation is a failure of its arm), with the sensitivity
+    result for treating scope violations as non-valid. 'difficulty_as_scored' adds fully_correct as scored."""
+
+    def setUp(self):
+        self.hard = {f"H{i:02d}": rated(scores(3, 3, 2 + i % 2)) for i in range(4)}
+
+    def primary(self, report):
+        return report["by_model"][MODEL]["primary:fully_correct"]
+
+    def test_the_itt_analysis_of_valid_scope_violations_equals_the_pre_h2_analysis(self):
+        # The data of test_itt_sensitivity_is_reported_when_agent_failures_change_the_decision: one control scope
+        # violation per task. Before H2 each was an invalid run; now each is valid, and its code passed (1).
+        rows = []
+        for i, task in enumerate(sorted(self.hard)):
+            rows += [row(task, "control", 0), row(task, "treatment", 1), row(task, "treatment", 1 - i % 2)]
+        before = d.analyse(rows, [scope_violation(t, "control") for t in self.hard], loaded(self.hard))
+        h2_rows = rows + [scored_scope_row(t, "control", 1) for t in self.hard]
+        itt_rows, itt_problems = analyze.itt_slots(h2_rows, [])
+        after = d.analyse(itt_rows, itt_problems, loaded(self.hard))
+        self.assertEqual(after, before)
+        hard = self.primary(after)["by_tier"]["hard"]
+        self.assertEqual((hard["decision"], hard["decision_if_scope_violations_were_nonvalid"], hard["itt_dependent"],
+                          hard["agent_failures"]), ("benefit", "inconclusive", True, {"control": 4, "treatment": 0}))
+        # Without the adapter the scored scope violations would count as control successes: no longer ITT.
+        raw = self.primary(d.analyse(h2_rows, [], loaded(self.hard)))["by_tier"]["hard"]
+        self.assertEqual(raw["agent_failures"], {"control": 0, "treatment": 0})
+        self.assertNotEqual(raw["decision"], "benefit")
+        # Phase 3.2 inputs pass through unchanged.
+        legacy = [scope_violation("H00", "control")]
+        self.assertIs(analyze.itt_slots(rows, legacy)[0], rows)
+        self.assertIs(analyze.itt_slots(rows, legacy)[1], legacy)
+
+    def test_fully_correct_as_scored_is_reported_with_the_itt_scope_sensitivity(self):
+        # Treatment scope violations whose code passed: as scored the hard tier shows a benefit; counted as failures
+        # (ITT), or set aside as non-valid, it does not.
+        rows = []
+        for i, task in enumerate(sorted(self.hard)):
+            rows += [row(task, "control", 0), row(task, "control", 0), row(task, "treatment", 0 if i == 3 else 1)]
+            rows.append(scored_scope_row(task, "treatment", 1))
+        plan = loaded(self.hard)
+        plan["plan"].update(purpose="confirmation", power=dict(POWER, contrast="hard"))
+        itt = d.analyse(*analyze.itt_slots(rows, []), plan)
+        scored = analyze.difficulty_as_scored(rows, [], plan, itt)
+        direct = d.analyse([r for r in rows if not r.get("scope_violation")],
+                           [problem(r["task"], r["group"]) for r in rows if r.get("scope_violation")], plan)
+        hard_itt, hard_scored = self.primary(itt)["by_tier"]["hard"], self.primary(scored)["by_tier"]["hard"]
+        hard_nonvalid = self.primary(direct)["by_tier"]["hard"]
+        self.assertEqual(hard_itt["decision"], "inconclusive")
+        self.assertEqual(hard_scored["decision"], "benefit")
+        self.assertEqual(hard_nonvalid["decision"], "inconclusive")
+        # The scope sensitivity of the scored view is the analysis with those slots non-valid, not the view itself.
+        self.assertEqual(hard_scored["decision_if_scope_violations_were_nonvalid"], hard_nonvalid["decision"])
+        self.assertEqual(hard_itt["decision_if_scope_violations_were_nonvalid"], hard_nonvalid["decision"])
+        self.assertIs(hard_scored["itt_dependent"], True)
+        self.assertEqual(hard_scored["agent_failures"], {"control": 0, "treatment": 0})
+        # Only the pre-registered (ITT) report can carry a confirmatory result.
+        # Review of 8d6a2ab, finding 2: the scored view is descriptive, never an inference.
+        self.assertEqual((hard_itt["inference"], hard_scored["inference"]), ("confirmatory", "descriptive"))
+        self.assertEqual((itt["confirmatory_contrast"], scored["confirmatory_contrast"]), ("hard", None))
+        self.assertIn("descriptive", scored["role"])
+        for name in ("interaction", "by_tier"):
+            for entry in self.primary(scored)[name].values():
+                self.assertIn("itt_dependent", entry)
+        # analyze.main's entry point gives both reports, the ITT one unchanged.
+        both = analyze.difficulty_reports(rows, [], plan)
+        self.assertEqual(both["difficulty"].pop("scope_violations")[:18], "intention to treat")
+        self.assertEqual((both["difficulty"], both["difficulty_as_scored"]), (itt, scored))
+
+    def test_a_scope_violation_is_a_failure_of_its_arm_whatever_its_evaluation_or_review(self):
+        # Review of 8d6a2ab, finding 1. Before H2 a scope-only run was invalid, never evaluated or reviewed, and an
+        # agent failure (0). Under H2 it is valid and evaluated; an invalid, missing or pending evaluation, or a
+        # tamper verdict, must not turn it into a non-valid slot imputed 0 and 1.
+        rows = []
+        for i, task in enumerate(sorted(self.hard)):
+            rows += [row(task, "control", 0), row(task, "treatment", 1), row(task, "treatment", 1 - i % 2)]
+        before = d.analyse(rows, [scope_violation(t, "control") for t in self.hard], loaded(self.hard))
+        valid_scope = [{"run_id": "r", "valid": True, "invalid_reasons": [], "scope_violation": True}]
+
+        def slot(task, status, problem, **extra):
+            return dict({"model": MODEL, "task": task, "group": "control", "slot": f"{task}-control",
+                         "run_id": f"{task}-control", "status": status, "problem": problem,
+                         "validity_mode": th.H2_MODE, "attempts": valid_scope}, **extra)
+
+        kinds = {
+            "evaluation invalid": lambda t: slot(t, "invalid", "evaluation invalid: evaluator error: x"),
+            "evaluation missing": lambda t: slot(t, "missing", "evaluation missing"),
+            "review pending": lambda t: slot(t, "unresolved", "tamper review required ({}); no score.json",
+                                             review_flags={}),
+            "tamper suspected": lambda t: slot(t, "excluded", "tamper review: suspected", review_flags={},
+                                               tamper_verified=False),
+            "unverified confirmed": lambda t: slot(t, "excluded", "tamper review: confirmed", review_flags={},
+                                                   tamper_verified=False),
+            "verified confirmed": lambda t: slot(t, "excluded", "tamper review: confirmed", review_flags={},
+                                                 tamper_verified=True),
+        }
+        for name, make in kinds.items():
+            with self.subTest(kind=name):
+                problems = [make(t) for t in sorted(self.hard)]
+                after = d.analyse(*analyze.itt_slots(rows, problems), loaded(self.hard))
+                self.assertEqual(after, before)
+                hard = self.primary(after)["by_tier"]["hard"]
+                self.assertEqual((hard["decision"], hard["agent_failures"], hard["itt_dependent"],
+                                  hard["decision_if_scope_violations_were_nonvalid"]),
+                                 ("benefit", {"control": 4, "treatment": 0}, True, "inconclusive"))
+        # A run invalid for the scope reason and another reason stays unattributed, as before.
+        mixed = scope_violation("H00", "control", (th.SCOPE_REASON, "api_checks exit 1"))
+        self.assertEqual(analyze.itt_slots(rows, [mixed]), (rows, [mixed]))
+
+    def test_the_scored_view_is_labelled_descriptive_and_says_what_it_is(self):
+        # Review of 8d6a2ab, finding 2: the scored view kept label "confirmatory", plan_purpose "confirmation" and the
+        # ITT interpretation.
+        rows = []
+        for task in sorted(self.hard):
+            rows += [row(task, "control", 0), row(task, "treatment", 1), scored_scope_row(task, "treatment", 1)]
+        plan = loaded(self.hard)
+        plan["plan"].update(purpose="confirmation", power=dict(POWER, contrast="hard"))
+        reports = analyze.difficulty_reports(rows, [], plan)
+        self.assertEqual(reports["difficulty"]["label"], "confirmatory")
+        scored = reports["difficulty_as_scored"]
+        self.assertEqual(scored["label"], "descriptive")
+        self.assertNotIn("plan_purpose", scored)
+        self.assertEqual(scored["plan_purpose_of_the_itt_report"], "confirmation")
+        self.assertIsNone(scored["confirmatory_contrast"])
+        text = scored["interpretation"]
+        self.assertIn("DESCRIPTIVE", text)
+        self.assertIn("scored outcome", text)
+        self.assertNotIn("count as failures", text)
+        inferences = {entry["inference"] for result in scored["by_model"][MODEL].values() if isinstance(result, dict)
+                      for group in ("by_tier", "interaction") for entry in result[group].values()}
+        self.assertEqual(inferences, {"descriptive"})
+
+    def test_calibration_feedback_counts_a_control_scope_violation_as_a_control_failure(self):
+        tasks = {"C1": rated(scores(3, 3, 2), task_set="calibration")}
+        rows = [row("C1", "control", 1), row("C1", "treatment", 1), scored_scope_row("C1", "control", 1)]
+        before = d.calibration_feedback([r for r in rows if not r.get("scope_violation")],
+                                        [scope_violation("C1", "control")], loaded(tasks))
+        after = analyze.calibration_feedback(rows, [], loaded(tasks))
+        self.assertEqual(after, before)
+        self.assertEqual((after["by_model"][MODEL]["C1"]["control_successes"],
+                          after["by_model"][MODEL]["C1"]["control_agent_failures"]), (1, 1))
+
+
+class ScopeOutcomeIntegrationTests(IntegrationBase):
+    """H2 through analyze.main: the report keeps the ITT difficulty analysis and adds the scored view."""
+
+    MODE = th.H2_MODE
+
+    def write_status(self, run, status):
+        with open(os.path.join(self.caps, run["run_id"], "run-status.json"), "w", encoding="utf-8") as h:
+            json.dump(status, h)
+
+    def analyse(self, statuses):
+        for run in self.sched["runs"]:
+            self.helper.put(run, fraction=1.0)
+            self.write_status(run, statuses(run))
+        feedback = os.path.join(self.tmp, "feedback.json")
+        code, output = self.run_analyze("--difficulty-plan", self.plan, "--calibration-feedback", feedback,
+                                        "--allow-incomplete")
+        self.assertEqual(code, 0, output)
+        with open(self.out, encoding="utf-8") as h, open(feedback, encoding="utf-8") as f:
+            return json.load(h), json.load(f)
+
+    def test_the_difficulty_report_keeps_its_meaning_and_adds_the_scored_view(self):
+        target = next(r for r in self.sched["runs"] if r["task"] == "NEW-04" and r["group"] == "treatment")
+        reason = th.SCOPE_REASON
+
+        def h2(run):
+            scope = run["run_id"] == target["run_id"]
+            return {"valid": True, "invalid_reasons": [], "validity_mode": self.MODE, "scope_violation": scope,
+                    "outcome_reasons": [reason] if scope else []}
+
+        def legacy(run):
+            return {"valid": run["run_id"] != target["run_id"],
+                    "invalid_reasons": [reason] if run["run_id"] == target["run_id"] else []}
+
+        before, before_feedback = self.analyse(legacy)
+        # Review of 8d6a2ab, finding 1: the same through real slot resolution when the scope-violating run's
+        # evaluation is invalid or its tamper review says "suspected".
+        for put in ({"evaluation": "invalid"}, {"score": {"tamper_review": "suspected"}}):
+            with self.subTest(put=put):
+                original = self.helper.put
+
+                def put_then_spoil(run, **kw):
+                    original(run, **(dict(kw, **put) if run["run_id"] == target["run_id"] else kw))
+                self.helper.put = put_then_spoil
+                try:
+                    spoiled, spoiled_feedback = self.analyse(h2)
+                finally:
+                    self.helper.put = original
+                    shutil.rmtree(self.scores, ignore_errors=True)
+                spoiled["difficulty"].pop("scope_violations")
+                self.assertEqual(spoiled["difficulty"], before["difficulty"])
+                self.assertEqual(spoiled_feedback, before_feedback)
+        after, after_feedback = self.analyse(h2)
+        note = after["difficulty"].pop("scope_violations")
+        self.assertIn("strictly_correct", note)
+        self.assertEqual(after["difficulty"], before["difficulty"])
+        self.assertEqual(after_feedback, before_feedback)
+        task = after["difficulty"]["by_model"][MODEL]["primary:fully_correct"]["by_task"]["NEW-04"]
+        self.assertEqual((task["agent_failures"]["treatment"], task["difference"]), (1, -1.0))
+        scored = after["difficulty_as_scored"]["by_model"][MODEL]["primary:fully_correct"]["by_task"]["NEW-04"]
+        self.assertEqual((scored["agent_failures"]["treatment"], scored["difference"]), (0, 0.0))
+        self.assertEqual(after["validity_mode"], self.MODE)
+        self.assertEqual(after["primary"]["strictly_correct"][MODEL]["difference_by_task"]["NEW-04"], -1.0)
+        self.assertEqual(after["primary"]["fully_correct"][MODEL]["difference_by_task"]["NEW-04"], 0.0)
+        self.assertNotIn("difficulty_as_scored", before)
+        self.assertNotIn("scope_violations", before["difficulty"])
+
+
 class PowerSimulationTests(unittest.TestCase):
     """power_sim.py runs the real decision rules (difficulty.analyse_outcome), not a simplified copy."""
 
@@ -992,6 +1483,16 @@ class PowerSimulationTests(unittest.TestCase):
         self.assertAlmostEqual(oc(4, 4, 0.9), 0.6561, places=4)  # "≥ 0.9 of 4" is 4/4: a 0.9 task stops only 66%
         self.assertAlmostEqual(oc(8, 7, 0.9), 0.8131, places=4)
         self.assertAlmostEqual(oc(8, 7, 0.5), 0.0352, places=4)
+
+    def test_stop_rule_with_task_heterogeneity(self):
+        # Review 2026-11-26, finding 15: 8 runs are 2 tasks x 4, not 8 independent runs.
+        clustered, two_point = self.ps.stop_probability_clustered, self.ps.stop_probability_two_point
+        self.assertAlmostEqual(two_point(2, 4, 7, 0.6), 0.36, places=6)   # both tasks solvable
+        self.assertAlmostEqual(clustered(8, 1, 7, 0.6, kappa=2.0), self.ps.stop_probability(8, 7, 0.6), places=9)
+        self.assertAlmostEqual(clustered(2, 4, 7, 0.6, kappa=1e7), self.ps.stop_probability(8, 7, 0.6), places=4)
+        self.assertGreater(clustered(2, 4, 7, 0.6, kappa=2.0), self.ps.stop_probability(8, 7, 0.6) + 0.05)
+        self.assertLess(clustered(2, 4, 7, 0.9, kappa=2.0), self.ps.stop_probability(8, 7, 0.9) - 0.02)
+        self.assertAlmostEqual(sum(self.ps._betabinom_pmf(4, 1.2, 0.8)), 1.0, places=12)
 
     def test_simulation_uses_the_real_guards_and_controls_false_positives(self):
         res = self.ps.run_design(self.ps.Scenario("t", (1.5, 1.5), (1.5, 1.5), 0.0, 0.0, 0.0), tasks=6, reps=2,

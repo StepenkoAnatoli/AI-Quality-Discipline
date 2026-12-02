@@ -15,6 +15,11 @@ umask 077
 AQD_HARNESS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 AQD_PHASE_ROOT="$(cd "$AQD_HARNESS/.." && pwd)"
 AQD_CHECKOUT="$(cd "$AQD_PHASE_ROOT/../.." && pwd)"
+# Where task sources and their allowlist are read: setup-host.sh (manifest.py build/materialize) and score-all.sh
+# (score_run.py --phase-root) only. Unset = AQD_PHASE_ROOT, the Phase 3.2 behaviour. Phase 3.3 (harness item H5):
+# the operator-only task root that live/task_pack.py deliver-task writes (allowlist.json, tasks/<ID>/project/ with
+# the drawn prompt as TASK.md). The sandbox self-test and config/ stay on AQD_PHASE_ROOT.
+AQD_TASK_ROOT="${AQD_TASK_ROOT:-$AQD_PHASE_ROOT}"
 
 # Operator-only state lives on the persisted /workspaces volume, mode 0700.
 AQD_OPERATOR="${AQD_OPERATOR:-/workspaces/.aqd-operator}"

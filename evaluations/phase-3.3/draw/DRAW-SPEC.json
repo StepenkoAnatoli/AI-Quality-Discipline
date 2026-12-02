@@ -1,0 +1,9 @@
+{
+ "kind": "aqd-phase-3.3-draw-spec",
+ "schema_version": 1,
+ "note": "Committed before the draw is run (DESIGN.md §4, §9). The draw is run once, with exactly these values, by: python3 draw/sealed_draw.py draw --tiers draw/tiers-2026-11-30.json --label LABEL --calibration easy=2,medium=2,hard=2 --out draw/draw-2026-11-30.json",
+ "label": "aqd-phase-3.3-sealed-draw-v1",
+ "tiers_file": "tiers-2026-11-30.json",
+ "calibration": "easy=2,medium=2,hard=2",
+ "owner_decision": "2026-11-30, 'Adopt all (Recommended)': decision 1, keep 2 hard calibration tasks x 4 control runs (REVIEW-2026-11-26.md section 4, option a)"
+}

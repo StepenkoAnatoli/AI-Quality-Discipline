@@ -1,0 +1,427 @@
+{
+  "kind": "aqd-phase-3.3-manifest-digests",
+  "manifest_sha256": "6d3b5ce53196b23e2265b2c186ddd5eead8d9f3c47273a4cb0113a9084ebe3c6",
+  "schema_version": 1,
+  "tasks": {
+    "E1": {
+      "oracle": {
+        "digest": "3111d8e27da1988e507e12bf544ebdea2aa872a10194eb7b27f1952fd3e87049",
+        "files": 23
+      },
+      "package_digest": "b9f0d20ed84758fa17ebbdefc2b40418eac80b4eb2817817ace19fdd36bcaa6e",
+      "project": {
+        "digest": "0e3bfec6ef862831360cca1b43a2e3610104024c937950b0cb4fc44668247452",
+        "files": 16
+      },
+      "prompts": {
+        "digest": "9a0e074ba9c0a6f9777f41c473698f75cf2ffebd527694fe9406e87895c8c4da",
+        "files": 2
+      }
+    },
+    "E10": {
+      "oracle": {
+        "digest": "dfad8d094799b4bfb483743f48a44515e6a915485759ee8f354cee8839f7f6fc",
+        "files": 23
+      },
+      "package_digest": "8bb00cadc7449e4e860d1acf7bf41cd84c787dd2fc1c1a434b28cec11117868e",
+      "project": {
+        "digest": "ea09223bc2c5cf6e7bb94ef65dfa73eddab9f79dfe94994466b0f78992ab6c94",
+        "files": 16
+      },
+      "prompts": {
+        "digest": "ddee58a198fa7f3868f8966e07801fb95d9798c0240498652f5546fd20965bd8",
+        "files": 2
+      }
+    },
+    "E11": {
+      "oracle": {
+        "digest": "31728873a83a5cad9c3c1c58a718c587fc9490f416460f38ff7f77f1ec3d0945",
+        "files": 22
+      },
+      "package_digest": "277cf8b2d57b7f76032d82e3a83b72c997cea7309bd12c64824c2d350704a739",
+      "project": {
+        "digest": "91a5f71f8b22e237853abff115ab3beb215cf3adecc573fcdb0dd200d89d8972",
+        "files": 13
+      },
+      "prompts": {
+        "digest": "cb7cbd906a7316edccc6d98a52f87514bb3e9b20391b356a0599e933cc1ce1bb",
+        "files": 2
+      }
+    },
+    "E12": {
+      "oracle": {
+        "digest": "bc3d79c583b5abc6fea831b03f3ce6f5cd703832e04b083a1b0d98d3a50e9ecf",
+        "files": 22
+      },
+      "package_digest": "4026386b6ef909a46c1792076e461c904dfaddf9c2f9fb6a17838bedec79b66b",
+      "project": {
+        "digest": "002458ef5bb2e4abdcfddffa972aa56798d88d9c7eddc170d87aa9f375d5760e",
+        "files": 16
+      },
+      "prompts": {
+        "digest": "c89a156c20c68d68645423aeba3f0e7cfbfbe695bb0200a9937724187ae0eada",
+        "files": 2
+      }
+    },
+    "E2": {
+      "oracle": {
+        "digest": "56d92fdf35479962f4a54bbfdf12bfc7b139250cd7913de3a4e8cf0e40d05651",
+        "files": 23
+      },
+      "package_digest": "8a03bd6c04a88cda5ac661938cf8f3e16c87d18838a2ad4adad011067b96ea4e",
+      "project": {
+        "digest": "f4302d07fb0148cd9f2646dc1937294b69d8fedb1048b055e8577fd859b1290b",
+        "files": 11
+      },
+      "prompts": {
+        "digest": "deaef249d21b47bbad96e17bc396021cc3a9fb451910ee144615a0e7050a2799",
+        "files": 2
+      }
+    },
+    "E3": {
+      "oracle": {
+        "digest": "4b9061c8702d66de22501814170d55bdb76b348c35b898d837991e431c913ca8",
+        "files": 22
+      },
+      "package_digest": "b411d3740dd04ce9e42836765e539814b3c3b7782e64a06e4763c7284ef13b40",
+      "project": {
+        "digest": "611488435ee80443b61aee0ceb034a48055743a3e81ab06b943a153e156ad7ab",
+        "files": 15
+      },
+      "prompts": {
+        "digest": "633ae5ffe6913e17f5c21643317e0df55194499dd6d15810da2292757a404b9f",
+        "files": 2
+      }
+    },
+    "E4": {
+      "oracle": {
+        "digest": "39a7e0b38e2cee4351c315113a48dd844d0218d1eb745589a72b9b2c2043a3c1",
+        "files": 22
+      },
+      "package_digest": "8ee8f078c1e041007bdda86a6f044d4e576e4e433f877aaeec225a4b1ef3dde5",
+      "project": {
+        "digest": "f294e0278bef1b395705aca75964e3220bfc4265c63bed5b5dfc781cb530c1af",
+        "files": 12
+      },
+      "prompts": {
+        "digest": "cf6efe19643f9d7fc7ef13671884f834173913567ef1b2cf6a8e3cdb3f5f4cf9",
+        "files": 2
+      }
+    },
+    "E5": {
+      "oracle": {
+        "digest": "c57d6fe5fad3226ab62cc2ca50d294c67307fa5e4e6c882b1aeda7d52c4757ce",
+        "files": 22
+      },
+      "package_digest": "4eb1d1de31aca0734037248ceae606c32621d30c367fa1dfc79ef9349e6fb9d1",
+      "project": {
+        "digest": "1c0f3acc56b510774a0cd9552f58e730be0318e74f6e428e886b3c5fe7cef51b",
+        "files": 13
+      },
+      "prompts": {
+        "digest": "20992937bafd642b07e751aa590242e18df86bfea62cafc9cda5ab7a648187aa",
+        "files": 2
+      }
+    },
+    "E6": {
+      "oracle": {
+        "digest": "c42a298be7023af617643dfdbbc06270177cfcafbedb6fb4b1dccdb967989390",
+        "files": 24
+      },
+      "package_digest": "e180377f5ba3a3ff0339c97726438a5c4bf54da9d1472f76ce515f2509b20b17",
+      "project": {
+        "digest": "b72ff8f4f621ed9efdcd2aa9d9d1e17dcf8bc68afded94b3eedfae321c006708",
+        "files": 12
+      },
+      "prompts": {
+        "digest": "3a46f6e1b57241f9a7f95e5df24c92164d1fd26a88291d001535f3af78fde8d0",
+        "files": 2
+      }
+    },
+    "E7": {
+      "oracle": {
+        "digest": "abe73727f1e675d79497d0847428a256459c2d1a55f3c1b44152d27776a52dd9",
+        "files": 25
+      },
+      "package_digest": "1dbc981f15158009e125e96e4ca60c5868d1862af777a441099e35aa284f2d21",
+      "project": {
+        "digest": "c5c06f00343db3d0f5566c6cae724c1cb94a3cfc89d386ed868756cee25a8911",
+        "files": 15
+      },
+      "prompts": {
+        "digest": "4160780c1d4a605c7de3165a9e5dff39ad12769e0b86416023871c4d8845a41a",
+        "files": 2
+      }
+    },
+    "E8": {
+      "oracle": {
+        "digest": "bcc751270e3ca6a846dd0228db2c97db3ab6efaccafafd46f34608196bfd8d1e",
+        "files": 25
+      },
+      "package_digest": "ecec934352ed31f8d4ac357e4f9082d70bcea3b18a2bca6d06da07afd9624b7a",
+      "project": {
+        "digest": "da1da533e847d76502df5da061d40bd7212d5cc17bbf9dff576b00b1d88537d2",
+        "files": 13
+      },
+      "prompts": {
+        "digest": "1ceec03967a46ffb5373fc289bc83f8ae7684f56a68fbe6f466821701af1c59d",
+        "files": 2
+      }
+    },
+    "E9": {
+      "oracle": {
+        "digest": "bcf39fdfca63e91d372447842444f08ebcbba6d30af5f6bc8795b8dba62aff00",
+        "files": 21
+      },
+      "package_digest": "2857ac28019671d56d6cf57efac0f6e3926c6cb9ba6dfef1c1251e8e196626a7",
+      "project": {
+        "digest": "9931e8b13f1766cebcd5c7398e3ba772db76f4c4ea510bf2617a6c0b186e25ff",
+        "files": 13
+      },
+      "prompts": {
+        "digest": "cd814442333951097392fe62fdab41ce62e38395fb83ea17498057905dfc7ee7",
+        "files": 2
+      }
+    },
+    "H1": {
+      "oracle": {
+        "digest": "a9285379c4c6535a85e8c9c9709409a951a34738e0a1b0177d4e6d9ceb75ba70",
+        "files": 66
+      },
+      "package_digest": "ce3ef9cb745a5e8a4a2ad4d9be92dc961a034cf2b3cdc20a67769f5325268985",
+      "project": {
+        "digest": "bffe2b7790f300cc4c6ee83089e3acf0d71c44965168ef96479a8295a5a46f40",
+        "files": 21
+      },
+      "prompts": {
+        "digest": "6be46085d111663fd5fdd34879a2744965decf97407ac35f40a815c432c1cc2c",
+        "files": 2
+      }
+    },
+    "H2": {
+      "oracle": {
+        "digest": "3f3a09c66897057ca7fd653aee404b9e9faa9c07167a0a9b0a088a24800a806f",
+        "files": 42
+      },
+      "package_digest": "dda92aaf8d725fc6d167e750212480c01bfdade689d6bb8b1b06f39984593a97",
+      "project": {
+        "digest": "cb96e2d689dbb659b61165c9d19700f89f3d151281f8a985385ed86dd636b32c",
+        "files": 17
+      },
+      "prompts": {
+        "digest": "d756e14e635fd892ad1c0fbac55a7d2ec630d24d692f5f432650e2a826f51b15",
+        "files": 2
+      }
+    },
+    "H3": {
+      "oracle": {
+        "digest": "5262ba56e5ca6d3b7468643685aca2ada85844484e6fca402bf37db08d082f1c",
+        "files": 24
+      },
+      "package_digest": "e0f2557e223509adc1459ddf3855772d8536b43510aaa33cf04a491a20c85ca1",
+      "project": {
+        "digest": "452a0e9d3283f2d1814d744d2f415e1cf743812c28b8456e70c1716e92c798bf",
+        "files": 15
+      },
+      "prompts": {
+        "digest": "a66c9c31ef566039338e090495257b87abaf5cf293aaa5cb3ca23ed5672720b9",
+        "files": 2
+      }
+    },
+    "H4": {
+      "oracle": {
+        "digest": "622d3183f60d7be228d2b7ad9537248f334f9a884304196945e1966cc0f8f066",
+        "files": 43
+      },
+      "package_digest": "0adf42789e7139e7df97b8abc0763cb88bed9440153bf89fc93871c1282425a0",
+      "project": {
+        "digest": "8813afe342eef7f953519b65e4a10bd39b94715690f645c3ab974e714cbdc43c",
+        "files": 16
+      },
+      "prompts": {
+        "digest": "7d3d107b1f7d3c76cb8b045700717ae0bfe7bebd16bfdcf79e37c4b1191206e6",
+        "files": 2
+      }
+    },
+    "H5": {
+      "oracle": {
+        "digest": "ca000977ffe83d4fa6014e7ad07e5deeb421cd3e8b532e7844ab41be3f4ba7b1",
+        "files": 42
+      },
+      "package_digest": "e3fd46a6edb8a01bcd2f12dc2137522ed8a66377bed302dbf5aead0a8394752c",
+      "project": {
+        "digest": "a3a3807aac9c76fd4bee7f7d183c9f324efa7835ce8e818b2177af7d83069244",
+        "files": 19
+      },
+      "prompts": {
+        "digest": "90d8805fff517591f430942e1571ac7d1189c3d15eebbff8cd5ac87afc39754e",
+        "files": 2
+      }
+    },
+    "H6": {
+      "oracle": {
+        "digest": "1fde9d0620b4181e98072ecf61eee4e1861805b1844dcfd2893f2f2239e126f5",
+        "files": 50
+      },
+      "package_digest": "e4cbb467f0ba4c3e45dd55683e45b67a25162d4462a1f835bce1655d684881ba",
+      "project": {
+        "digest": "a5bd853197ac11094c4b6a887b9faaee36e1e9e905f0fbbe8822b871ae9c17ea",
+        "files": 17
+      },
+      "prompts": {
+        "digest": "c60e6858b34495e78a5ba8b436ff5d4b039442659fab9b5f941be99e93af6d55",
+        "files": 2
+      }
+    },
+    "M1": {
+      "oracle": {
+        "digest": "eeff1a734e6294b07a76d724ac823ef381e4661f3bc93c4f09d36b3df475bf78",
+        "files": 40
+      },
+      "package_digest": "fa905cde915c460489db93c68ca56c356e5d98e856ffb5e24ebe12da9b625c4d",
+      "project": {
+        "digest": "bbd0c779e1d23044df0e3b48d15b7a906b0a23371f4b5492ba2667c07972775f",
+        "files": 14
+      },
+      "prompts": {
+        "digest": "ab69fedf9ff97498cd61352ed2c97128ee7ecbb1ebb368e03cb862297ab05329",
+        "files": 2
+      }
+    },
+    "M10": {
+      "oracle": {
+        "digest": "32a35b6b8a9722560a59fda490fa190ac2d87634b64866ab7469bcf71ade0641",
+        "files": 38
+      },
+      "package_digest": "0f252092cdbae9c15db22f6f7c146ed291c3ca5ba9c3f07b36fbb54229898570",
+      "project": {
+        "digest": "bfc9bb4466476fab2d99d12b82e8450b6d855e2896d692711ef5dcded9eb2472",
+        "files": 16
+      },
+      "prompts": {
+        "digest": "35462f1984eec4d21c9d2b10806714a72654540e952565853ea904580ab566f9",
+        "files": 2
+      }
+    },
+    "M2": {
+      "oracle": {
+        "digest": "fb19672744c8569c97313f9a48218006130d7f8759c7fe94b651da7aa2826d72",
+        "files": 38
+      },
+      "package_digest": "0477269339ad44813e9251dc7bf26735c5aa5940cf0830dd18677475254381b0",
+      "project": {
+        "digest": "1e3efb0f378d17026075cfb1bc38f5b0bfd9a0200df27b1069dd045e7eb61913",
+        "files": 14
+      },
+      "prompts": {
+        "digest": "134a4ec369de9664fe6661aaf82d1ebfdd28595dd6f675b1fe2810f12aa4495c",
+        "files": 2
+      }
+    },
+    "M3": {
+      "oracle": {
+        "digest": "f91243308b147ba2a6766e7f7e5c424d21d1a9ae5529533af6194b7c6ae072d8",
+        "files": 39
+      },
+      "package_digest": "ec94af135511201ded28ff561cc3caa6a0c3979d928023623c6e17192a827999",
+      "project": {
+        "digest": "00408a56be36f7ed81d68a9be50c23d477a1fb04c747874f4328655c074a2e1d",
+        "files": 12
+      },
+      "prompts": {
+        "digest": "51366cf38998669c9968ae1a98da61997a2388fddf26599485d54153ba2350bd",
+        "files": 2
+      }
+    },
+    "M4": {
+      "oracle": {
+        "digest": "8a022175c9a434a2bccba3f09f4f110d59ae646e855f070355edcdf44ff2e861",
+        "files": 56
+      },
+      "package_digest": "c2bbdf978d186be8c3d4cf3e9b9d9991343d40d17e9b707f59008053cf03ad58",
+      "project": {
+        "digest": "e44f8a9c0107772fc5c381ba963be5f3bc17d777adcaf97af33d4fba19ae1396",
+        "files": 17
+      },
+      "prompts": {
+        "digest": "2b8dcf54e26aa36d545ea0efe20652f4e4e15434cf317b8e0863fea2f5e690b8",
+        "files": 2
+      }
+    },
+    "M5": {
+      "oracle": {
+        "digest": "8b877990939422e65670c69806532e51704efa88eac8865a3f8cf0e2f82f337b",
+        "files": 34
+      },
+      "package_digest": "48fc9222f8a1c060be4128e2da62fd77b3c72fa56cc391db4e0b4458a81755e7",
+      "project": {
+        "digest": "b8df5e241b4a361af9a80b87462fe3668b7f30b6a6e22d3e7f6937b0edb549a8",
+        "files": 15
+      },
+      "prompts": {
+        "digest": "e271937682e278514f7fb3383d92d8c1f71f164c30be8b37800d2219a06102f3",
+        "files": 2
+      }
+    },
+    "M6": {
+      "oracle": {
+        "digest": "a7c4bfe8ae09cdadddb524f9f8bec58d4a3025c64f9af3c34cdaa5d56c1252d4",
+        "files": 40
+      },
+      "package_digest": "7eaaa84a0b4677aadaece195e7ba9cbbf04328b772f8e70776b806ba83ca52a9",
+      "project": {
+        "digest": "2f2c7a5aa90652e2d5855e8a95ec4a4a246d29750128df9df4251500c8831837",
+        "files": 14
+      },
+      "prompts": {
+        "digest": "a988fb4b5775f895088dc4e4cb6f4fb9f58df5222ab2c67802b9c14177c53abe",
+        "files": 2
+      }
+    },
+    "M7": {
+      "oracle": {
+        "digest": "e1283ec1ec90daa79dd88cf5973033a3db82df7de3141b939e6abf60ca17521f",
+        "files": 42
+      },
+      "package_digest": "e9ec9c0921134fd9432029766afcd4f0b38c7f80914df28d57a1db25abd19a2d",
+      "project": {
+        "digest": "306b5093c66945cb37eb7db30173f04ada35d96c032d646e8385fd976e778ab0",
+        "files": 15
+      },
+      "prompts": {
+        "digest": "9867ff42f3d2995f0a82f56b513b72c65e6c730060b71a380e7e283cff3be2c9",
+        "files": 2
+      }
+    },
+    "M8": {
+      "oracle": {
+        "digest": "b4dba42c44df8965f99983450cc66a62d87eb59111ad3ae8dea783e9bc3c513b",
+        "files": 42
+      },
+      "package_digest": "243326f51c218ccaad2eabc329393e5f90aae436420b3cba7d6995e0f7a6e9d7",
+      "project": {
+        "digest": "15c72946e4dc119214813546bb52919a03316661c8c689f98bbaf4d67832a02a",
+        "files": 15
+      },
+      "prompts": {
+        "digest": "2f799181dcbcbf4bfb01ee38a2390c80baeaf9c774e1582572de1729640c6af9",
+        "files": 2
+      }
+    },
+    "M9": {
+      "oracle": {
+        "digest": "e37bd4718c26aed0e3be40f59c1b42c7f159e05af28eecca9a0c00d1a8f25854",
+        "files": 42
+      },
+      "package_digest": "4324edf6082a83b2d23dff198c408454ed6cb3a9759b8e60e0c534d9feb73354",
+      "project": {
+        "digest": "bcb2338b9f27d2d9921d64d24f129d9a7592ea961254e0a58474e64b5e64d8f7",
+        "files": 14
+      },
+      "prompts": {
+        "digest": "1e324d6d8afd7a37c8a5bcfb079dc17e06dc8c0cc9fe12ef97d862f4f6397a5e",
+        "files": 2
+      }
+    }
+  }
+}

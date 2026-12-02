@@ -1,0 +1,37 @@
+{
+ "kind": "aqd-difficulty-plan",
+ "schema_version": 1,
+ "status": "draft",
+ "note": "Phase 3.3 analysis plan (DESIGN.md \u00a76-\u00a79). Draft until sealed spot check 2 is done (G3-GAP-CHECK.md \u00a77); it is then set to 'frozen' in one commit with the rest of the \u00a79 freeze record, before any Stage 1 run. The ratings file is private until the runs that use it are complete; it is pinned here by SHA-256 and is published at ratings-phase3.3.json with the results. The sets and variants come from the sealed draw.",
+ "rubric": {
+  "path": "difficulty-rubric.json",
+  "sha256": "2d1f960dc364086a9958e7b3e1245415de5c8b749840c97768e8a285da1d2412"
+ },
+ "ratings": [
+  {
+   "path": "ratings-phase3.3.json",
+   "sha256": "e8c9af8c5abbb3c9040dc6f500c9a05d67f96225b5354879b6c40f6cc8a6f44b"
+  }
+ ],
+ "sealed_draw": {
+  "path": "draw/draw-2026-11-30.json",
+  "sha256": "78071b4a817cd8518780bfeff9f4cbfee41703d10c3a506c22cd1dea2da6f43b"
+ },
+ "primary_outcome": "fully_correct",
+ "secondary_outcomes": [
+  "hidden_pass_fraction"
+ ],
+ "confidence": 0.95,
+ "mid": 0.2,
+ "harm": 0.1,
+ "min_discriminating_share": 0.45,
+ "inference_sets": [
+  "confirmatory"
+ ],
+ "tier_order": [
+  "easy",
+  "medium",
+  "hard"
+ ],
+ "purpose": "estimation"
+}

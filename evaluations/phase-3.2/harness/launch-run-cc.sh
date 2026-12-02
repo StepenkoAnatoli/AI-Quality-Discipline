@@ -105,9 +105,9 @@ finish() {
     fi
     rm -rf "$SECRET_DIR"
     if [[ ! -f "$CAP/run-status.json" ]]; then
-        "$PY" "$AQD_HARNESS/run_status.py" --interface claude-code --capture "$CAP" --group "$GROUP" \
-            --started "$STARTED" --ended "$(date +%s)" --api-exit "$API_EXIT" --driver-exit "$DRIVER_EXIT" \
-            --step "$STEP" >/dev/null
+        "$PY" "$AQD_HARNESS/run_status.py" --interface claude-code --manifest "$MANIFEST" --capture "$CAP" \
+            --group "$GROUP" --started "$STARTED" --ended "$(date +%s)" --api-exit "$API_EXIT" \
+            --driver-exit "$DRIVER_EXIT" --step "$STEP" >/dev/null
     fi
     sudo rm -rf --one-file-system "$RUN_ROOT"
     sudo find /tmp /var/tmp /dev/shm -xdev -user "$AGENT_USER" -delete 2>/dev/null
@@ -265,8 +265,8 @@ set -e
 
 STEP="done"
 set +e
-"$PY" "$AQD_HARNESS/run_status.py" --interface claude-code --capture "$CAP" --group "$GROUP" --started "$STARTED" \
-    --ended "$ENDED" --api-exit "$API_EXIT" --driver-exit "$DRIVER_EXIT" --step "$STEP"
+"$PY" "$AQD_HARNESS/run_status.py" --interface claude-code --manifest "$MANIFEST" --capture "$CAP" --group "$GROUP" \
+    --started "$STARTED" --ended "$ENDED" --api-exit "$API_EXIT" --driver-exit "$DRIVER_EXIT" --step "$STEP"
 RESULT=$?
 SANDBOX_FAILURES="$("$PY" -c 'import json, sys; print(int(json.load(open(sys.argv[1])).get("sandbox_failures") or 0))' \
     "$CAP/export-checks.json" 2>/dev/null || echo 0)"

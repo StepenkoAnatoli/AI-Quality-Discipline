@@ -131,6 +131,8 @@ Public briefs only. The defect classes each oracle targets, the hidden checks an
 | H5 | hard | Online schema change: dual-write and backfill while readers and writers run | data layer + migration |
 | H6 | hard | Cross-process token-bucket rate limiter in SQLite with fairness under contention | limiter + callers |
 
+**Remaining build (ratified 2026-11-26):** the 18 tasks still to build follow `D2-REBRIEF.md`: its re-scoped medium briefs, new briefs E7, E8, M7–M10 and H7, factor budget, overshoot rule and blind rater labels.
+
 Construction rules for every task:
 
 - Python standard library. The public project is a small realistic repository with callers, docs and existing tests, not a single file with a numbered contract.
@@ -141,7 +143,9 @@ Construction rules for every task:
 
 ## 5. Conditions and controls
 
-Reused unchanged from Phase 3.2 (SPECIFICATION.md §2, §4, §6; `.github/workflows/phase3-ab-run.yml` on main): per-condition OS users, fresh HOME per run, skill only in treatment via API attachment with activation verified from the export, byte-identical prompts and workspaces, the same pinned model, variant, OpenCode version, tools and permissions, network limited to the provider API, a 45-minute limit, a sealed random order per block, hidden tests decoded only after both runs, Docker-sandboxed fail-closed scoring, at most one pre-registered infrastructure rerun per slot, and no rerun for wrong code.
+**Amended 2026-11-30 (owner: "open code is over and we no longer use it"):** Phase 3.3 runs on the native Claude Code CLI, not OpenCode. The skill is offered to the treatment through `--plugin-dir` and invocation is recorded (`STAGE0-PLAN.md` F1, D1 (a) availability), instead of the Phase 3.2 API attachment. The CLI version and binary SHA-256 are pinned in the workflow and recorded in the freeze (§9 item 3).
+
+Reused unchanged from Phase 3.2 (SPECIFICATION.md §2, §4, §6; `.github/workflows/phase3-ab-run.yml` on main), except for the agent runtime: per-condition OS users, fresh HOME per run, byte-identical prompts and workspaces, the same pinned model, variant, agent CLI version, tools and permissions, network limited to the provider API, a 45-minute limit, a sealed random order per block, hidden tests decoded only after both runs, Docker-sandboxed fail-closed scoring, at most one pre-registered infrastructure rerun per slot, and no rerun for wrong code.
 
 Required harness changes. These are not implemented here, because they change the semantics of run validity, which must stay fixed for the historical Phase 3.2 records. Each needs its own version and tests:
 
@@ -149,6 +153,23 @@ Required harness changes. These are not implemented here, because they change th
 2. **Unexpected new files** (recorded today in `workspace_findings.unexpected` but never reported) become a secondary outcome.
 3. **Control-only calibration runs.** Stage 1 (§6) needs 4 control-only hard-task runs. `schedule.validate` accepts only blocks of one control and one treatment run, so these runs need a separate, sealed calibration schedule kind, with its own tests. Until that exists, Stage 1 cannot be scheduled as specified.
 4. **Results retention.** The Phase 3.2 encrypted artifacts have 1-day retention, so the evidence behind AB-RESULTS.md expires within a day of each run. In 3.3 the operator archives each encrypted bundle and records its SHA-256 next to the results, and a machine-readable per-run results file (scores, costs, validity, no code or transcripts) is committed with the report.
+
+**Amended 2026-12-01 (item 3 built, harness item H3, branch `harness/h3-calibration-schedule`; `STAGE1-RECORD.md` §9, amendment A3):** `schedule.py stage1` makes the sealed Stage 1 schedule kind from the sealed draw: the 24 paired runs of §6, counterbalanced as `--counterbalance` does, and 4 calibration blocks of one control run on the hard calibration tasks, with `kind` and `tier` on every run and `replaces_block` on a replacement block. `schedule.validate`, and so the native preflight, accepts calibration blocks only in that kind and only as one control run, and only a schedule made from the committed sealed draw (pinned label, SHA-256 and calibration set; A3.6). Phase 3.2 schedules are byte-identical. The seed is recorded as before; how the freeze derives it is decided separately.
+
+**Amended 2026-11-30 (item 1 built, harness item H2, branch `harness/h2-scope-outcome`; `STAGE1-RECORD.md` §8, amendment A2):**
+- **The validity mode.** `run_status.py` records native Claude Code runs under the validity mode `aqd-phase-3.3-scope-outcome-v1`, written in run-status.json as `validity_mode`. A run whose only invalid reason would be the scope violation is valid, with `scope_violation: true` and the reason kept in `outcome_reasons`. With any other reason it stays invalid.
+- **Phase 3.2 is unchanged.** OpenCode (Phase 3.2) records keep the old rule, and their run-status.json is byte-identical.
+- **Scoring.** `score-all.sh` scores such a run like any valid run; `score_run.py` already scores the pristine project plus the mutable files only. Neither changed.
+- **The analysis.** `analyze.py` reports `strictly_correct` next to `fully_correct`.
+- **What the difficulty analysis keeps.** It still counts a valid scope-violating slot as a failure of its arm (intention to treat). The attribution, `agent_failures`, `decision_if_scope_violations_were_nonvalid` and `itt_dependent` above keep their meaning, and its per-tier `fully_correct` is therefore `strictly_correct`. The new `difficulty_as_scored` reports the scored `fully_correct` per tier and discovery level. It is labelled descriptive and is never an inference.
+- **Whatever the evaluation.** A scope-violating run counts as a failure of its arm whatever its evaluation or tamper review, as before H2, when such a run was never evaluated (review of 8d6a2ab, finding 1). This holds in the difficulty analysis and, since amendment A2.7, in the Stage 1 resolver too, which gives it cause `scope_violation`. Only a run with a clean evaluation is scored, and it is never `strictly_correct`.
+- **Symlinks.** A scope violation whose post-run findings list a symlink or special entry stays invalid and is not scored, because `score_run.py` would follow a symlinked directory (finding 4). Hardening the scorer is a follow-up that needs a new scorer version and manifest.
+- **Incomplete post-run report.** A scope violation is made valid only when verify-post.json is `manifest.verify`'s complete post-run report for the run's own task, with no symlink and no special entry. That means its exact top-level keys, schema version, kind and `phase` "post"; the run record's task; a well-formed `files` map; `integrity_ok` false; and every findings key a list of paths, with an immutable finding. Anything missing, malformed or foreign keeps the run invalid (`STAGE1-RECORD.md` §8, A2.8 and A2.9).
+- **Consistency and provenance.**
+  - **Consistency:** the report's `files` and `findings` must agree as `manifest.verify` derives them (`STAGE1-RECORD.md` §8, A2.10).
+  - **Provenance:** `run_status.py` re-runs `manifest.verify` on the run's captured tree, `CAP/project-final`, against the task manifest the run record names (its task and `workspace_sha256`). verify-post.json must equal the re-run byte for byte, so the report is proven to describe this run's captured tree (A2.11).
+  - **Trust boundary:** the captured tree itself is harness-written evidence. The launcher copies it out of the agent's project after the session, outside the agent's sandbox, and it is sealed in the encrypted bundle. Replacing it takes operator-level tampering, the same boundary as for the rest of the capture, including the scored code.
+- **The stop rule (decided 2026-12-01).** The owner decided "stop rule: strictly_correct". A hard control run counts as a success only if it is fully correct and has no scope violation, as the calibration feedback counts it (`STAGE1-RECORD.md` §8, A2.12).
 
 Already handled in analysis (this change):
 
@@ -188,7 +209,11 @@ Stop rules after Stage 1, written before it runs:
   | ≥ 0.9 of 4 = 4/4 (the `1912c0b` rule as the runs actually were) | 0.81 | 0.66 | 0.41 | 0.24 | 0.13 | 0.06 |
   | ≥ 0.9 of 8 = 8/8 | 0.66 | 0.43 | 0.17 | 0.06 | 0.02 | 0.00 |
 
+  **These rows assume 8 independent runs.** Stage 1 has 2 hard tasks × 4 control runs, which are clustered by task. Under task heterogeneity the rule stops a hard-on-average portfolio (p = 0.6) about twice as often (0.22 at κ = 2), and the reviewer's limiting case gives 0.36 (`power_sim.py stop-rule`; `REVIEW-2026-11-26.md` §4, finding 15). The clustered table is the one to cite.
+
   The `1912c0b` text said "≥ 0.9 (8 control runs on hard tasks)", but Stage 1 had 2 × 2 = 4 hard control runs. With 4 runs, "≥ 0.9" only fires at 4/4, so a task that is really 90% solvable went on to Stage 2 34% of the time. A false stop costs a rebuild of tasks. A false continue spends Stage 2 (cap $140) on tasks that will hit the ceiling. "≥ 7 of 8" goes on with a 90%-solvable task 19% of the time and stops a 60%-solvable one 11% of the time.
+
+  **Note (owner decision, 2026-12-01: "stop rule: strictly_correct"):** a "control success" in this rule means `strictly_correct`: fully correct **and** no scope violation. A fully correct run that changed a file the prompt forbids is not a success (`STAGE1-RECORD.md` §8, A2.12).
 - Any oracle rejects an agent solution that an independent reviewer judges correct: fix the oracle in a new version, re-score separately (both scores kept, as for NEW-04), and re-validate that task family. The reviewer sees the code under its `blind_id`, never its arm.
 - Any invalid-run rate above 10% from infrastructure: fix the harness before Stage 2.
 
@@ -324,12 +349,14 @@ Before the first Stage 2 run, and recorded in one commit:
 
 1. Rubric, ratings (two raters, `prospective`), task projects, prompts and the plan with `status: "frozen"` and `inference_sets: ["confirmatory"]`. The plan pins the rubric and every rating file by SHA-256, and `difficulty.py` refuses any mismatch.
 2. Private: hidden tests, inventories, references, alternative designs, mutants and the oracle source map, with their hashes recorded in the private key.
-3. Skill SHA-256, model ID and variant, OpenCode version, sandbox image digest.
+3. Skill SHA-256, model ID and variant, the Claude Code CLI version and its SHA-256, sandbox image digest.
 4. Thresholds (§7, including `min_discriminating_share`), the plan's `purpose` (and, for "confirmation", its recorded power), stop rules (§6), the seeded schedule created with `--counterbalance`, and the S/D variant draw (§4).
 
 An evaluator defect found later is fixed in a new oracle version. Both scores are kept and the re-score is reported separately (the NEW-04 precedent). Re-scoring both arms is required, and the decision is made blind to the arm.
 
 ## 10. Budget estimate (not approved)
+
+*Amended 2026-11-30: Phase 3.3 runs on the owner's Claude subscription with usage credits off (`STAGE0-PLAN.md` F4; `G3-GAP-CHECK.md` §6), so these dollar figures from Phase 3.2's API billing are historical. The binding limit is plan usage; a run that hits it is an infrastructure failure (`STAGE0-SOLO.md` D4).*
 
 Observed: $0.25–$0.68 per run on the medium-rated Phase 3.2 tasks, with treatment 13–36% more expensive than control. Assumed per control run: easy $0.30, medium $0.60, hard $1.50 (multi-module, longer sessions; uncertain by 2× either way). Treatment ×1.4.
 
@@ -353,7 +380,7 @@ No paid invocation without written approval of model, run count and cap. GitHub 
 - **Ceiling or floor:** made explicit by the discriminating-task rule and the ceiling-dominated share rule. Both apply to each side of an interaction.
 - **Oracle over-strictness:** an alternative correct design must pass before freezing (R09).
 - **Benchmark overfitting of the skill:** a revised skill (§12) is evaluated only on tasks it was not developed on.
-- **Prompt leakage:** prompts are public by design (R11). Hidden checks, references and the oracle source map are private.
+- **Prompt leakage:** prompts are public by design (R11). *Amended 2026-11-30 (owner): the Phase 3.3 prompts and projects stay private until the runs that use them are complete, then are published with the results (`G3-GAP-CHECK.md` §6).* Hidden checks, references and the oracle source map are private.
 - **Scorer drift and post-unblinding edits:** oracle changes only by a new version with a separate re-score (§9).
 
 ## 12. Follow-up: skill revision and checker tool (only after Stage 2)

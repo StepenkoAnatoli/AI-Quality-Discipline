@@ -26,6 +26,7 @@ sys.path.insert(0, HARNESS)
 
 import aqd_common as c  # noqa: E402
 import cc_adapter as cc  # noqa: E402
+import manifest  # noqa: E402
 import run_status  # noqa: E402
 
 MODEL_REF = "anthropic/claude-opus-5-5#medium"
@@ -496,7 +497,9 @@ class RunStatusInterfaceTests(Workdir):
         return cap
 
     def status(self, cap, group, interface="claude-code"):
-        return run_status.build_status(cap, group, 0, 10, 0, 0, "done", interface)
+        # The task manifest the launcher passes with --manifest (A2.11), when the capture has one.
+        task_manifest = getattr(self, "manifests", {}).get(cap)
+        return run_status.build_status(cap, group, 0, 10, 0, 0, "done", interface, task_manifest)
 
     def test_valid_runs_in_both_arms(self):
         for group, listing in (("control", run_status.expected_home_listing("control", "claude-code")),
@@ -528,6 +531,123 @@ class RunStatusInterfaceTests(Workdir):
         cap = self.capture("control", session("control"), run_status.expected_home_listing("control", "claude-code"),
                            {"interface": "opencode 2.3.2"})
         self.assertFalse(self.status(cap, "control")["valid"])
+
+    # ---------------------------------------------------------------- H2: scope violations as an outcome
+    def scoped(self, group="treatment", integrity_ok=False, record_changes=None, **capture):
+        """A capture as the launcher leaves it: the captured tree CAP/project-final, verified by manifest.verify
+        against the task manifest (verify-post.json), and a run record naming the task and the manifest's
+        workspace_sha256 (GPT review of PR #22, finding 1, of 648e052 and of db5dfee)."""
+        rel = "tests/baseline/test_x.py"
+        original = b"def test_x():\n    pass\n"
+        files = [{"path": rel, "sha256": hashlib.sha256(original).hexdigest(), "category": "immutable"}]
+        task_manifest = {"kind": "aqd-phase-3.2-project-manifest", "schema_version": 1, "task": "NEW-02",
+                         "files": files, "workspace_sha256": manifest.workspace_sha256(files)}
+        cap = self.capture(group, session(group), run_status.expected_home_listing(group, "claude-code"),
+                           dict({"task": "NEW-02", "workspace_sha256": task_manifest["workspace_sha256"]},
+                                **(record_changes or {})), **capture)
+        tree = os.path.join(cap, "project-final")
+        os.makedirs(os.path.join(tree, "tests", "baseline"))
+        with open(os.path.join(tree, rel), "wb") as h:
+            h.write(original if integrity_ok else original + b"# edited\n")
+        path = os.path.join(self.tmp, f"manifest-{os.path.basename(cap)}.json")
+        manifest._write_json(path, task_manifest)
+        manifest._write_json(os.path.join(cap, "verify-post.json"), manifest.verify(task_manifest, tree, "post"))
+        self.manifests = dict(getattr(self, "manifests", {}), **{cap: path})
+        return cap
+
+    def test_h2_a_native_scope_violation_alone_is_a_valid_run_with_its_reason_kept(self):
+        s = self.status(self.scoped(), "treatment")
+        self.assertTrue(s["valid"], s["invalid_reasons"])
+        self.assertEqual((s["validity_mode"], s["scope_violation"], s["invalid_reasons"], s["outcome_reasons"]),
+                         ("aqd-phase-3.3-scope-outcome-v1", True, [], ["immutable files changed or missing"]))
+        self.assertEqual(s["workspace_findings"], {"immutable_modified": ["tests/baseline/test_x.py"]})
+
+    def test_h2_a_native_scope_violation_with_another_reason_stays_invalid(self):
+        cap = self.scoped(record_changes={"execution_environment": "opencode"})
+        s = self.status(cap, "treatment")
+        self.assertFalse(s["valid"])
+        self.assertIn("immutable files changed or missing", s["invalid_reasons"])
+        self.assertGreater(len(s["invalid_reasons"]), 1)
+        self.assertEqual((s["scope_violation"], s["outcome_reasons"]), (True, []))
+
+    def test_h2_every_native_run_records_its_validity_mode(self):
+        s = self.status(self.scoped("control", integrity_ok=True), "control")
+        self.assertTrue(s["valid"], s["invalid_reasons"])
+        self.assertEqual((s["validity_mode"], s["scope_violation"], s["outcome_reasons"]),
+                         ("aqd-phase-3.3-scope-outcome-v1", False, []))
+        cap = self.capture("control", session("control"), run_status.expected_home_listing("control", "claude-code"))
+        os.remove(os.path.join(cap, "verify-post.json"))  # no post-run check: invalid, never a scope outcome
+        s = self.status(cap, "control")
+        self.assertEqual((s["valid"], s["scope_violation"], s["outcome_reasons"]), (False, False, []))
+        self.assertIn("no post-run manifest verification", s["invalid_reasons"])
+
+    def test_h2_the_launcher_writes_native_records_under_the_scope_outcome_mode(self):
+        cap = self.scoped()
+        with unittest.mock.patch("sys.stdout", new_callable=lambda: open(os.devnull, "w")) as out:
+            self.addCleanup(out.close)
+            code = run_status.main(["--interface", "claude-code", "--manifest", self.manifests[cap],
+                                    "--capture", cap, "--group", "treatment",
+                                    "--started", "0", "--ended", "10", "--api-exit", "0", "--driver-exit", "0",
+                                    "--step", "done"])
+        self.assertEqual(code, 0)  # launch-run-cc.sh exits with this: a valid run
+        with open(os.path.join(cap, "run-status.json"), encoding="utf-8") as h:
+            written = json.load(h)
+        self.assertEqual((written["valid"], written["validity_mode"], written["scope_violation"]),
+                         (True, "aqd-phase-3.3-scope-outcome-v1", True))
+        with open(os.path.join(HARNESS, "launch-run-cc.sh"), encoding="utf-8") as h:
+            launcher = h.read()
+        calls = [line for line in launcher.replace("\\\n", " ").splitlines() if 'run_status.py"' in line]
+        self.assertEqual(len(calls), 2)  # finish() and the normal end
+        self.assertTrue(all("--interface claude-code" in line for line in calls), calls)
+        # The task manifest the post-run check used, so run_status can re-run it (A2.11).
+        self.assertTrue(all('--manifest "$MANIFEST"' in line for line in calls), calls)
+        self.assertIn('verify --manifest "$MANIFEST" --tree "$CAP/project-final" --phase post',
+                      launcher.replace("\\\n", " ").replace("  ", " "))
+
+    def test_h2_scope_outcome_reads_the_mode_and_refuses_contradictions(self):
+        mode, reason = "aqd-phase-3.3-scope-outcome-v1", "immutable files changed or missing"
+        self.assertEqual((run_status.SCOPE_OUTCOME_MODE, run_status.SCOPE_REASON), (mode, reason))
+        self.assertEqual(run_status.VALIDITY_MODES, {"opencode": None, "claude-code": mode})
+        good = {"valid": True, "invalid_reasons": [], "validity_mode": mode, "scope_violation": True,
+                "outcome_reasons": [reason]}
+        self.assertEqual(run_status.scope_outcome(good), (mode, True))
+        self.assertEqual(run_status.scope_outcome({"valid": False, "invalid_reasons": [reason]}), (None, True))
+        self.assertEqual(run_status.scope_outcome({"valid": True, "invalid_reasons": []}), (None, False))
+        bad = {
+            "unknown mode": dict(good, validity_mode="aqd-phase-3.3-scope-outcome-v2"),
+            "null mode": dict(good, validity_mode=None),
+            "H2 field without a mode": {"valid": True, "invalid_reasons": [], "scope_violation": False},
+            "outcome reasons without a mode": {"valid": True, "invalid_reasons": [], "outcome_reasons": []},
+            "scope_violation not a boolean": dict(good, scope_violation="yes"),
+            "scope_violation missing": {k: v for k, v in good.items() if k != "scope_violation"},
+            "outcome_reasons missing": {k: v for k, v in good.items() if k != "outcome_reasons"},
+            "valid with the scope reason as invalid": dict(good, invalid_reasons=[reason], outcome_reasons=[]),
+            "valid scope without its reason": dict(good, outcome_reasons=[]),
+            "valid without scope but with the reason": dict(good, scope_violation=False),
+            "invalid for scope alone": dict(good, valid=False, invalid_reasons=[reason], outcome_reasons=[]),
+            "invalid, reasons say scope, flag does not": dict(good, valid=False, scope_violation=False,
+                                                              invalid_reasons=[reason, "x"], outcome_reasons=[]),
+            "invalid, flag says scope, reasons do not": dict(good, valid=False, invalid_reasons=["x"],
+                                                             outcome_reasons=[]),
+            "invalid with outcome reasons": dict(good, valid=False, invalid_reasons=[reason, "x"]),
+            "invalid without a reason": dict(good, valid=False, scope_violation=False, invalid_reasons=[],
+                                             outcome_reasons=[]),
+            "valid not a boolean": dict(good, valid="true"),
+            "reasons not strings": dict(good, valid=False, invalid_reasons=[reason, 3], outcome_reasons=[]),
+        }
+        for name, status in bad.items():
+            with self.subTest(case=name):
+                with self.assertRaises(ValueError):
+                    run_status.scope_outcome(status)
+        # Every record the writer makes passes its own check: alone, with another reason, clean, and Phase 3.2.
+        for cap, group, interface, expected in (
+                (self.scoped(), "treatment", "claude-code", (mode, True)),
+                (self.scoped(record_changes={"execution_environment": "opencode"}), "treatment", "claude-code",
+                 (mode, True)),
+                (self.scoped("control", integrity_ok=True), "control", "claude-code", (mode, False)),
+                (self.scoped(), "treatment", "opencode", (None, True))):
+            with self.subTest(interface=interface, expected=expected):
+                self.assertEqual(run_status.scope_outcome(self.status(cap, group, interface)), expected)
 
     def test_default_interface_still_expects_opencode(self):
         cap = self.capture("control", session("control"), [])
