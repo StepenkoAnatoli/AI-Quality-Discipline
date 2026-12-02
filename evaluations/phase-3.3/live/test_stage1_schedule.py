@@ -112,6 +112,10 @@ def outage_log(path, sched, cut, cause="external_outage", lost=None, replaced=()
         return h.read()
 
 
+# A6.9 (B3b): analyze.py's refusal of a log that completes a block its runner would have closed at a run.
+CLOSING_REFUSED = "the log completes it, but the runner closes it|a run has a capture after the run"
+
+
 def blocks_of(sched):
     out = {}
     for r in sorted(sched["runs"], key=lambda r: r["order"]):
@@ -777,11 +781,12 @@ class Stage1EndToEndTests(unittest.TestCase):
                     slot = next(x for x in rec["slots"] if x["resolving_attempt"] == control["run_id"])
                     self.assertEqual((slot["counted"], slot["cause"]),
                                      (False, "block_invalidated:" + expected_cause[name]))
-                    rows, problems, stop = self.assert_analyze_agrees(rec)
+                    stop = rec["summary"]["hard_control_stop_rule"]
                     self.assertEqual((stop["successes"], stop["not_counted"], stop["decided"]), (6, 1, False))
-                    item = next(p for p in problems if p.get("run_id") == control["run_id"])
-                    self.assertEqual((item["status"], item["problem"]), (
-                        "invalid", f"block attempt invalidated: {expected_cause[name]} of {treatment['run_id']}"))
+                    # A6.9 (B3b): the block runner cancels a block at a run that failed on infrastructure, so a
+                    # log that completes the block is refused where the captures are read (analyze.py).
+                    with self.assertRaisesRegex(analyze.AnalysisError, CLOSING_REFUSED):
+                        self.analyze()
         treatment = next(r for r in blocks[done] if r["group"] == "treatment")
         control = next(r for r in blocks[done] if r["group"] == "control")
 
@@ -795,9 +800,8 @@ class Stage1EndToEndTests(unittest.TestCase):
         rec = self.record()
         self.assertEqual(next(x for x in rec["slots"] if x["resolving_attempt"] == control["run_id"])["cause"],
                          "block_invalidated:no_record")
-        rows, problems, stop = self.assert_analyze_agrees(rec)
-        self.assertEqual(next(p for p in problems if p.get("run_id") == control["run_id"])["problem"],
-                         f"block attempt invalidated: no_record of {treatment['run_id']}")
+        with self.assertRaisesRegex(analyze.AnalysisError, CLOSING_REFUSED):  # A6.9 (B3b), as above
+            self.analyze()
         # A scope violation is the agent's outcome, never infrastructure: alone (a valid run under the mode) or with
         # another reason (unattributed there), the block stands in both and its control run counts.
         scope = "immutable files changed or missing"

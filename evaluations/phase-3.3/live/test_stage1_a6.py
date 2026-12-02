@@ -270,20 +270,19 @@ class EligibilityTests(Base):
             analyze.resolve_slots(sched, captures, scores)
         with self.assertRaisesRegex(analyze.AnalysisError, "evidence missing"):  # A6.9 (B3a)
             analyze.resolve_slots(sched, captures, scores, final)
-        with self.assertRaisesRegex(analyze.AnalysisError, "its cited run"):  # A6.7: no record of its error
-            analyze.resolve_slots(sched, captures, scores, final, ev)
-        cap = os.path.join(captures, cited["run_id"])
-        os.makedirs(os.path.join(cap, "driver"))
-        att = schedule.block_attempt(final, b1)
-        with open(os.path.join(cap, "run-status.json"), "w") as h:
-            json.dump(dict({"valid": False, "invalid_reasons": [fx.PROVIDER_REASON]},
-                           **fx.session((att["start_utc"], att["end_utc"]))), h)
+        # A6.9: on a whole store whose block b1 ended at its first run (the runner spends no other run of it).
+        first = self.blocks[b1][0]
+        scores = self.path("sc2")
+        os.makedirs(scores)
+        store = ts.Stage1Store(self.tmp, "st", sched, scores, skip={r["run_id"] for r in self.blocks[b1][1:]})
+        captures = os.path.join(store.root, "captures")
+        claimed = {b1: fx.for_attempt(final, b1, run_id=first["run_id"])}
+        with self.assertRaisesRegex(analyze.AnalysisError, "no capture of its runs shows"):  # a clean capture (B3b)
+            analyze.resolve_slots(sched, captures, scores, final, claimed)
+        honest = {b1: fx.outage_capture(store, first, final, b1)}  # its record, transcript and session times
         with self.assertRaisesRegex(analyze.AnalysisError, "its cited run"):  # A6.9: the claim is not the capture
-            analyze.resolve_slots(sched, captures, scores, final, ev)
-        with open(os.path.join(cap, "driver", "transcript.ndjson"), "w") as h:
-            h.write(fx.OUTAGE_TRANSCRIPT)
-        analyze.resolve_slots(sched, captures, scores, final, {b1: fx.for_attempt(log, b1, run_id=cited["run_id"],
-                                                                                  capture=cap)})
+            analyze.resolve_slots(sched, captures, scores, final, claimed)
+        analyze.resolve_slots(sched, captures, scores, final, honest)
 
     def test_clearing_a_stop_never_makes_a_block_eligible(self):
         b1 = self.order[0]

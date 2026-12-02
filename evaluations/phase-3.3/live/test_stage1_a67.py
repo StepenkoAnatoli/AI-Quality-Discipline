@@ -154,19 +154,20 @@ class F2BindingTests(Base):
                     with self.assertRaisesRegex(s1.ContractError, "its cited run"):
                         resolve()
         # analyze.py: the cited run's own capture (A6.9: its record, its transcript and its session times, as the
-        # record's claim states them).
+        # record's claim states them), on a whole store whose block ended at its first run.
         sched = copy.deepcopy(self.sched)
         schedule.add_block_replacement(sched, self.b1, "outage")
         log = schedule.parse_block_log(ts.outage_log(self.path("final"), sched, self.b1, replaced=(self.b1,)))
         att = schedule.block_attempt(log, self.b1)
-        captures, scores = self.path("caps"), self.path("scores")
-        cap = os.path.join(captures, self.control)
-        os.makedirs(os.path.join(cap, "driver"))
+        first = self.blocks[self.b1][0]
+        scores = self.path("scores")
         os.makedirs(scores)
-        with open(os.path.join(cap, "driver", "transcript.ndjson"), "w") as h:
-            h.write(fx.OUTAGE_TRANSCRIPT)
+        store = ts.Stage1Store(self.tmp, "st", sched, scores, skip={r["run_id"] for r in self.blocks[self.b1][1:]})
+        captures, cap = os.path.join(store.root, "captures"), store.cap(first)
+        fx.ended_on(cap, fx.OUTAGE_TRANSCRIPT)
         status = os.path.join(cap, "run-status.json")
         times = fx.session((att["start_utc"], att["end_utc"]))
+        refused = "its cited run|no capture of its runs shows|does not match the run's capture"
         for body, ok in (({"valid": True, "invalid_reasons": []}, False), (None, False),
                          ({"valid": False, "invalid_reasons": ["api_checks exit 1"]}, False),
                          ({"valid": False, "invalid_reasons": [fx.PROVIDER_REASON]}, True)):
@@ -176,20 +177,21 @@ class F2BindingTests(Base):
                 else:
                     with open(status, "w") as h:
                         json.dump(dict(body, **times), h)
-                honest = {self.b1: fx.for_attempt(log, self.b1, run_id=self.control, capture=cap)}
+                honest = {self.b1: fx.for_attempt(log, self.b1, run_id=first["run_id"], capture=cap)}
                 if ok:
                     analyze.resolve_slots(sched, captures, scores, log, honest)
-                else:  # its honest claim is not eligible, so the log's `replaced` is refused
-                    with self.assertRaisesRegex(analyze.AnalysisError, "its cited run"):
+                else:  # the block runner would not cancel it with external_outage, and its honest claim is not
+                    # eligible, so the log's closing and its `replaced` are refused
+                    with self.assertRaisesRegex(analyze.AnalysisError, refused):
                         analyze.resolve_slots(sched, captures, scores, log, honest)
-                    # and a claim that the run ended on the provider error is not its capture
-                    with self.assertRaisesRegex(analyze.AnalysisError, "does not match the run's capture"):
+                    # and a claim that the run ended on the provider error is not its capture either
+                    with self.assertRaisesRegex(analyze.AnalysisError, refused):
                         analyze.resolve_slots(sched, captures, scores, log,
-                                              {self.b1: fx.for_attempt(log, self.b1, run_id=self.control)})
-                github = {self.b1: fx.github_evidence(self.b1, run_id=self.control, error_at=att["start_utc"],
+                                              {self.b1: fx.for_attempt(log, self.b1, run_id=first["run_id"])})
+                github = {self.b1: fx.github_evidence(self.b1, run_id=first["run_id"], error_at=att["start_utc"],
                                                       window=(att["start_utc"], att["end_utc"]),
                                                       cited=honest[self.b1]["cited_run"])}
-                with self.assertRaisesRegex(analyze.AnalysisError, "GitHub-caused failure|its cited run"):
+                with self.assertRaisesRegex(analyze.AnalysisError, "GitHub-caused failure|" + refused):
                     analyze.resolve_slots(sched, captures, scores, log, github)
 
     def test_d_a_started_block_names_its_run(self):
@@ -248,8 +250,10 @@ class F2TranscriptTests(td.PerBlockStoreBase):
                 else:
                     with open(path, "w") as h:
                         h.write("".join(json.dumps(e) + "\n" for e in events))
-                # A6.9: the record's claim (the outage transcript's digest and session end) is not the capture.
-                with self.assertRaisesRegex(d.DispatchError, "does not match the run's capture"):
+                # A6.9: the record's claim (the outage transcript's digest and session end) is not the capture,
+                # and the capture does not show the outage the log closes the block with (B3b): refused either way.
+                with self.assertRaisesRegex(d.DispatchError, "does not match the run's capture|no capture of its "
+                                                             "runs shows|so the runner cancels the block"):
                     d.merge(final, self.log_bytes, roots, self.path(f"m-{name}"), self.evidence)
         with open(path, "w") as h:
             h.write(fx.OUTAGE_TRANSCRIPT)

@@ -119,6 +119,11 @@ def skipped(block, cause="external_outage", replaced=False):
         + ([verdict(block, replaced)] if cause == "external_outage" else []) + [("stop_cleared", None, None, note)]
 
 
+def tcac_transcript(group):
+    """The clean transcript the synthetic stores write for a run of `group` (test_stage1_inputs.transcript)."""
+    return ts.base.transcript(group)
+
+
 def sealed_sequence(sched):
     """The sealed block order, written out independently of schedule.stage1_block_sequence (which a test pins to it):
     original blocks in schedule order, then replacement blocks in their originals' order."""
@@ -828,6 +833,13 @@ class AnalyzeAgreesTests(Base):
         for event, cause in (("cancelled", "usage_limit"), ("cancelled", "operator_cancel"), ("stopped", "stop")):
             for block in (self.paired, self.calib):
                 with self.subTest(event=event, cause=cause, kind=self.blocks[block][0]["kind"]):
+                    # A6.9 (B3b): the block's last run shows the usage limit the log closes it with; the other
+                    # closings (an operator cancel, a STOP cut) may follow runs that continued.
+                    for x in (self.paired, self.calib):  # the shared store's transcripts, reset
+                        a6_fixtures.ended_on(self.store.cap(self.blocks[x][-1]),
+                                             tcac_transcript(self.blocks[x][-1]["group"]))
+                    if cause == "usage_limit":
+                        a6_fixtures.ended_on(self.store.cap(self.blocks[block][-1]), a6_fixtures.USAGE_TRANSCRIPT)
                     log = self.log_for({block: (event, cause)})
                     rec, rows, problems = self.agree(log)
                     ids = {r["run_id"] for r in self.blocks[block]}
@@ -858,6 +870,7 @@ class AnalyzeAgreesTests(Base):
                        block_log=log)
 
     def test_analyze_reads_the_block_log_from_the_flag_or_next_to_the_schedule(self):
+        a6_fixtures.ended_on(self.store.cap(self.blocks[self.paired][-1]), a6_fixtures.USAGE_TRANSCRIPT)  # A6.9 (B3b)
         log_path = self.path("flag-log.jsonl")
         write_log(log_path, self.sched, [(e, b, c, n) for b in self.order
                                          for e, b, c, n in (ran(b) if b != self.paired else

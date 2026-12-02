@@ -118,7 +118,9 @@ block attempt the log shows cancelled or cut by STOP has every run set aside,
 status "invalid", problem "block attempt cancelled: <cause> (block log)", even
 runs that finished and are valid, as the resolver does from the same log. A
 recorded run in a block the log shows not started is refused (exit 3), as the
-resolver refuses it. A6.9 (B4): a Stage 1 schedule without its block log is
+resolver refuses it. A6.9 (B3b): each closed block's closing entry must be the
+block runner's decision recomputed from its runs' captures (the Phase 3.3
+stage1_dispatch.closing_problem; refused otherwise, exit 3). A6.9 (B4): a Stage 1 schedule without its block log is
 refused (exit 3), as stage1_record.py refuses it; other schedules need none.
 Replacement policy (A6, STAGE1-RECORD.md section 12): a Stage 1 schedule with a
 replacement block is read only with the block log and the outage evidence
@@ -432,6 +434,13 @@ def _stage1_log_cancelled(schedule, captures, block_log, outage_evidence=None):
         states = schedule_py.final_block_states(block_log, schedule, outage_evidence)
     except schedule_py.BlockLogError as exc:
         raise AnalysisError(f"block log: {exc}")
+    # A6.9 (B3b): each closed block's closing entry is the block runner's decision recomputed from its runs' captures,
+    # with the runner's own function (stage1_dispatch.closing_problem, Phase 3.3), read only for a Stage 1 schedule.
+    closing = _stage1_closing_check()
+    for block, (state, _) in states.items():
+        problem = closing(block_log, schedule, block, lambda run_id: os.path.join(captures, run_id))
+        if problem:
+            raise AnalysisError(f"block log: {problem}")
     for block in schedule_py.verdict_blocks(block_log):
         # A6.9 (B1, G4): the verdicts above were recomputed by the one eligibility check, from each record's claim
         # about its cited run; here, where the capture is, the claim must equal the run's own record, its
@@ -453,6 +462,19 @@ def _stage1_log_cancelled(schedule, captures, block_log, outage_evidence=None):
         elif state in ("cancelled", "stopped"):
             out[block] = cause
     return out
+
+
+def _stage1_closing_check():
+    """stage1_dispatch.closing_problem, from the Phase 3.3 tools next to this harness (a Stage 1 schedule only). A
+    checkout without them cannot check a Stage 1 log's closings, so the analysis is refused (fail closed)."""
+    live = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "phase-3.3", "live"))
+    if live not in sys.path:
+        sys.path.insert(0, live)
+    try:
+        import stage1_dispatch
+    except ImportError:
+        raise AnalysisError("the Stage 1 block runner's decision cannot be recomputed (phase-3.3/live is missing)")
+    return stage1_dispatch.closing_problem
 
 
 def resolve_slots(schedule, captures, scores_dir, block_log=None, outage_evidence=None):

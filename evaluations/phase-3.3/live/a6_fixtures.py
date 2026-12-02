@@ -36,6 +36,12 @@ OUTAGE_TRANSCRIPT = "".join(json.dumps(e) + "\n" for e in (
     {"type": "system", "subtype": "init"}, {"type": "assistant", "message": {"content": []}},
     {"type": "system", "subtype": "api_retry", "error": "overloaded"},
     {"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "API Error: 529 Overloaded"}))
+# A6.9 (B3b): a transcript whose session ended on a usage limit, so the block runner's decision recomputed from the
+# capture is `cancelled usage_limit`.
+USAGE_TRANSCRIPT = "".join(json.dumps(e) + "\n" for e in (
+    {"type": "system", "subtype": "init"}, {"type": "assistant", "message": {"content": []}},
+    {"type": "result", "subtype": "error_during_execution", "is_error": True,
+     "result": "You've hit your usage limit"}))
 # What run_status.py records when a session ends on a provider error: the cited run's own record (A6.7, finding 2c).
 PROVIDER_REASON = "session ended with a provider/API error (infrastructure failure; see export-checks.json errors)"
 
@@ -185,3 +191,10 @@ def no_incident(log, block, **kw):
     record = for_attempt(log, block, **kw)
     record["incident"] = record["provenance"] = None
     return record
+
+
+def ended_on(capture, transcript):
+    """A6.9 (B3b): write a run's transcript (USAGE_TRANSCRIPT, OUTAGE_TRANSCRIPT), so the block runner's decision
+    recomputed from its capture is the cause the block log closes the block with."""
+    with open(os.path.join(capture, "driver", "transcript.ndjson"), "w") as h:
+        h.write(transcript)

@@ -10,7 +10,8 @@ A per-block Stage 1 store (its sealed schedule a block schedule, H4) is read onl
 --block-log (schedule.check_dispatch_log, the check stage1_dispatch.py merge uses too; STAGE1-RECORD.md A5.11,
 A5.12): its block schedule must be a cut of the final schedule or an earlier version of it, and its own
 sealed/block-log.jsonl a valid log of its own schedule, a byte prefix of the final block log, recording its block as
-started. Every other store is read exactly as before.
+started. A6.9 (B3b): the block's closing entry in the final log must be the block runner's decision recomputed from
+the store's captures (stage1_dispatch.closing_problem). Every other store is read exactly as before.
 
 One --dispatch per dispatch: the results record that results_record.py (schema v3) wrote for it, with --bundle set to
 the ENCRYPTED bundle, and the decrypted operator store it describes. The output is the --attempts input of
@@ -68,6 +69,7 @@ import outage_evidence  # noqa: E402
 import results_record  # noqa: E402
 import run_status  # noqa: E402
 import schedule  # noqa: E402
+import stage1_dispatch  # noqa: E402  (A6.9: the block runner's decision, recomputed from the captures)
 import stage1_record  # noqa: E402
 
 ContractError = stage1_record.ContractError
@@ -175,9 +177,16 @@ def _dispatch_info(results, store, path, final_log=None, final_schedule=None):
         except OSError:
             own = None
         try:
-            schedule.check_dispatch_log(sealed, own, final_log, final_schedule)
+            log = schedule.check_dispatch_log(sealed, own, final_log, final_schedule)
+            # A6.9 (B3b): the block's closing entry in the final log is the block runner's decision recomputed from
+            # this store's captures (stage1_dispatch.closing_problem, the check merge applies too).
+            problem = stage1_dispatch.closing_problem(schedule.parse_block_log(final_log), final_schedule,
+                                                      sealed["block"],
+                                                      lambda run_id: os.path.join(store, "captures", run_id))
         except schedule.BlockLogError as exc:
             raise ContractError(f"{store}: {exc}")
+        if problem:
+            raise ContractError(f"{store}: {problem}")
     return dispatch, {r.get("run_id"): r for r in runs}
 
 

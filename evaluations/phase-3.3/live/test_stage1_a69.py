@@ -322,6 +322,7 @@ class B4AnalyzeNeedsTheLogTests(Base):
         os.makedirs(scores)
         store = ts.Stage1Store(self.tmp, "stage1", self.sched, scores)  # every run recorded valid
         b = next(x for x in self.paired if self.blocks[x][0]["tier"] == "hard")
+        fx.ended_on(store.cap(self.blocks[b][-1]), fx.USAGE_TRANSCRIPT)  # its last run hit the usage limit
         steps = []
         for x in self.order:
             steps += [("started", x, None, None), ("stop", None, "usage_limit", None),
@@ -347,14 +348,15 @@ class OutageStage(Base):
 
     def stage(self, verdict, transcript=fx.OUTAGE_TRANSCRIPT, reasons=(fx.PROVIDER_REASON,), claim=None):
         b = self.order[0]
-        cited = self.control(b)
-        lost = {r["run_id"] for r in self.blocks[b] if r["group"] == "treatment"}
+        cited = self.blocks[b][0]  # the block's first run, where the outage ended it; the runner spends no other
+        lost = {r["run_id"] for r in self.blocks[b][1:]}
         sched = copy.deepcopy(self.sched)
-        if verdict[0] == "replaced":
+        if verdict and verdict[0] == "replaced":
             schedule.add_block_replacement(sched, b, "outage")
-        head = [("started", b, None, None), ("stop", None, "external_outage", None),
-                ("cancelled", b, "external_outage", None), verdict, ("stop_cleared", None, None, "reviewed")]
-        rest = [x for x in self.order[1:]] + ([b + "-R"] if verdict[0] == "replaced" else [])
+        cause = getattr(self, "closing_cause", "external_outage")
+        head = [("started", b, None, None), ("stop", None, cause, None), ("cancelled", b, cause, None)] \
+            + ([verdict] if verdict else []) + [("stop_cleared", None, None, "reviewed")]
+        rest = [x for x in self.order[1:]] + ([b + "-R"] if verdict and verdict[0] == "replaced" else [])
         log = self.log(head + [s for x in rest for s in td.ran(x)], sched)
         scores = self.path(f"scores-{len(os.listdir(self.tmp))}")
         os.makedirs(scores)
@@ -372,7 +374,7 @@ class OutageStage(Base):
         if claim is not None:
             ev["cited_run"].update(claim)
         self.b, self.cited, self.lost = b, cited, lost
-        return sched, log, store, scores, {b: ev}, head
+        return sched, log, store, scores, ({b: ev} if verdict else {}), head
 
     def readers(self, sched, log, store, scores, ev, head):
         """Each reader's answer on one stage: None when it accepts it, else the refusal's text."""
@@ -409,15 +411,24 @@ class B1OneEligibilityTests(OutageStage):
         {"type": "system", "subtype": "api_retry", "error": "overloaded"}))
 
     def test_the_honest_timeout_case_resolves_the_same_way_everywhere(self):
-        verdict = ("not_replaced", self.order[0], "not_eligible", None)
-        answers = self.readers(*self.stage(verdict, self.KILLED, (self.TIMEOUT_REASON,)))
+        # The runner now cancels the block with `timeout` (an interruption): no verdict is due; every reader agrees.
+        self.closing_cause = "timeout"
+        answers = self.readers(*self.stage(None, self.KILLED, (self.TIMEOUT_REASON,)))
         self.assertEqual(answers, {"final_block_states": None, "resolver": None, "analyze": None, "gate": None})
+        # The log the runner wrote before A6.9 (external_outage): its honest claim gives not_eligible wherever the
+        # verdict is computed from the claim, and a reader that sees the capture refuses the closing itself (B3b).
+        self.closing_cause = "external_outage"
+        answers = self.readers(*self.stage(("not_replaced", self.order[0], "not_eligible", None), self.KILLED,
+                                           (self.TIMEOUT_REASON,)))
+        self.assertEqual({k: v for k, v in answers.items() if k != "analyze"},
+                         {"final_block_states": None, "resolver": None, "gate": None})
+        self.assertRegex(answers["analyze"], "no capture of its runs shows")
         # `replaced` is refused by every reader, the gate included: no verdict pleases one and not another.
         answers = self.readers(*self.stage(("replaced", self.order[0], None, "x"), self.KILLED,
                                            (self.TIMEOUT_REASON,)))
         for name, answer in answers.items():
             with self.subTest(reader=name):
-                self.assertRegex(answer or "", "not replacement-eligible")
+                self.assertRegex(answer or "", "not replacement-eligible|no capture of its runs shows")
 
     def test_cli_evidence_citing_a_clean_run_is_never_eligible(self):
         clean = '{"type": "result", "subtype": "success", "is_error": false, "result": "done"}\n'
@@ -430,9 +441,9 @@ class B1OneEligibilityTests(OutageStage):
         false = {"recorded_cause": "provider_error", "session_end": "external_outage"}
         answers = self.readers(*self.stage(("replaced", self.order[0], None, "x"), clean, (), claim=false))
         self.assertIsNone(answers["gate"])  # the gate cannot see the capture: it decides from the claim
-        for name in ("resolver", "analyze"):
+        for name in ("resolver", "analyze"):  # analyze.py also recomputes the closing (B3b) from the clean capture
             with self.subTest(reader=name):
-                self.assertRegex(answers[name] or "", "does not match the run's capture")
+                self.assertRegex(answers[name] or "", "does not match the run's capture|no capture of its runs shows")
 
     def test_analyze_checks_the_cited_runs_transcript(self):
         # G4: analyze.py read the cited run's run-status.json but not its transcript, so a direct analyze.py run
@@ -443,7 +454,8 @@ class B1OneEligibilityTests(OutageStage):
                 sched, log, store, scores, ev, head = self.stage(("replaced", self.order[0], None, "x"), transcript,
                                                                  claim={"session_end": "external_outage",
                                                                         "transcript_sha256": "b2" * 32})
-                with self.assertRaisesRegex(analyze.AnalysisError, "does not match the run's capture"):
+                with self.assertRaisesRegex(analyze.AnalysisError, "does not match the run's capture|no capture of "
+                                                                   "its runs shows"):
                     analyze.resolve_slots(sched, os.path.join(store.root, "captures"), scores, log, ev)
 
 
@@ -690,6 +702,128 @@ class G2MergeTests(td.PerBlockStoreBase):
         with self.assertRaisesRegex(d.DispatchError, "not replacement-eligible: the incident's attestation is "
                                                      "unverified"):
             d.merge(schedule.schedule_bytes(self.sched), self.log_bytes, roots, self.path("m"), ev)
+
+
+class B3bClosingTests(Base):
+    """B3 (b) (breaker r2b): the block log's closing entry is the operator's; a block whose run ended on an outage
+    could be logged `stop operator` + `stopped`, so no verdict was ever due. merge and the analysis (stage1_inputs.py,
+    analyze.py) recompute each closed block's runner decision from its captures, with after_run's own function, and
+    refuse a closing that does not match."""
+
+    def stage(self, closing, transcript, reasons=(fx.PROVIDER_REASON,)):
+        """Block A (the first) ended at its first run with `transcript`; logged with `closing` steps; every other
+        block ran. A whole store with A's later runs never started."""
+        a = self.order[0]
+        steps = closing(a) + [s for x in self.order[1:] for s in td.ran(x)]
+        log = self.log(steps)
+        scores = self.path(f"scores-{len(os.listdir(self.tmp))}")
+        os.makedirs(scores)
+        store = ts.Stage1Store(self.tmp, f"st-{len(os.listdir(self.tmp))}", self.sched, scores,
+                               skip={r["run_id"] for r in self.blocks[a][1:]})
+        att = schedule.block_attempt(log, a)
+        first = self.blocks[a][0]
+        store.native(first, status=dict({"valid": not reasons, "invalid_reasons": list(reasons)},
+                                        **fx.session((att["start_utc"] or "2026-12-01T10:00:00Z",
+                                                      att["end_utc"] or "2026-12-01T10:20:00Z"))))
+        fx.ended_on(store.cap(first), transcript)
+        return a, log, store, scores
+
+    def analyze(self, log, store, scores, ev=None):
+        return analyze.resolve_slots(self.sched, os.path.join(store.root, "captures"), scores, log, ev or {})
+
+    def test_an_outage_relabelled_as_an_operator_stop_is_refused(self):
+        relabelled = lambda a: [("started", a, None, None), ("stop", None, "operator", None),  # noqa: E731
+                                ("stopped", a, "stop", None), ("stop_cleared", None, None, "reviewed")]
+        a, log, store, scores = self.stage(relabelled, fx.OUTAGE_TRANSCRIPT)
+        self.assertIsNone(log["due"])  # no verdict is ever due for it in the log
+        cap = store.cap(self.blocks[a][0])
+        self.assertEqual(d.after_run(1, cap, self.blocks[a][0]["run_id"], self.blocks[a][0]["task"],
+                                     self.blocks[a][0]["group"], False)["block_cause"], "external_outage")
+        with self.assertRaisesRegex(analyze.AnalysisError, "ended on external_outage, so the runner cancels the "
+                                                           "block with external_outage; the log closes it stopped"):
+            self.analyze(log, store, scores)
+        # The closing the runner gives (cancelled external_outage, then its verdict) passes the closing check.
+        honest = lambda a: [("started", a, None, None), ("stop", None, "external_outage", None),  # noqa: E731
+                            ("cancelled", a, "external_outage", None), ("not_replaced", a, "not_eligible", None),
+                            ("stop_cleared", None, None, "reviewed")]
+        a, log, store, scores = self.stage(honest, fx.OUTAGE_TRANSCRIPT)
+        self.analyze(log, store, scores, {a: fx.no_incident(log, a, run_id=self.blocks[a][0]["run_id"],
+                                                            capture=store.cap(self.blocks[a][0]))})
+
+    def test_the_runner_decision_is_a_function_of_the_capture(self):
+        # A STOP file no longer hides how the session ended: an outage or a limit the capture shows decides first.
+        a, log, store, scores = self.stage(lambda a: [("started", a, None, None), ("stop", None, "operator", None),
+                                                      ("stopped", a, "stop", None),
+                                                      ("stop_cleared", None, None, "reviewed")], fx.OUTAGE_TRANSCRIPT)
+        first = self.blocks[a][0]
+        decide = lambda stop: d.after_run(1, store.cap(first), first["run_id"], first["task"],  # noqa: E731
+                                          first["group"], stop)
+        self.assertEqual((decide(True)["block_cause"], decide(False)["block_cause"]),
+                         ("external_outage", "external_outage"))
+        fx.ended_on(store.cap(first), fx.USAGE_TRANSCRIPT)
+        self.assertEqual(decide(True)["block_cause"], "usage_limit")
+        # The Bash sandbox that could not start (the launcher's exit 22) reads the same from the capture.
+        with open(os.path.join(store.cap(first), "export-checks.json"), "w") as h:
+            json.dump({"group": first["group"], "sandbox_failures": 1, "tool_counts": {}}, h)
+        self.assertEqual(d.run_decision(store.cap(first), first["run_id"], first["task"], first["group"])
+                         ["block_cause"], "sandbox_failure")
+        self.assertEqual(d.after_run(22, store.cap(first), first["run_id"], first["task"], first["group"], False)
+                         ["block_cause"], "sandbox_failure")
+
+    def test_the_closing_rules(self):
+        a = self.order[0]
+        runs = self.blocks[a]
+        cut = {"started": [("started", a, None, None)]}
+        closings = {
+            "completed": cut["started"] + [("completed", a, None, None)],
+            "stopped": cut["started"] + [("stop", None, "operator", None), ("stopped", a, "stop", None)],
+            "operator_cancel": cut["started"] + [("stop", None, "operator_cancel", None),
+                                                 ("cancelled", a, "operator_cancel", None)],
+            "usage_limit": cut["started"] + [("stop", None, "usage_limit", None),
+                                             ("cancelled", a, "usage_limit", None)],
+        }
+        logs = {k: self.log(v) for k, v in closings.items()}
+        root = self.path("caps")
+        for r in runs:
+            os.makedirs(os.path.join(root, r["run_id"]))
+        scores = self.path("scores-x")
+        os.makedirs(scores)
+        store = ts.Stage1Store(self.tmp, "rules", self.sched, scores)  # every run recorded clean
+
+        def problem(name, capture=lambda rid: store.cap(next(r for r in runs if r["run_id"] == rid))):
+            return d.closing_problem(logs[name], self.sched, a, capture)
+        # Every run continued: completed, or an interruption after the runs; never a cause no capture shows.
+        for name in ("completed", "stopped", "operator_cancel"):
+            with self.subTest(runs="continued", closing=name):
+                self.assertIsNone(problem(name))
+        self.assertRegex(problem("usage_limit"), "which no capture of its runs shows")
+        # The last run ended on a usage limit: only `cancelled usage_limit`.
+        fx.ended_on(store.cap(runs[-1]), fx.USAGE_TRANSCRIPT)
+        self.assertIsNone(problem("usage_limit"))
+        for name in ("completed", "stopped", "operator_cancel"):
+            with self.subTest(runs="usage limit", closing=name):
+                self.assertRegex(problem(name), "ended on usage_limit")
+        # A run with no capture closes the block (an interruption): never completed.
+        missing = lambda rid: self.path("none-" + rid)  # noqa: E731
+        self.assertRegex(problem("completed", missing), "the log completes it")
+        self.assertIsNone(problem("operator_cancel", missing))
+        if len(runs) == 2:  # a run captured after the run at which the runner closed the block
+            fx.ended_on(store.cap(runs[0]), fx.USAGE_TRANSCRIPT)
+            self.assertRegex(problem("usage_limit"), "a run has a capture after")
+
+
+class B3bMergeTests(td.PerBlockStoreBase):
+    """B3 (b) at merge and stage1_inputs.py: the closing is recomputed from the per-block store's captures."""
+
+    def test_merge_and_the_inputs_recompute_the_closing(self):
+        cited = self.blocks[self.paired][0]
+        fx.ended_on(self.stores[self.paired].cap(cited), fx.USAGE_TRANSCRIPT)  # the run ended on a usage limit
+        roots = [s.root for s in self.stores.values()]
+        message = "ended on usage_limit, so the runner cancels the block with usage_limit"
+        with self.assertRaisesRegex(d.DispatchError, message):
+            d.merge(schedule.schedule_bytes(self.sched), self.log_bytes, roots, self.path("m"), self.evidence)
+        with self.assertRaisesRegex(s1.ContractError, message):
+            self.attempts()
 
 
 if __name__ == "__main__":

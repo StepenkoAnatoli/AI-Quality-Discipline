@@ -478,53 +478,122 @@ def after_run(exit_code, capture, run_id, task, group, stop_file_present):
         STOP is cleared only after a recorded cool-down), an outage-type error (external_outage: replaceable only if
         its outage evidence verifies; A6.9: only when the run's own record shows the provider error too, else
         unknown_error), a session killed while still retrying (timeout, A6.9), a non-empty placeholder or exit 22
-        (sandbox_failure, decision 7), a missing, unreadable or malformed run record (missing_record), and any run the resolver classes as run-level
-        infrastructure or any session the CLI ended on an error it did not recognise (unknown_error);
+        (sandbox_failure, decision 7), a missing, unreadable or malformed run record (missing_record), and any run
+        the resolver classes as run-level infrastructure or any session the CLI ended on an error it did not
+        recognise (unknown_error);
       * stopped: exit 21 (isolation failure), exit 20 (auth or billing blocked), exit 2 (the launcher refused), any
-        other exit, or a STOP file the harness wrote."""
+        other exit, or a STOP file the harness wrote (A6.9: unless the session itself ended on a usage limit, a rate
+        limit or an outage, which decides, so the decision on those is a function of the capture alone).
+    The exit-0/1 decision is run_decision, which merge and the analysis recompute from the captures (A6.9, B3b)."""
     if exit_code in (0, 1):
-        # The launcher writes run-status.json on every exit path, so a missing, unreadable or malformed one is an
-        # interruption (A6: missing_record): the block is cancelled under the STOP it raises, never replaceable.
-        broken = _stop_cancel("missing_record")
-        try:
-            record = results_record.record_run(capture, run_id, task, group)
-        except (OSError, ValueError, TypeError, AttributeError):  # a record results_record.py cannot read
-            return broken
-        placeholders = record.get("placeholders_not_empty")
-        if placeholders != [] and (placeholders is not None or record.get("recorded") is True):
-            # Decision 7 first, recorded or not: a written placeholder, or a malformed list, is a sandbox failure.
-            return _stop_cancel("sandbox_failure")
-        # A missing, unreadable or non-object run-status.json reads as {} here; `valid` must be a real boolean, which
-        # record_run does not check (it reads `valid is True`).
-        status = results_record._load(os.path.join(capture, "run-status.json")) or {}
-        if not isinstance(status.get("valid"), bool):
-            return broken
-        if stop_file_present:
-            return {"action": "stop", "block_event": "stopped", "block_cause": "stop", "stop_cause": "launcher_error"}
-        transcript = os.path.join(capture, "driver", "transcript.ndjson")
-        cause = classify_session(transcript)
-        run_class, run_cause = stage1_record.run_cause({"run_id": run_id, "task": task, "group": group}, record, None,
-                                                       None)
-        if cause == "external_outage" and (run_class, run_cause) != ("infrastructure", "provider_error"):
-            # A6.9 (B1): an outage only when the run's own record agrees with its transcript: the provider error
-            # run_status.py records when a session ends on one. Otherwise the runner, the resolver and the
-            # eligibility check could disagree about the same run; it is an interruption, never replaced.
-            cause = "unknown_error"
-        if cause is not None:
-            return _stop_cancel(cause)  # A6: a resource constraint or an outage stops the stage too
-        # Anything the resolver will class as run-level infrastructure (stage1_record.run_cause, the resolver's own
-        # function, on the same results entry: provider_error, launcher_stopped, run_invalid, arm_mismatch,
-        # no_record), and any session the CLI ended on an error it did not recognise as a limit, cancels the block
-        # now: that block attempt is infrastructure-invalid whatever its other run does, so the other run is never
-        # spent (GPT review round 2 of a0b9564, finding 3). The run keeps its own cause in the record
-        # (outcome_before_block_rule). A6: an unknown or unverified error is an interruption, unknown_error.
-        if run_class == "infrastructure" or terminal_cli_error(transcript):
-            return _stop_cancel("unknown_error")
-        return {"action": "continue", "block_event": None, "block_cause": None, "stop_cause": None}
+        return run_decision(capture, run_id, task, group, stop_file_present)
     if exit_code == 22:
         return _stop_cancel("sandbox_failure")
     stop_cause = {21: "isolation_failure", 20: "auth_blocked", 2: "launcher_refused"}.get(exit_code, "launcher_error")
     return {"action": "stop", "block_event": "stopped", "block_cause": "stop", "stop_cause": stop_cause}
+
+
+def run_decision(capture, run_id, task, group, stop_file_present=False):
+    """after_run's decision for a launcher exit of 0 or 1, from the run's capture (and whether a STOP file exists)."""
+    # The launcher writes run-status.json on every exit path, so a missing, unreadable or malformed one is an
+    # interruption (A6: missing_record): the block is cancelled under the STOP it raises, never replaceable.
+    broken = _stop_cancel("missing_record")
+    try:
+        record = results_record.record_run(capture, run_id, task, group)
+    except (OSError, ValueError, TypeError, AttributeError):  # a record results_record.py cannot read
+        return broken
+    placeholders = record.get("placeholders_not_empty")
+    if placeholders != [] and (placeholders is not None or record.get("recorded") is True):
+        # Decision 7 first, recorded or not: a written placeholder, or a malformed list, is a sandbox failure.
+        return _stop_cancel("sandbox_failure")
+    checks = results_record._load(os.path.join(capture, "export-checks.json"))
+    if isinstance(checks, dict) and checks.get("sandbox_failures") not in (None, 0):
+        # A6.9: the Bash sandbox could not start: the launcher exits 22 (never 0 or 1) on exactly this, so the
+        # decision recomputed from the capture is the one after_run gave on that exit.
+        return _stop_cancel("sandbox_failure")
+    # A missing, unreadable or non-object run-status.json reads as {} here; `valid` must be a real boolean, which
+    # record_run does not check (it reads `valid is True`).
+    status = results_record._load(os.path.join(capture, "run-status.json")) or {}
+    if not isinstance(status.get("valid"), bool):
+        return broken
+    transcript = os.path.join(capture, "driver", "transcript.ndjson")
+    cause = classify_session(transcript)
+    run_class, run_cause = stage1_record.run_cause({"run_id": run_id, "task": task, "group": group}, record, None,
+                                                   None)
+    if cause == "external_outage" and (run_class, run_cause) != ("infrastructure", "provider_error"):
+        # A6.9 (B1): an outage only when the run's own record agrees with its transcript: the provider error
+        # run_status.py records when a session ends on one. Otherwise the runner, the resolver and the
+        # eligibility check could disagree about the same run; it is an interruption, never replaced.
+        cause = "unknown_error"
+    if cause in PROVEN_CAUSES:
+        return _stop_cancel(cause)  # A6: a resource constraint or an outage stops the stage too
+    if stop_file_present:
+        return {"action": "stop", "block_event": "stopped", "block_cause": "stop", "stop_cause": "launcher_error"}
+    if cause is not None:
+        return _stop_cancel(cause)
+    # Anything the resolver will class as run-level infrastructure (stage1_record.run_cause, the resolver's own
+    # function, on the same results entry: provider_error, launcher_stopped, run_invalid, arm_mismatch,
+    # no_record), and any session the CLI ended on an error it did not recognise as a limit, cancels the block
+    # now: that block attempt is infrastructure-invalid whatever its other run does, so the other run is never
+    # spent (GPT review round 2 of a0b9564, finding 3). The run keeps its own cause in the record
+    # (outcome_before_block_rule). A6: an unknown or unverified error is an interruption, unknown_error.
+    if run_class == "infrastructure" or terminal_cli_error(transcript):
+        return _stop_cancel("unknown_error")
+    return {"action": "continue", "block_event": None, "block_cause": None, "stop_cause": None}
+
+
+# A6.9 (B3b): the causes a run's capture proves by itself, which decide a block's closing entry exactly: how the
+# session ended (an outage-type error with the provider error in its record, a usage limit, a rate limit).
+PROVEN_CAUSES = (schedule.OUTAGE_CAUSE,) + schedule.RESOURCE_CAUSES
+
+
+def capture_decision(capture, run):
+    """The block runner's decision for one run, recomputed from its capture alone (A6.9, B3b): None when the run has
+    no capture (it never started); "launcher" when its run-status.json shows the launcher stopped before its end (an
+    exit other than 0, 1 or 22, which after_run turns into a STOP cut); otherwise run_decision without a STOP file."""
+    if not os.path.isdir(capture):
+        return None
+    status = results_record._load(os.path.join(capture, "run-status.json"))
+    reasons = status.get("invalid_reasons") if isinstance(status, dict) else None
+    if isinstance(reasons, list) and any(isinstance(x, str) and stage1_record.LAUNCHER_MARK in x for x in reasons):
+        return "launcher"
+    return run_decision(capture, run["run_id"], run["task"], run["group"], False)
+
+
+def closing_problem(log, sched, block, capture_dir):
+    """A6.9 (B3b, the independent review of 6932857): why block `block`'s closing entry in the log is not what its
+    runs' captures give, or None. `capture_dir(run_id)` is the run's capture directory. The runner runs the block's
+    runs in order and closes the block at the first decision that is not "continue" (no later run has a capture):
+      * a session the capture shows ended on an outage-type error, a usage limit or a rate limit (PROVEN_CAUSES):
+        the block is `cancelled` with exactly that cause, never `stopped` or `completed` (so no verdict or cool-down
+        is escaped by relabelling), and no other closing takes such a cause;
+      * every run captured and continuing: `completed`, or an interruption logged after the runs (`cancelled` with
+        an interruption cause, or `stopped` under a STOP);
+      * otherwise (an interruption the capture cannot name, a launcher stop, a sandbox failure): `cancelled` with an
+        interruption cause or sandbox_failure, or `stopped`, never `completed`."""
+    state, cause = log["state"].get(block, (None, None))
+    if state not in ("completed", "cancelled", "stopped"):
+        return None
+    runs = sorted((r for r in sched["runs"] if r["block"] == block), key=lambda r: r["order"])
+    decisions = [capture_decision(capture_dir(r["run_id"]), r) for r in runs]
+    first = next((i for i, dec in enumerate(decisions)
+                  if not (isinstance(dec, dict) and dec["action"] == "continue")), None)
+    if first is not None and any(dec is not None for dec in decisions[first + 1:]):
+        return (f"block {block}: a run has a capture after the run at which the runner closes the block "
+                f"({runs[first]['run_id']})")
+    dec = decisions[first] if first is not None else None
+    proven = dec["block_cause"] if isinstance(dec, dict) and dec["block_cause"] in PROVEN_CAUSES else None
+    logged = f"{state} {cause}" if cause else state
+    if proven is not None:
+        if (state, cause) != ("cancelled", proven):
+            return (f"block {block}: the capture of {runs[first]['run_id']} shows the session ended on {proven}, so "
+                    f"the runner cancels the block with {proven}; the log closes it {logged}")
+    elif state == "cancelled" and cause in PROVEN_CAUSES:
+        return f"block {block}: the log cancels it with {cause}, which no capture of its runs shows"
+    elif state == "completed" and first is not None:
+        return (f"block {block}: the log completes it, but the runner closes it at {runs[first]['run_id']} "
+                f"({dec if isinstance(dec, str) else 'no capture' if dec is None else dec['block_cause']})")
+    return None
 
 
 # ------------------------------------------------------------------ the analysis store
@@ -559,7 +628,8 @@ def merge(final_bytes, log_bytes, stores, out, outage_evidence=None):
     own block log is missing, malformed, not a prefix of the final log or silent on its block (check_store_log), two
     stores of one block, a capture outside its store's block, a block the log shows dispatched without a store, a store of a
     block the log never started, or an output directory that exists. A6.7: with a replacement in the log, the outage
-    evidence must verify against the log. A6.9 (B1, G4): every replacement verdict is recomputed with the one
+    evidence must verify against the log. A6.9 (B3b): each block's closing entry is the block runner's decision
+    recomputed from its runs' captures (closing_problem). A6.9 (B1, G4): every replacement verdict is recomputed with the one
     eligibility check (schedule.check_replacement_verdicts), and each outage-closed block's evidence claim about its
     cited run must equal that run's capture here (outage_evidence.claim_problem: its record, its transcript, their
     digests, its session times)."""
@@ -593,6 +663,12 @@ def merge(final_bytes, log_bytes, stores, out, outage_evidence=None):
     missing = [b for b in dispatched if b not in seen]
     if missing:
         raise DispatchError(f"blocks dispatched without a store: {missing[:3]}")
+    for block, (store, _) in sorted(seen.items()):
+        # A6.9 (B3b): each block's closing entry is the runner's decision recomputed from its runs' captures.
+        problem = closing_problem(log, sched, block, lambda run_id, store=store: os.path.join(store, "captures",
+                                                                                               run_id))
+        if problem:
+            raise DispatchError(f"block log: {problem}")
     try:
         schedule.check_replacement_verdicts(log, outage_evidence, sched)
     except schedule.BlockLogError as exc:
