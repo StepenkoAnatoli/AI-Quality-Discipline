@@ -1118,13 +1118,21 @@ def check_replacement_verdicts(log, evidence, schedule=None):
     decision "Automatic"): in the log's order (the blocks' closing order), a block closed by an external outage is
     `replaced` when it is replacement-eligible (eligibility_problem) and the stage has fewer than MAX_REPLACEMENTS,
     `not_replaced cap_reached` when it is eligible and the cap is reached, and `not_replaced not_eligible` otherwise.
-    Absent evidence only ever gives not_replaced. A6: a replaced block's evidence verifies."""
+    A6: a replaced block's evidence verifies. A6.9 (B3a, the independent review of 6932857): every block closed by
+    an external outage has its evidence record, and a missing one refuses the log ("evidence missing"); only a record
+    that fails verification gives not_eligible. Otherwise leaving an eligible block's record out would turn its
+    verdict into not_eligible and move the cap to a later block: the operator would choose. "No matching incident" is
+    a record whose incident is null."""
     evidence = evidence if isinstance(evidence, dict) else {}
     replaced = 0
     for entry in log["entries"]:
         if entry["event"] not in ("replaced", "not_replaced"):
             continue
         block = entry["block"]
+        if block not in evidence:
+            raise BlockLogError(f"block {block} was closed by an external outage, but its outage evidence record is "
+                                "missing (evidence missing): its verdict is computed from the record, never from its "
+                                "absence")
         problem = eligibility_problem(log, evidence, block, schedule)
         if problem is None:
             expected = ("replaced", None) if replaced < MAX_REPLACEMENTS else ("not_replaced", "cap_reached")

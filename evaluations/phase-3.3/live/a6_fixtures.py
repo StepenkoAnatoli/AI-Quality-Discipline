@@ -134,3 +134,11 @@ def outage_capture(store, run, log, block):
     with open(os.path.join(store.cap(run), "driver", "transcript.ndjson"), "w") as h:
         h.write(OUTAGE_TRANSCRIPT)
     return for_attempt(log, block, run_id=run["run_id"], capture=store.cap(run))
+
+
+def no_incident(log, block, **kw):
+    """A6.9 (B3a): the record of a block closed by an external outage when no status-page incident matches (its
+    incident null): not eligible, and present, so the block's verdict is computed (a missing record is refused)."""
+    record = for_attempt(log, block, **kw)
+    record["incident"] = None
+    return record

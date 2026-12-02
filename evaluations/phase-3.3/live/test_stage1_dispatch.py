@@ -307,8 +307,8 @@ class BlockLogTests(Base):
         evidence = {self.paired: a6_fixtures.for_attempt(log, self.paired,
                                                          run_id=self.blocks[self.paired][0]["run_id"]),
                     self.calib: a6_fixtures.for_attempt(log, self.calib)}
-        with self.assertRaisesRegex(d.DispatchError, "not replacement-eligible"):
-            d.block_events(log, self.sched)  # A6: no replacement without its verified evidence
+        with self.assertRaisesRegex(d.DispatchError, "evidence missing"):
+            d.block_events(log, self.sched)  # A6: no replacement without its verified evidence (A6.9: refused)
         events = d.block_events(log, self.sched, evidence)
         self.assertEqual(events[self.paired], {"state": "cancelled", "cause": "external_outage"})
         self.assertEqual(events[self.calib], {"state": "not_started", "cause": "external_outage"})
@@ -502,7 +502,12 @@ class BlockLogTests(Base):
         self.assertEqual(run("block-events", "--log", log, "--schedule", sched_path, "--out", out).returncode, 1)
         self.assertEqual(run("log", "--log", log, "--event", "not_replaced", "--block", self.order[-1], "--cause",
                              "not_eligible").returncode, 0)
-        proc = run("block-events", "--log", log, "--schedule", sched_path, "--out", out)
+        # A6.9 (B3a): never without the block's outage evidence record (here no incident matched it).
+        self.assertEqual(run("block-events", "--log", log, "--schedule", sched_path, "--out", out).returncode, 1)
+        ev = self.path("ev.json")
+        with open(ev, "w") as h:
+            json.dump({self.order[-1]: a6_fixtures.no_incident(schedule.load_block_log(log), self.order[-1])}, h)
+        proc = run("block-events", "--log", log, "--schedule", sched_path, "--out", out, "--outage-evidence", ev)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         with open(out, encoding="utf-8") as h:
             self.assertEqual(len(json.load(h)), 16)
@@ -665,7 +670,10 @@ class PerBlockStoreBase(Base):
         # A6.9: the record's claim about its cited run is that run's own capture (record, transcript, session times).
         cited = self.blocks[self.paired][0]
         self.evidence = {self.paired: a6_fixtures.outage_capture(self.stores[self.paired], cited, self.log,
-                                                                 self.paired)}
+                                                                 self.paired),
+                         # A6.9 (B3a): the block an outage kept from starting has its record too (no incident
+                         # matched it, so it is not eligible); a missing record would be refused.
+                         self.calib: a6_fixtures.no_incident(self.log, self.calib)}
 
     def give_log(self, store, block, data=None):
         with open(os.path.join(store.root, "sealed", schedule.BLOCK_LOG_NAME), "wb") as h:
@@ -841,11 +849,13 @@ class AnalyzeAgreesTests(Base):
     def test_a_recorded_run_in_a_block_logged_not_started_is_refused_by_both(self):
         steps = self.in_order({self.paired: skipped(self.paired)})
         log = schedule.parse_block_log(write_log(self.path("ns"), self.sched, steps))
+        ev = {self.paired: a6_fixtures.no_incident(log, self.paired)}  # A6.9 (B3a): its record is there
         with self.assertRaisesRegex(analyze.AnalysisError, "not started"):
-            analyze.resolve_slots(self.sched, self.captures, self.scores, log)
+            analyze.resolve_slots(self.sched, self.captures, self.scores, log, ev)
         attempts = si.build([(self.store.results(), self.store.root)], self.scores)
         with self.assertRaisesRegex(s1.ContractError, "not started"):
-            s1.resolve(self.sched, attempts, d.block_events(log, self.sched), block_log=log)
+            s1.resolve(self.sched, attempts, d.block_events(log, self.sched, ev), outage_evidence_by_block=ev,
+                       block_log=log)
 
     def test_analyze_reads_the_block_log_from_the_flag_or_next_to_the_schedule(self):
         log_path = self.path("flag-log.jsonl")
@@ -1117,8 +1127,11 @@ class DispatchGateTests(Base):
         self.assertTrue(self.gate(self.second, log, both))  # A6.7: not until its STOP line is there
         log = write_log(self.path("l4b"), self.sched, skipped(self.first))
         # A dispatch refused (or dead) before its first run is honestly logged not_started (the review of 835fc62,
-        # 4): its deployment exists and nothing ran; once its STOP is cleared, the next block may go.
-        self.assertEqual(self.gate(self.second, log, both), [])
+        # 4): its deployment exists and nothing ran; once its STOP is cleared, the next block may go. A6.9 (B3a):
+        # with its outage evidence record (here no incident matched), never without it.
+        ev = {self.first: a6_fixtures.no_incident(schedule.parse_block_log(log), self.first)}
+        self.assertTrue(any("evidence missing" in r for r in self.gate(self.second, log, both)))
+        self.assertEqual(self.gate(self.second, log, both, evidence=ev), [])
 
     def test_a_stop_in_the_committed_log_holds_every_later_dispatch(self):
         steps = [("started", self.first, None, None), ("stop", None, "sandbox_failure", None),

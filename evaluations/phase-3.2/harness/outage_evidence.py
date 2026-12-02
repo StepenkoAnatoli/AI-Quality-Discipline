@@ -20,8 +20,9 @@ The record (kind "aqd-phase-3.3-outage-evidence", schema_version 1), every key r
                 failure_type, failure_utc (GitHub's failure annotation)}; part B produces it from the GitHub API
     run_error   {source: "cli" | "github", error_type, http_status (int or null), request_id (string or null),
                  utc: "YYYY-MM-DDTHH:MM:SSZ"}: the run's own error, as its capture recorded it
-    incident    {provider: "anthropic" | "github", incident_id, component, started_utc, resolved_utc (or null),
-                 raw_json}: an official status-page incident, raw_json being the incident JSON exactly as fetched;
+    incident    null when no status-page incident matches (A6.9: the block is then not eligible; a block closed by an
+                external outage always has its record, B3a), or {provider: "anthropic" | "github", incident_id,
+                component, started_utc, resolved_utc (or null), raw_json}: an official status-page incident, raw_json being the incident JSON exactly as fetched;
                 started_utc and resolved_utc are the raw times at whole-second precision (floored: a status page
                 gives milliseconds)
     window      {start_utc, end_utc}: the block attempt's own interval, exactly as its block log records it
@@ -367,6 +368,10 @@ def verify(record, block, attempt):
     if record["block"] != block or block.endswith("-R"):  # callers name the block, a string
         raise EvidenceError(f"the evidence is not for block {block} (only an original block is replaced)")
     err, inc, win = record["run_error"], record["incident"], record["window"]
+    if inc is None:
+        # A6.9 (B3a): "no matching incident" is a record whose incident is null: not eligible. (A missing record is no
+        # verdict at all: schedule.check_replacement_verdicts refuses it.)
+        raise EvidenceError("the evidence names no matching status-page incident")
     for value, keys, what in ((err, ERROR_KEYS, "run_error"), (inc, INCIDENT_KEYS, "incident"),
                               (win, WINDOW_KEYS, "window")):
         if not isinstance(value, dict) or sorted(value) != sorted(keys):

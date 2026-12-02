@@ -241,8 +241,11 @@ class VerdictTests(Base):
         log = self.log(two + self.closed(c, ("not_replaced", c, "cap_reached", None)) + rest, sched)
         ev = {x: fx.for_attempt(log, x, run_id=self.control(x)["run_id"]) for x in (a, b, c)}
         schedule.final_block_states(log, sched, ev)  # c is eligible, and the cap is reached
-        with self.assertRaisesRegex(schedule.BlockLogError, "give not_replaced not_eligible"):
-            schedule.final_block_states(log, sched, {x: ev[x] for x in (a, b)})  # c: no evidence, not eligible
+        with self.assertRaisesRegex(schedule.BlockLogError, "give not_replaced not_eligible"):  # c: no incident
+            schedule.final_block_states(log, sched, dict(ev, **{c: fx.no_incident(log, c, run_id=self.control(c)[
+                "run_id"])}))
+        with self.assertRaisesRegex(schedule.BlockLogError, "evidence missing"):  # A6.9 (B3a): never not_eligible
+            schedule.final_block_states(log, sched, {x: ev[x] for x in (a, b)})
         wrong = self.log(two + self.closed(c, td.verdict(c)) + rest, sched)
         ev_wrong = {x: fx.for_attempt(wrong, x, run_id=self.control(x)["run_id"]) for x in (a, b, c)}
         with self.assertRaisesRegex(schedule.BlockLogError, "give not_replaced cap_reached"):
@@ -264,14 +267,20 @@ class VerdictTests(Base):
         b = self.order[0]
         cases = (
             ("an eligible block logged not replaced", td.verdict(b), False, True, "give replaced"),
-            ("a block without evidence logged replaced", td.verdict(b, True), True, False, "not replacement-eligible"))
+            ("a block without a matching incident logged replaced", td.verdict(b, True), True, False,
+             "not replacement-eligible"),
+            # A6.9 (B3a): a missing record is refused, whatever the verdict.
+            ("a block whose record is missing", td.verdict(b), False, None, "evidence missing"))
         captures, scores = self.path("caps"), self.path("scores")
         os.makedirs(captures)
         os.makedirs(scores)
         for name, verdict, replaced, with_evidence, message in cases:
             with self.subTest(case=name):
                 b, sched, log, ev = self.stage(verdict, replaced)
-                ev = ev if with_evidence else {}
+                if with_evidence is None:
+                    ev = {}
+                elif not with_evidence:
+                    ev = {b: fx.no_incident(log, b, run_id=self.control(b)["run_id"])}
                 with self.assertRaisesRegex(schedule.BlockLogError, message):
                     schedule.final_block_states(log, sched, ev)
                 with self.assertRaisesRegex(d.DispatchError, message):
@@ -287,9 +296,10 @@ class VerdictTests(Base):
                                            td.write_log(self.path(f"n-{name}"), sched,
                                                         self.closed(b, verdict)), deps, outage_evidence=ev)
                 self.assertTrue(any(message in r for r in reasons), reasons)
-        # Absence of evidence (no matching incident) only ever gives not replaced; with the evidence, replaced.
+        # No matching incident (A6.9: a record whose incident is null) only ever gives not replaced; with the
+        # evidence, replaced.
         b, sched, log, ev = self.stage(td.verdict(b), False)
-        schedule.final_block_states(log, sched, {})
+        schedule.final_block_states(log, sched, {b: fx.no_incident(log, b, run_id=self.control(b)["run_id"])})
         b, sched, log, ev = self.stage(td.verdict(b, True), True)
         schedule.final_block_states(log, sched, ev)
 

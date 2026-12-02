@@ -162,7 +162,7 @@ class Stage1RecordTests(unittest.TestCase):
         rc = b + "-R"
         # A6: a replacement counts only after an external outage whose evidence verifies; never without it, never
         # without the block log it is bound to (A6.7), never with block events that are not the log's.
-        with self.assertRaisesRegex(s1.ContractError, "not replacement-eligible"):
+        with self.assertRaisesRegex(s1.ContractError, "evidence missing"):  # A6.9 (B3a)
             resolve(evidence={})
         with self.assertRaisesRegex(s1.ContractError, "needs the block log"):
             resolve(block_log=None)

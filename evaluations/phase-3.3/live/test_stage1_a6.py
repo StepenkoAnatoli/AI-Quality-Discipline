@@ -242,8 +242,8 @@ class EligibilityTests(Base):
             with self.subTest(final_states=ok):
                 if ok:
                     schedule.final_block_states(final, sched, evidence)
-                else:
-                    with self.assertRaisesRegex(schedule.BlockLogError, "not replacement-eligible"):
+                else:  # A6.9 (B3a): no record is refused as missing
+                    with self.assertRaisesRegex(schedule.BlockLogError, "not replacement-eligible|evidence missing"):
                         schedule.final_block_states(final, sched, evidence)
         # The resolver: no log, no evidence, or evidence citing another block's run, is refused; the cited run's own
         # record shows the provider error (A6.7).
@@ -254,7 +254,7 @@ class EligibilityTests(Base):
         fx.with_capture_facts(attempts, ev)  # A6.9: what stage1_inputs.py reads from a capture that agrees
         with self.assertRaisesRegex(s1.ContractError, "needs the block log"):
             s1.resolve(sched, copy.deepcopy(attempts), events, outage_evidence_by_block=ev)
-        with self.assertRaisesRegex(s1.ContractError, "not replacement-eligible"):
+        with self.assertRaisesRegex(s1.ContractError, "evidence missing"):  # A6.9 (B3a)
             s1.resolve(sched, copy.deepcopy(attempts), events, block_log=final)
         with self.assertRaisesRegex(s1.ContractError, "not block"):
             s1.resolve(sched, copy.deepcopy(attempts), events, block_log=final, outage_evidence_by_block={
@@ -267,7 +267,7 @@ class EligibilityTests(Base):
         os.makedirs(scores)
         with self.assertRaisesRegex(analyze.AnalysisError, "final block log"):
             analyze.resolve_slots(sched, captures, scores)
-        with self.assertRaisesRegex(analyze.AnalysisError, "not replacement-eligible"):
+        with self.assertRaisesRegex(analyze.AnalysisError, "evidence missing"):  # A6.9 (B3a)
             analyze.resolve_slots(sched, captures, scores, final)
         with self.assertRaisesRegex(analyze.AnalysisError, "its cited run"):  # A6.7: no record of its error
             analyze.resolve_slots(sched, captures, scores, final, ev)

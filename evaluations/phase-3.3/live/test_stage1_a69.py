@@ -517,5 +517,43 @@ class B2GitHubBindingTests(Base):
         oe.verify(record(honest), first, att)
 
 
+class B3aEvidenceMissingTests(Base):
+    """B3 (a) (breaker r2): leaving an eligible block's evidence record out turned its verdict into not_eligible and
+    moved the cap to later blocks, so the operator chose. A missing record is a refusal ("evidence missing"); only a
+    record that fails verification gives not_eligible."""
+
+    def stage(self, replaced):
+        a, b, c = self.order[:3]
+        sched = copy.deepcopy(self.sched)
+        for x in replaced:
+            schedule.add_block_replacement(sched, x, "outage")
+        log = schedule.parse_block_log(ts.outage_log(self.path("log-" + "".join(replaced)), sched, None,
+                                                     replaced=replaced, fail={x: "external_outage" for x in (a, b, c)}))
+        ev = {x: fx.for_attempt(log, x, run_id=self.control(x)["run_id"]) for x in (a, b, c)}
+        return sched, log, ev
+
+    def test_withholding_an_eligible_blocks_record_is_refused(self):
+        a, b, c = self.order[:3]
+        sched, log, ev = self.stage((a, b))
+        schedule.final_block_states(log, sched, ev)  # the honest log: a and b replaced, c cap_reached
+        sched, log, ev = self.stage((b, c))  # the operator's log: a not_eligible, b and c replaced
+        with self.assertRaisesRegex(schedule.BlockLogError, "give replaced"):
+            schedule.final_block_states(log, sched, ev)
+        withheld = {x: ev[x] for x in (b, c)}
+        for name, read in (
+                ("final_block_states", lambda: schedule.final_block_states(log, sched, withheld)),
+                ("check_replacement_verdicts (the gate, merge)",
+                 lambda: schedule.check_replacement_verdicts(log, withheld, sched)),
+                ("block-events", lambda: d.block_events(log, sched, withheld)),
+                ("the resolver", lambda: s1.resolve(sched, {}, {}, outage_evidence_by_block=withheld,
+                                                    block_log=log))):
+            with self.subTest(reader=name):
+                with self.assertRaisesRegex(ValueError, "evidence missing"):
+                    read()
+        # A record that fails verification (no matching incident) gives not_eligible, as before.
+        failed = dict(withheld, **{a: fx.no_incident(log, a, run_id=self.control(a)["run_id"])})
+        schedule.final_block_states(log, sched, failed)
+
+
 if __name__ == "__main__":
     unittest.main()

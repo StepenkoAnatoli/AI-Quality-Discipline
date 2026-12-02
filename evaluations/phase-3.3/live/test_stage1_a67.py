@@ -252,7 +252,7 @@ class F2TranscriptTests(td.PerBlockStoreBase):
                     d.merge(final, self.log_bytes, roots, self.path(f"m-{name}"), self.evidence)
         with open(path, "w") as h:
             h.write(fx.OUTAGE_TRANSCRIPT)
-        with self.assertRaisesRegex(d.DispatchError, "not replacement-eligible"):
+        with self.assertRaisesRegex(d.DispatchError, "evidence missing"):  # A6.9 (B3a)
             d.merge(final, self.log_bytes, roots, self.path("m-none"))  # a replacement needs its evidence
         self.assertEqual(d.merge(final, self.log_bytes, roots, self.path("m-ok"), self.evidence)["blocks"],
                          sorted(self.stores))
