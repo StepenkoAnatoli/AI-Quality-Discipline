@@ -14,6 +14,10 @@ The record (kind "aqd-phase-3.3-outage-evidence", schema_version 1), every key r
     block       the original block attempt (B01..B16)
     run_id      the run whose error is cited (r-<10 hex>); null only for a block that never started (a GitHub outage
                 kept its dispatch from reaching a run)
+    dispatch    (schema 2, A6.9, B2) null for a block that started; for a block that never started, the dispatch's own
+                GitHub record: {environment (aqd-stage1-<block>), deployment_id, workflow_run_id, run_attempt (1),
+                created_utc (the deployment's created_at), completed_utc (the workflow run's completion),
+                failure_type, failure_utc (GitHub's failure annotation)}; part B produces it from the GitHub API
     run_error   {source: "cli" | "github", error_type, http_status (int or null), request_id (string or null),
                  utc: "YYYY-MM-DDTHH:MM:SSZ"}: the run's own error, as its capture recorded it
     incident    {provider: "anthropic" | "github", incident_id, component, started_utc, resolved_utc (or null),
@@ -32,7 +36,9 @@ Eligible only if ALL hold (deterministic; the same record always gives the same 
     * the block attempt (from the block log) closed with "external_outage" (never a usage or rate limit, an
       interruption, a sandbox failure or a STOP), as `cancelled` (it started) or `not_started`;
     * a started block's evidence names one of its runs (the caller checks the run is the block's); a block that
-      never started has run_id null and a GitHub source: the CLI never ran;
+      never started has run_id null and a GitHub source: the CLI never ran; A6.9 (B2): and its dispatch's own GitHub
+      record, whose failure is the cited error, inside the dispatch's own interval (GitHub's times), created after
+      the block became due; the deployment it names is compared with the archived listing at analysis;
     * A6.9 (B1, B2): the cited run's claim shows the error: a record of its own (no record is a runner loss, never
       replaced); a GitHub source only for a block that never started (no recorded field shows a GitHub-caused
       failure of a run yet: GITHUB_RUN_FAILURE_FIELD, part B); for a CLI source, the provider error in its record (recorded_cause provider_error), a transcript
@@ -70,7 +76,14 @@ import cc_adapter  # noqa: E402  (the transcript reader the harness shares)
 
 KIND = "aqd-phase-3.3-outage-evidence"
 SCHEMA_VERSION = 2  # A6.9: the cited run's claim (cited_run)
-KEYS = ("kind", "schema_version", "block", "run_id", "run_error", "incident", "window", "cited_run")
+KEYS = ("kind", "schema_version", "block", "run_id", "run_error", "incident", "window", "cited_run", "dispatch")
+# A6.9 (B2): the dispatch's own GitHub record, for a block that never started (part B produces it from the GitHub API:
+# the workflow run, its deployment and its failure annotation; NOT VERIFIED against the API here). Its times are
+# GitHub's, never the operator's: the deployment's created_at (compared with the archived deployment listing at
+# analysis: schedule.check_deployments) and the workflow run's completion.
+DISPATCH_KEYS = ("environment", "deployment_id", "workflow_run_id", "run_attempt", "created_utc", "completed_utc",
+                 "failure_type", "failure_utc")
+STAGE1_ENV_PREFIX = "aqd-stage1-"  # check_single_use.STAGE1_PREFIX, task_pack.ENV_PREFIX (a test pins the equality)
 # A6.9 (B1): what the evidence claims about its cited run, exactly as capture_facts computes it from the run's capture.
 CITED_RUN_KEYS = ("run_status_sha256", "transcript_sha256", "recorded_cause", "session_end", "session_started_utc",
                   "session_ended_utc")
@@ -374,6 +387,8 @@ def verify(record, block, attempt):
             raise EvidenceError(f"block {block}'s evidence names no run, so it claims nothing about one")
     else:
         _claim_shape(cited)
+    if attempt["state"] != "not_started" and record["dispatch"] is not None:
+        raise EvidenceError(f"block {block} started: the dispatch record belongs to a block that never started")
     status = err["http_status"]
     if err["error_type"] not in OUTAGE_ERROR_TYPES[source] \
             or (status is not None and not (_int(status) and status in OUTAGE_HTTP_STATUS)):
@@ -384,6 +399,8 @@ def verify(record, block, attempt):
     error_at = _utc(err["utc"], "the run's error time")
     if run_id is not None:
         _cited_run_shows_the_error(cited, source, error_at)
+    if attempt["state"] == "not_started":
+        _dispatch_shows_the_error(record["dispatch"], block, err, error_at, attempt)
     provider = inc["provider"]
     if provider != PROVIDER_FOR_SOURCE[source]:
         raise EvidenceError("the incident's provider does not match the run's error source")
@@ -466,6 +483,31 @@ def _cited_run_shows_the_error(cited, source, error_at):
     if not _utc(cited["session_started_utc"], "session start") <= error_at <= \
             _utc(cited["session_ended_utc"], "session end"):
         raise EvidenceError("the run's error is not inside its cited run's own session (the run's recorded times)")
+
+
+def _dispatch_shows_the_error(dispatch, block, err, error_at, attempt):
+    """A6.9 (B2): a block that never started is bound to its dispatch's own GitHub record: the workflow run and its
+    deployment in the block's environment, run attempt 1, and GitHub's failure, which is the error the evidence cites,
+    at a time inside the dispatch's own interval (GitHub's times, never the block log's, which the operator writes),
+    after the block became due."""
+    if not isinstance(dispatch, dict) or sorted(dispatch) != sorted(DISPATCH_KEYS):
+        raise EvidenceError(f"block {block} never started: its evidence needs the dispatch's own GitHub record "
+                            f"({list(DISPATCH_KEYS)})")
+    if dispatch["environment"] != STAGE1_ENV_PREFIX + block:
+        raise EvidenceError(f"the dispatch record is not block {block}'s environment")
+    for key in ("deployment_id", "workflow_run_id"):
+        if not (_int(dispatch[key]) and dispatch[key] > 0):
+            raise EvidenceError(f"the dispatch record's {key} is not a positive integer")
+    if not (_int(dispatch["run_attempt"]) and dispatch["run_attempt"] == 1):
+        raise EvidenceError("the dispatch record is not the workflow run's first attempt (run_attempt 1)")
+    if dispatch["failure_type"] != err["error_type"] or dispatch["failure_utc"] != err["utc"]:
+        raise EvidenceError("the cited error is not the dispatch record's own failure (its type and time)")
+    created = _utc(dispatch["created_utc"], "the dispatch's creation")
+    completed = _utc(dispatch["completed_utc"], "the dispatch's completion")
+    if not created <= error_at <= completed:
+        raise EvidenceError("the error is not inside the dispatch's own interval (GitHub's times)")
+    if created < _utc(attempt.get("start_utc"), "the attempt's start"):
+        raise EvidenceError("the dispatch was created before its block became due in the block log")
 
 
 def eligible(record, block, attempt):

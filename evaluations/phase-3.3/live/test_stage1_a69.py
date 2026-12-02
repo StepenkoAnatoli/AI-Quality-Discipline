@@ -55,6 +55,16 @@ class Base(unittest.TestCase):
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
         return subprocess.run([sys.executable, *args], capture_output=True, text=True, env=env)
 
+    def timed(self, steps, sched=None):
+        """A log whose steps carry their own times: (event, block, cause, note, utc). Returns it parsed."""
+        sched = sched or self.sched
+        path = self.path(f"timed-{len(os.listdir(self.tmp))}")
+        d.append_log(path, "opened", note=f"seed={sched['seed']}", utc="2026-12-01T10:00:00Z")
+        for event, block, cause, note, utc in steps:
+            d.append_log(path, event, block, cause, note, utc=utc)
+        with open(path, "rb") as h:
+            return schedule.parse_block_log(h.read())
+
     def attempts(self, sched=None, special=None, skip=()):
         """Every run recorded clean (fully correct), but those in `special` ({run_id: entry}) and `skip` (never ran)."""
         out = {}
@@ -434,6 +444,77 @@ class B1OneEligibilityTests(OutageStage):
                                                                         "transcript_sha256": "b2" * 32})
                 with self.assertRaisesRegex(analyze.AnalysisError, "does not match the run's capture"):
                     analyze.resolve_slots(sched, os.path.join(store.root, "captures"), scores, log, ev)
+
+
+class B2GitHubBindingTests(Base):
+    """B2 / G3 (breaker r3): GitHub-sourced evidence is bound to a GitHub-caused failure and to times the operator does
+    not write. A cited run with no record is a runner loss, never eligible; a block that started has no recorded field
+    that shows a GitHub-caused failure yet, so its GitHub evidence is never eligible; a block that never started needs
+    its dispatch's own GitHub record, and the error must lie inside that record's times, not only the log's."""
+
+    INCIDENT = ("2026-12-03T14:30:00Z", "2026-12-03T16:00:00Z")
+    RAW = dict(started=INCIDENT[0], resolved=INCIDENT[1], incident_id="inc-gh-1")
+
+    def raw(self):
+        return fx.raw_incident("inc-gh-1", "Actions", "https://www.githubstatus.com", *self.INCIDENT)
+
+    def test_a_runner_loss_logged_late_is_never_a_github_outage(self):
+        p = self.paired[0]
+        before = [s for x in self.order[:self.order.index(p)] for s in td.ran(x)]
+        times = [f"2026-12-01T10:{i + 1:02d}:00Z" for i in range(len(before))]
+        log = self.timed([s + (u,) for s, u in zip(before, times)] + [
+            ("started", p, None, None, "2026-12-01T11:00:00Z"),
+            # two days later, during a GitHub incident, the operator logs the closing
+            ("stop", None, "external_outage", None, "2026-12-03T15:00:00Z"),
+            ("cancelled", p, "external_outage", None, "2026-12-03T15:00:00Z")])
+        att = schedule.block_attempt(log, p)
+        lost = self.blocks[p][1]
+        missing = oe.capture_facts(self.path("never-recorded"))  # the runner was lost: no capture at all
+        self.assertEqual(missing["recorded_cause"], "no_record")
+        record = fx.github_evidence(p, run_id=lost["run_id"], window=(att["start_utc"], att["end_utc"]),
+                                    error_at="2026-12-03T14:45:00Z", cited=missing, raw=self.raw(), **self.RAW)
+        record["dispatch"] = None
+        with self.assertRaisesRegex(ValueError, "runner loss"):
+            schedule.replace_block_verified(copy.deepcopy(self.sched), p, "x", log, record)
+        recorded = dict(missing, recorded_cause="launcher_stopped", run_status_sha256="c3" * 32,
+                        session_started_utc=att["start_utc"], session_ended_utc=att["end_utc"])
+        with self.assertRaisesRegex(ValueError, "GitHub-caused failure"):
+            schedule.replace_block_verified(copy.deepcopy(self.sched), p, "x", log, dict(record, cited_run=recorded))
+
+    def test_a_never_started_block_is_bound_to_its_dispatch_record(self):
+        first = self.order[0]
+        # The operator spent the block's environment on day 1 (the dispatch failed before its first run) and logs
+        # it not_started two days later, during a GitHub incident: the log's window is two days long.
+        log = self.timed([("not_started", first, "external_outage", None, "2026-12-03T15:00:00Z"),
+                          ("stop", None, "external_outage", None, "2026-12-03T15:00:00Z")])
+        att = schedule.block_attempt(log, first)
+        window = (att["start_utc"], att["end_utc"])
+        self.assertEqual(window, ("2026-12-01T10:00:00Z", "2026-12-03T15:00:00Z"))
+
+        def record(dispatch, error_at="2026-12-03T14:45:00Z"):
+            return fx.github_evidence(first, window=window, error_at=error_at, raw=self.raw(), dispatch=dispatch,
+                                      **self.RAW)
+        day1 = fx.dispatch_record(first, ("2026-12-01T10:05:00Z", "2026-12-01T10:09:00Z"), "2026-12-01T10:08:00Z")
+        cases = {
+            "no dispatch record": (record(None), "dispatch's own GitHub record"),
+            "the true dispatch, an error two days later": (record(day1), "not the dispatch record's own failure"),
+            "an error inside the true dispatch, before the incident": (
+                record(day1, "2026-12-01T10:08:00Z"), "not inside the incident"),
+            "a dispatch record of another block": (record(fx.dispatch_record(
+                self.order[1], window, "2026-12-03T14:45:00Z")), "environment"),
+            "a re-run attempt": (record(fx.dispatch_record(first, window, "2026-12-03T14:45:00Z", run_attempt=2)),
+                                 "first attempt"),
+            "an error outside the dispatch's own interval": (record(fx.dispatch_record(
+                first, ("2026-12-03T14:50:00Z", "2026-12-03T14:59:00Z"), "2026-12-03T14:45:00Z")),
+                "inside the dispatch's own interval"),
+        }
+        for name, (rec, why) in cases.items():
+            with self.subTest(case=name):
+                with self.assertRaisesRegex(oe.EvidenceError, why):
+                    oe.verify(rec, first, att)
+        # A dispatch that really failed during the incident: its own record's times hold the error.
+        honest = fx.dispatch_record(first, ("2026-12-03T14:40:00Z", "2026-12-03T14:50:00Z"), "2026-12-03T14:45:00Z")
+        oe.verify(record(honest), first, att)
 
 
 if __name__ == "__main__":

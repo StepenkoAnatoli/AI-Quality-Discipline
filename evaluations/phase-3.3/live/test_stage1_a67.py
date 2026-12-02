@@ -201,6 +201,7 @@ class F2BindingTests(Base):
         cited = copy.deepcopy(github)
         cited["run_id"] = self.control  # a GitHub outage that cut a run it names
         cited["cited_run"] = fx.claim((att["start_utc"], att["end_utc"]), recorded_cause="run_invalid")
+        cited["dispatch"] = None  # a block that started has no dispatch record (A6.9)
         with self.assertRaisesRegex(ValueError, "GitHub-caused failure"):  # corrected by A6.9 (B2): never, yet
             self.replace(log, cited)
 

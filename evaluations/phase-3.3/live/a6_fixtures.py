@@ -64,7 +64,7 @@ def with_capture_facts(attempts, evidence):
 def evidence(block, run_id="r-0123456789", error_type="overloaded_error", http_status=529, source="cli",
              provider="anthropic", component="Claude API (api.anthropic.com)", error_at=ERROR_AT,
              window=WINDOW, started=INCIDENT_START, resolved=INCIDENT_END, raw=None, incident_id="inc-test-0001",
-             cited=None):
+             cited=None, dispatch=None):
     """A valid outage evidence record for `block` (with the defaults). `cited`: the cited run's claim (default
     claim(window), null when run_id is null)."""
     page = "https://status.anthropic.com" if provider == "anthropic" else "https://www.githubstatus.com"
@@ -76,12 +76,31 @@ def evidence(block, run_id="r-0123456789", error_type="overloaded_error", http_s
                          "raw_json": raw if raw is not None else raw_incident(incident_id, component, page, started,
                                                                               resolved)},
             "window": {"start_utc": window[0], "end_utc": window[1]},
-            "cited_run": None if run_id is None else (cited if cited is not None else claim(window))}
+            "cited_run": None if run_id is None else (cited if cited is not None else claim(window)),
+            "dispatch": dispatch}
+
+
+def deployment_id(block):
+    """The synthetic GitHub deployment ID of a block's environment (B01 -> 1, B01-R -> 101)."""
+    return int(block[1:3]) + (100 if block.endswith("-R") else 0)
+
+
+def dispatch_record(block, window=WINDOW, error_at=ERROR_AT, failure_type="actions_service_unavailable", **over):
+    """A6.9 (B2): the dispatch's own GitHub record (part B builds it from the GitHub API) for a block that never
+    started: created when the block became due (the window's start), failed at the cited error, completed at the
+    window's end."""
+    out = {"environment": "aqd-stage1-" + block, "deployment_id": deployment_id(block),
+           "workflow_run_id": 7000000000 + deployment_id(block), "run_attempt": 1, "created_utc": window[0],
+           "completed_utc": window[1], "failure_type": failure_type, "failure_utc": error_at}
+    out.update(over)
+    return out
 
 
 def github_evidence(block, run_id=None, **kw):
-    """A valid record for a block a GitHub Actions outage kept from reaching its run (run_id null), or that cut the
-    run it names."""
+    """A valid record for a block a GitHub Actions outage kept from reaching its run (run_id null, with its dispatch
+    record), or that cut the run it names (never eligible: A6.9, B2)."""
+    if run_id is None and "dispatch" not in kw:
+        kw["dispatch"] = dispatch_record(block, kw.get("window", WINDOW), kw.get("error_at", ERROR_AT))
     return evidence(block, run_id=run_id, source="github", provider="github", error_type="actions_service_unavailable",
                     http_status=503, component="Actions", **kw)
 
