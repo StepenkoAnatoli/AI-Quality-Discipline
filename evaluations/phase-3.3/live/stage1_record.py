@@ -92,6 +92,17 @@ Amendment A6.8 (STAGE1-RECORD.md §12), owner decisions of 2026-12-01 (evening):
     operator, or unknown (any other cause, which still counts). Blocks a STOP kept from starting stay outside (no
     attempt exists) and remain missing slots for the stop rule. STOP-cut blocks are never replaced.
 
+Amendment A6.9 (STAGE1-RECORD.md §12; contract v6, since A6.8 removed and renamed summary fields: the burden's
+fields replaced infrastructure_invalid_rate and infrastructure_rate_denominator):
+  * one eligibility check everywhere: an outage evidence record (schema 2) carries a claim about its cited run
+    (outage_evidence.capture_facts), the verdicts are computed from it, and here the claim must equal the capture
+    facts stage1_inputs.py records for that run (`capture`) and agree with its results entry;
+  * a block closed by an external outage without its evidence record is refused ("evidence missing");
+  * --deployments, the archived deployment listing, is required with --block-log: every Stage 1 deployment belongs
+    to a block the log started (or logged not_started);
+  * a STOP-cut block with a sandbox failure is counted under its STOP's class (the sandbox failure stays a
+    separate diagnostic), and a provider error or launcher stop beside the scope reason is infrastructure.
+
 The output holds treatment results, so under STAGE0-SOLO.md §2.5 it is produced only at analysis time; task
 authors see only the control-only calibration feedback. Exit 0 when written, 2 when refused (an input breaks the
 contract; no partial record is written).
@@ -108,7 +119,7 @@ import outage_evidence  # noqa: E402  (A6: replacement eligibility, stdlib only)
 import schedule as schedule_py  # noqa: E402  (A6.7: the block log, which binds the block events and the evidence)
 
 SCHEMA = "aqd-phase-3.3-stage1-record-v2"
-CONTRACT = "STAGE1-RECORD.md v5"  # A6 (with A6.7, A6.8): replacement policy, burden, stop rule by bounds
+CONTRACT = "STAGE1-RECORD.md v6"  # A6.9: A6.8's summary fields (removed and renamed) and A6.9's input checks
 GROUPS = ("control", "treatment")
 KINDS = ("paired", "calibration")
 TIERS = ("easy", "medium", "hard")

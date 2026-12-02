@@ -897,5 +897,18 @@ class B8StaleTextTests(unittest.TestCase):
         self.assertIn("the one eligibility check", schedule.__doc__)
 
 
+class G8ContractTests(unittest.TestCase):
+    """G8: A6.8 removed and renamed summary fields, so the record's contract is v6."""
+
+    def test_the_contract_is_v6(self):
+        self.assertEqual(s1.CONTRACT, "STAGE1-RECORD.md v6")
+        runs = tr.pair("b1")
+        attempts = {r["run_id"]: tr.ok(True) for r in runs}
+        r = tr.Stage1RecordTests.resolve(self, runs, attempts, {"b1": tr.done()})
+        self.assertEqual(r["contract"], "STAGE1-RECORD.md v6")
+        for gone in ("infrastructure_invalid_rate", "infrastructure_rate_denominator"):
+            self.assertNotIn(gone, r["summary"])
+
+
 if __name__ == "__main__":
     unittest.main()
