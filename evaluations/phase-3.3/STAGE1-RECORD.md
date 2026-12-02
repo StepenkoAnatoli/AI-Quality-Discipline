@@ -2102,3 +2102,19 @@ Each fix below has its regression tests in `live/test_stage1_a612.py` (9 tests i
 - An operator's STOP cut is classed unknown until evidence establishes it.
 
 **Tests:** `live/test_stage1_a612.py`, 9 tests in 6 classes, named by finding above. The live suite has 549 tests (540 at `654f144`); it passes with no skipped test.
+
+**Broken on purpose (`PYTHONDONTWRITEBYTECODE=1`, the whole live suite, each rule broken alone in a copy of the worktree):** 165 rules, A6.11's 146 and 19 for A6.12.
+- **A6.11's 146:** its 147 less one, `a611_stop_file_ignored`, retired because it broke the reading of the STOP file both ways, the rule A6.12 removes. 17 of the 146 were moved to the code that now holds them: the closing rule, the runner options `stage1_inputs.py` records and the resolver reads, `possible_exits`, the inputs' STOP file, and the contract.
+- **A6.12's 19:** finding 1 (13: the record read, ignored or read leniently, each of its checks, the writer, the `after-run` command, the sandbox's exit 22, a closing after recorded runs, a recorded run read as untold), finding 2 (3) and choice 9 (3).
+- **The pass:** 162 of the 165 caught. Three survived.
+  - **Two are A6.11's equivalent mutants**, for the reasons A6.11 gives: `stop_file` compared by `!=` (a `stop_file` that is not a boolean is refused first), and the terminal error compared by `!=` (both sides' types are checked first).
+  - **The third broke a branch that was unreachable**, `a612_last_unrecorded_established`. In `closing_check`, once every run is read, an interruption after a last run without a record was accepted, its cause not established. To get there, the last run must have continued, so it has a capture. And an interruption after such a run is already accepted, its cause not established, when the rule reaches that run: a capture without a record whose decisions continue cannot tell why the block stopped. The branch was removed (`f6dd295`) and the mutant retired. The docstring now says where the rule acts.
+- **The re-run against the new code:** the 12 rules that touch the closing rule, each caught:
+  - A6.9's four (an inexact match, a cause only a capture shows, a `completed` block with a run without a capture, a capture after the closing run);
+  - A6.10's three (any `stopped` closing, an operator's STOP, a missing record read exactly);
+  - A6.11's missing record allowing any closing;
+  - A6.12's three: a closing after recorded runs (now an interruption accepted where the log should complete the block), a recorded run read as untold, an untold closing read as established;
+  - the resolver's closing check.
+
+  The other 152 ran against code that differs only by the unreachable branch, so their results stand. The live suite has 549 tests and passes with no skipped test.
+- The mutation script and its lists stay in the builder's scratch directory; they are not committed to the repository.
