@@ -126,14 +126,14 @@ def with_runner_decisions(attempts, log, sched):
         runs = sorted((r for r in sched["runs"] if r["block"] == block), key=lambda r: r["order"])
         for i, run in enumerate(runs):
             entry = attempts.get(run["run_id"])
-            if not isinstance(entry, dict) or "runner_decision" in entry:
+            if not isinstance(entry, dict) or "runner_decisions" in entry:
                 continue
-            if state == "cancelled":
-                entry["runner_decision"] = runner_decision(cause) if i == 0 else None
+            if state == "cancelled":  # A6.11: the runner's possible decisions, a list (null: no capture)
+                entry["runner_decisions"] = [runner_decision(cause)] if i == 0 else None
             elif state in ("completed", "stopped"):
-                entry["runner_decision"] = runner_decision()
+                entry["runner_decisions"] = [runner_decision()]
             else:
-                entry["runner_decision"] = None
+                entry["runner_decisions"] = None
     return attempts
 
 

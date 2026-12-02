@@ -560,41 +560,56 @@ PROVEN_CAUSES = stage1_record.PROVEN_CAUSES
 # with N other than the launcher's initial 99).
 _LAUNCHER_STEP = re.compile(re.escape(stage1_record.LAUNCHER_MARK) + r" '([^']*)'")
 _API_EXIT = re.compile(r"api_checks exit (-?[0-9]+)")
+OTHER_EXIT = 3  # any exit code launch-run-cc.sh does not name (after_run: a launcher_error STOP)
 
 
-def _stop_cut(cause):
-    """after_run's decision for a launcher exit that cuts the block under a STOP with `cause`."""
-    return {"action": "stop", "block_event": "stopped", "block_cause": "stop", "stop_cause": cause}
-
-
-def capture_decision(capture, run):
-    """The block runner's decision for one run, recomputed from its capture alone (A6.9, B3b): None when the run has
-    no capture (it never started); for a launcher stop (its run-status.json says "launcher stopped at step"), A6.10:
-    the exact STOP the runner gives where the step tells the exit code (token-leak: isolation_failure, exit 21; a
-    failed auth-check: auth_blocked, exit 20), else stage1_record.LAUNCHER_UNKNOWN (the capture does not record the
-    exit code: part B records it); otherwise run_decision without a STOP file. stage1_inputs.py records it for every
-    attempt (`runner_decision`), so the resolver applies the same rule (stage1_record.closing_rule)."""
-    if not os.path.isdir(capture):
-        return None
+def possible_exits(capture):
+    """A6.11 (breaker 5, F2): the launcher exits (launch-run-cc.sh) that leave this capture, which does not record
+    the exit code (part B records it): a run that reached its end (no launcher stop) exits 0 or 1, run_status.py's
+    verdict (exit 22, the Bash sandbox, leaves sandbox_failures in export-checks.json, which run_decision reads
+    itself); a launcher stop at the token scan exits 21; at a subscription auth check that ran and failed, 20; at any
+    other step 1 (die), 2 or any other code (a command that failed under `set -e`, or a signal); a run whose
+    run-status.json is missing or unreadable (the launcher writes one on every exit path it reaches) 0, 1 or any
+    other code (killed before or while writing it)."""
     status = results_record._load(os.path.join(capture, "run-status.json"))
-    reasons = status.get("invalid_reasons") if isinstance(status, dict) else None
+    if status is None:
+        return (0, 1, OTHER_EXIT)
+    reasons = status.get("invalid_reasons")
     if isinstance(reasons, list) and any(isinstance(x, str) and stage1_record.LAUNCHER_MARK in x for x in reasons):
         steps = [m.group(1) for x in reasons if isinstance(x, str) for m in [_LAUNCHER_STEP.search(x)] if m]
         api = [int(m.group(1)) for x in reasons if isinstance(x, str) for m in [_API_EXIT.fullmatch(x)] if m]
         if steps == ["token-leak"]:
-            return _stop_cut("isolation_failure")
+            return (21,)
         if steps == ["auth-check"] and len(api) == 1 and api[0] not in (0, 99):
-            return _stop_cut("auth_blocked")
-        return stage1_record.LAUNCHER_UNKNOWN
-    return run_decision(capture, run["run_id"], run["task"], run["group"], False)
+            return (20,)
+        return (1, 2, OTHER_EXIT)
+    return (0, 1)
 
 
-def closing_problem(log, sched, block, capture_dir):
+def capture_decisions(capture, run, stop_file=False):
+    """A6.11 (breaker 5, F2): the block runner's possible decisions for one run, computed by after_run itself over
+    the inputs its capture records (possible_exits) and the store's STOP file (`stop_file`: the STOP may have been
+    there when the run ended, or written after it, so both are read): None when the run has no capture (it never
+    started), else the list of distinct decisions. stage1_inputs.py records it for every attempt (`runner_decisions`),
+    so the resolver applies the same rule (stage1_record.closing_rule) as merge and analyze.py."""
+    if not os.path.isdir(capture):
+        return None
+    out = []
+    for code in possible_exits(capture):
+        for stop in ((False, True) if stop_file else (False,)):
+            decision = after_run(code, capture, run["run_id"], run["task"], run["group"], stop)
+            if decision not in out:
+                out.append(decision)
+    return out
+
+
+def closing_problem(log, sched, block, capture_dir, stop_file=False):
     """A6.9 (B3b, the independent review of 6932857): why block `block`'s closing entry in the log is not what its
     runs' captures give, or None: stage1_record.closing_rule (the one rule; the resolver applies it to the decisions
-    stage1_inputs.py records) on each run's decision recomputed from its capture directory, capture_dir(run_id)."""
+    stage1_inputs.py records) on each run's possible decisions computed from its capture directory, capture_dir(run_id),
+    and the store's STOP file (A6.11)."""
     return stage1_record.closing_rule(log, sched, block,
-                                      lambda run: capture_decision(capture_dir(run["run_id"]), run))
+                                      lambda run: capture_decisions(capture_dir(run["run_id"]), run, stop_file))
 
 
 # ------------------------------------------------------------------ the analysis store
@@ -669,7 +684,8 @@ def merge(final_bytes, log_bytes, stores, out, outage_evidence=None, deployments
     for block, (store, _) in sorted(seen.items()):
         # A6.9 (B3b): each block's closing entry is the runner's decision recomputed from its runs' captures.
         problem = closing_problem(log, sched, block, lambda run_id, store=store: os.path.join(store, "captures",
-                                                                                               run_id))
+                                                                                               run_id),
+                                  os.path.exists(os.path.join(store, "sealed", "STOP")))  # A6.11 (F2)
         if problem:
             raise DispatchError(f"block log: {problem}")
     try:
@@ -689,6 +705,13 @@ def merge(final_bytes, log_bytes, stores, out, outage_evidence=None, deployments
     os.makedirs(os.path.join(out, "captures"), mode=0o700)
     _write_new(os.path.join(out, "sealed", "schedule.json"), final_bytes)
     _write_new(os.path.join(out, "sealed", schedule.BLOCK_LOG_NAME), log_bytes)
+    stopped = [block for block, (store, _) in sorted(seen.items())
+               if os.path.exists(os.path.join(store, "sealed", "STOP"))]
+    if stopped:
+        # A6.11 (breaker 5, F2): the runner's decision depends on a STOP file, so analyze.py reads the closings with
+        # the STOP files the per-block stores held.
+        _write_new(os.path.join(out, "sealed", "STOP"), ("STOP files of the per-block stores: " + ", ".join(stopped)
+                                                        + "\n").encode("utf-8"))
     for block, (store, names) in sorted(seen.items()):
         for name in names:
             src = os.path.join(store, "captures", name)

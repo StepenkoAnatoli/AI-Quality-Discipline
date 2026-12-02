@@ -12,12 +12,13 @@ A5.12): its block schedule must be a cut of the final schedule or an earlier ver
 sealed/block-log.jsonl a valid log of its own schedule, a byte prefix of the final block log, recording its block as
 started. A6.9 (B3b): the block's closing entry in the final log must be the block runner's decision recomputed from
 the store's captures (stage1_dispatch.closing_problem). Every other store is read exactly as before; for every store,
-whole-stage ones included, each attempt carries its run's recomputed runner decision (`runner_decision`), and
+whole-stage ones included, each attempt carries its run's possible runner decisions (`runner_decisions`), and
 stage1_record.py refuses a final log whose closing entries do not match them (the review of ad9883c).
 
 One --dispatch per dispatch: the results record that results_record.py (schema v3) wrote for it, with --bundle set to
 the ENCRYPTED bundle, and the decrypted operator store it describes. The output is the --attempts input of
-stage1_record.py: {run_id: {"results", "score", "review", "invocation", "dispatch", "capture", "runner_decision"}}.
+stage1_record.py: {run_id: {"results", "score", "review", "invocation", "dispatch", "capture", "runner_decisions",
+"capture_record"}}.
 
 Where each part comes from, field names taken from the code that writes them:
   results     the run's entry in the results record, unchanged. An unrecorded entry (no run-status.json) is passed
@@ -40,8 +41,9 @@ Where each part comes from, field names taken from the code that writes them:
   capture     A6.9 (B1): outage_evidence.capture_facts of the run's capture directory (its run-status.json and
               transcript digests, recorded cause, how its session ended, its session times), against which
               stage1_record.py checks an outage evidence record's claim about its cited run;
-  runner_decision  A6.9 (B3b): stage1_dispatch.capture_decision of the run's capture directory (the block runner's
-              decision recomputed from it: null without a capture, "launcher", or after_run's decision), against
+  runner_decisions  A6.9 (B3b), A6.11 (F2): stage1_dispatch.capture_decisions of the run's capture directory and the
+              store's STOP file (after_run's possible decisions over the launcher exits that leave the capture; null
+              without a capture), against
               which stage1_record.py checks each block's closing entry in the final log (stage1_record.closing_rule).
 
 Fail closed. Refused, nothing written (exit 2): a results record that is not schema v3, has no 64-hex schedule or
@@ -200,7 +202,8 @@ def _dispatch_info(results, store, path, final_log=None, final_schedule=None):
             # this store's captures (stage1_dispatch.closing_problem, the check merge applies too).
             problem = stage1_dispatch.closing_problem(schedule.parse_block_log(final_log), final_schedule,
                                                       sealed["block"],
-                                                      lambda run_id: os.path.join(store, "captures", run_id))
+                                                      lambda run_id: os.path.join(store, "captures", run_id),
+                                                      results["stop_file"])
         except schedule.BlockLogError as exc:
             raise ContractError(f"{store}: {exc}")
         if problem:
@@ -298,7 +301,8 @@ def build(dispatches, scores_dir, final_log=None, final_schedule=None):
                                 "dispatch": dispatch, "capture": outage_evidence.capture_facts(cap),
                                 # A6.9 (B3b): for every store, per-block or whole-stage; the resolver checks each
                                 # block's closing entry against these (stage1_record.closing_rule).
-                                "runner_decision": stage1_dispatch.capture_decision(cap, run),
+                                # A6.11 (F2): after_run's possible decisions, with this store's STOP file.
+                                "runner_decisions": stage1_dispatch.capture_decisions(cap, run, results["stop_file"]),
                                 # A6.10 (1.4): the entry rebuilt from the capture, which the resolver requires and
                                 # compares with `results`.
                                 "capture_record": rebuilt}

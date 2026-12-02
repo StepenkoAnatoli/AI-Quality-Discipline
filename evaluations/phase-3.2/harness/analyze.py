@@ -465,8 +465,11 @@ def _stage1_log_cancelled(schedule, captures, block_log, outage_evidence=None, d
     # A6.9 (B3b): each closed block's closing entry is the block runner's decision recomputed from its runs' captures,
     # with the runner's own function (stage1_dispatch.closing_problem, Phase 3.3), read only for a Stage 1 schedule.
     closing = _stage1_closing_check()
+    # A6.11 (breaker 5, F2): with the STOP file of the store whose captures these are (STORE/sealed/STOP; merge writes
+    # one when a per-block store held one), which the runner's decision reads.
+    stop_file = os.path.exists(os.path.join(os.path.dirname(os.path.abspath(captures)), "sealed", "STOP"))
     for block, (state, _) in states.items():
-        problem = closing(block_log, schedule, block, lambda run_id: os.path.join(captures, run_id))
+        problem = closing(block_log, schedule, block, lambda run_id: os.path.join(captures, run_id), stop_file)
         if problem:
             raise AnalysisError(f"block log: {problem}")
     for block in schedule_py.verdict_blocks(block_log):

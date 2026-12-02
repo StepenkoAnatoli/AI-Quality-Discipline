@@ -419,8 +419,9 @@ class ExactClosingTests(Base):
         # A step that does not tell the exit code: only the runner's closings for it (exit 1, 2 or any other).
         build_home = self.launcher("build-home")
         self.assert_refused(self.readers(self.closing("operator", "stopped"), build_home),
-                            "shows the launcher stopped it, so the runner closes the block cancelled unknown_error "
-                            r"\(exit 1\) or stopped under launcher_refused or launcher_error, never an operator STOP")
+                            # A6.11 (F2): after_run's own closings for the exits that leave the capture (1, 2, other)
+                            "allows only the runner's closings cancelled unknown_error, stopped under a launcher_refused "
+                            "STOP, stopped under a launcher_error STOP")
         self.assert_accepted(self.readers(self.closing("launcher_error", "stopped"), build_home))
         self.assert_accepted(self.readers(self.closing("unknown_error", "cancelled", "unknown_error"), build_home))
         # The token scan's stop is exactly an isolation failure (exit 21): no other STOP, operator or launcher.
@@ -440,15 +441,16 @@ class ExactClosingTests(Base):
         store = ts.Stage1Store(self.tmp, "launcher", self.sched, scores,
                                skip={r["run_id"] for r in self.blocks[a][1:]})
         capture = lambda rid: os.path.join(store.root, "captures", rid)  # noqa: E731
-        for reasons, decision in (
-                (["launcher stopped at step 'token-leak'"], "isolation_failure"),
-                (["api_checks exit 3", "launcher stopped at step 'auth-check'"], "auth_blocked"),
-                (["api_checks exit 99", "launcher stopped at step 'auth-check'"], s1.LAUNCHER_UNKNOWN),  # never ran
-                (["launcher stopped at step 'verify-pre'"], s1.LAUNCHER_UNKNOWN)):
+        unknown = (1, 2, d.OTHER_EXIT)  # A6.11 (F2): a step that does not tell the exit code
+        for reasons, exits in (
+                (["launcher stopped at step 'token-leak'"], (21,)),
+                (["api_checks exit 3", "launcher stopped at step 'auth-check'"], (20,)),
+                (["api_checks exit 99", "launcher stopped at step 'auth-check'"], unknown),  # never ran
+                (["launcher stopped at step 'verify-pre'"], unknown)):
             with self.subTest(reasons=reasons):
                 store.native(first, status={"valid": False, "invalid_reasons": reasons})
-                got = d.capture_decision(store.cap(first), first)
-                self.assertEqual(got if isinstance(got, str) else got["stop_cause"], decision)
+                self.assertEqual(d.possible_exits(store.cap(first)), exits)
+                decision = {21: "isolation_failure", 20: "auth_blocked"}.get(exits[0])
                 if decision == "auth_blocked":
                     for stop, ok in (("auth_blocked", True), ("launcher_error", False), ("operator", False)):
                         log = self.log(self.closing(stop, "stopped"))
@@ -456,7 +458,7 @@ class ExactClosingTests(Base):
         # A capture whose record is missing cannot tell why (a runner killed mid-run leaves the same): an operator
         # STOP or an interruption stands, never `completed` or a cause only a capture shows.
         os.remove(os.path.join(store.cap(first), "run-status.json"))
-        self.assertEqual(d.capture_decision(store.cap(first), first)["block_cause"], "missing_record")
+        self.assertIn("missing_record", [x["block_cause"] for x in d.capture_decisions(store.cap(first), first)])
         for steps, ok in ((self.closing("operator", "stopped"), True),
                           (self.closing("operator_cancel", "cancelled", "operator_cancel"), True),
                           (self.closing("sandbox_failure", "cancelled", "sandbox_failure"), False)):

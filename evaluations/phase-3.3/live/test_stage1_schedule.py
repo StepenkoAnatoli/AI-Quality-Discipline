@@ -778,9 +778,9 @@ class Stage1EndToEndTests(unittest.TestCase):
                     # Stage 1 record from the runner decisions stage1_inputs.py recomputes for every store (the
                     # review of ad9883c). The block rule itself (D4) is tested on block events in
                     # test_stage1_record.py; under the closing rule no Stage 1 log reaches it this way.
-                    decision = si.build([(self.store.results(), self.store.root)], self.scores)[
-                        treatment["run_id"]]["runner_decision"]
-                    self.assertNotEqual(decision, a6_fixtures.runner_decision())  # the runner stops there
+                    decisions = si.build([(self.store.results(), self.store.root)], self.scores)[
+                        treatment["run_id"]]["runner_decisions"]
+                    self.assertNotIn(a6_fixtures.runner_decision(), decisions)  # the runner stops there
                     with self.assertRaisesRegex(s1.ContractError, CLOSING_REFUSED):
                         self.record()
                     with self.assertRaisesRegex(analyze.AnalysisError, CLOSING_REFUSED):

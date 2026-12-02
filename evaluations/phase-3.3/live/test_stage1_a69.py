@@ -936,16 +936,17 @@ class WholeStageClosingTests(OutageStage):
         sched, log, store, scores, ev = self.relabelled(honest=True)
         attempts = si.build([(store.results(), store.root)], scores)
         first = self.blocks[self.order[0]][0]["run_id"]
-        self.assertEqual(attempts[first]["runner_decision"], fx.runner_decision("external_outage"))
+        self.assertEqual(attempts[first]["runner_decisions"], [fx.runner_decision("external_outage")])  # A6.11
         events = d.block_events(log, sched, ev, fx.listing(log))
-        for name, value in (("missing", None), ("malformed", {"action": "stop"}), ("not a decision", "stop")):
+        for name, value in (("missing", None), ("malformed", [{"action": "stop"}]), ("not a list", "stop"),
+                            ("empty", [])):
             with self.subTest(decision=name):
                 bad = copy.deepcopy(attempts)
                 if value is None:
-                    del bad[first]["runner_decision"]  # attempts written before A6.9
+                    del bad[first]["runner_decisions"]  # attempts written before A6.11
                 else:
-                    bad[first]["runner_decision"] = value
-                with self.assertRaisesRegex(s1.ContractError, "no well-formed runner_decision"):
+                    bad[first]["runner_decisions"] = value
+                with self.assertRaisesRegex(s1.ContractError, "no well-formed runner_decisions"):
                     s1.resolve(sched, bad, events, outage_evidence_by_block=ev, block_log=log,
                                deployments=fx.listing(log))
         # A run with no attempt at all reads as a run without a capture, as analyze.py reads a missing capture: the
@@ -1192,8 +1193,9 @@ class ClosingRuleTests(Base):
         # Exit 21 after the session: the token scan failed and the launcher rewrote the record at its step.
         store.native(first, status={"valid": False, "invalid_reasons": ["launcher stopped at step 'token-leak'"]})
         fx.ended_on(store.cap(first), fx.USAGE_TRANSCRIPT)
-        # A6.10 (1.3): the exact STOP the runner gives (the token scan: exit 21), no longer just "launcher".
-        self.assertEqual(d.capture_decision(store.cap(first), first)["stop_cause"], "isolation_failure")
+        # A6.10 (1.3), A6.11 (F2): the exact STOP the runner gives (the token scan: exit 21).
+        self.assertEqual([x["stop_cause"] for x in d.capture_decisions(store.cap(first), first)],
+                         ["isolation_failure"])
         self.assertIsNone(d.closing_problem(log, self.sched, b, capture))
         store.native(first)  # the launcher reached its end: the usage limit decides, never a STOP cut
         fx.ended_on(store.cap(first), fx.USAGE_TRANSCRIPT)
