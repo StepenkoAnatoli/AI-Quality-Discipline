@@ -182,8 +182,12 @@ def classify_session(transcript):
         trailing retries it is `timeout`, an interruption the owner's policy never replaces, whatever the retries
         were (cc_adapter records the run invalid, "timed out while retrying provider errors", which
         stage1_record.run_cause classes run_invalid); without them it is a valid timeout outcome (None);
-      * a resource constraint decides over an outage: any usage-limit or rate-limit retry after the last turn, or
-        such a result text, makes the session a resource constraint, never an external_outage, whatever came last."""
+      * a resource constraint decides over an outage: any usage-limit or rate-limit retry, or such a result text,
+        makes the session a resource constraint, never an external_outage, whatever came last.
+    A6.10 (the owner's decision of 2026-12-02, "Any limit in the session (Recommended)"): such a retry ANYWHERE in a
+    session that ended on an error or was killed decides, not only after its last turn: a limit the session
+    recovered from, followed later by a provider outage, makes it a resource constraint, never replaced. A session
+    that ended cleanly stays clean (None): a recovered limit never closes a block whose session finished."""
     if not os.path.isfile(transcript):
         return None
     events, bad = cc_adapter.read_events(transcript, allow_truncated_tail=True)
@@ -191,14 +195,16 @@ def classify_session(transcript):
         return "unknown_error"
     result = next((e for e in reversed(events) if e.get("type") == "result"), None)
     last_turn = max((i for i, e in enumerate(events) if e.get("type") == "assistant"), default=-1)
-    trailing = [str(e.get("error")) for i, e in enumerate(events)
-                if i > last_turn and e.get("type") == "system" and e.get("subtype") == "api_retry"]
+    retries = [(i, str(e.get("error"))) for i, e in enumerate(events)
+               if e.get("type") == "system" and e.get("subtype") == "api_retry"]
+    trailing = [err for i, err in retries if i > last_turn]
+    anywhere = [err for _, err in retries]  # A6.10: the whole session (the owner's decision of 2026-12-02)
     text = result.get("result") if isinstance(result, dict) and isinstance(result.get("result"), str) else ""
     if result is not None and (result.get("is_error") is not True or cc_adapter.result_outcome(result) is not None):
         return None  # a clean end, a turn limit, or a result the CLI did not mark as an error
-    if any(p.search(t) for p in USAGE_PATTERNS for t in [text] + trailing):
+    if any(p.search(t) for p in USAGE_PATTERNS for t in [text] + anywhere):
         return "usage_limit"
-    if re.search(r"rate.?limit", text, re.I) or any(_retry_cause(t) == "rate_limit" for t in trailing):
+    if re.search(r"rate.?limit", text, re.I) or any(_retry_cause(t) == "rate_limit" for t in anywhere):
         return "rate_limit"
     if result is None:
         return "timeout" if trailing else None

@@ -1341,7 +1341,9 @@ class UsageLimitTests(Base):
                 self.assertEqual(d.classify_session(self.mock_transcript(**scenario)), cause)
         self.assertIsNone(d.classify_session(self.path("missing.ndjson")))
 
-    def test_only_retries_after_the_last_turn_count(self):
+    def test_a_limit_anywhere_in_a_session_that_ended_on_an_error_decides(self):
+        # A6.10, the owner's decision of 2026-12-02 ("Any limit in the session (Recommended)"): before it, only the
+        # retries after the last turn counted, and this session was None.
         path = self.path("early.ndjson")
         with open(path, "w") as h:
             for e in ({"type": "system", "subtype": "init"},
@@ -1349,7 +1351,7 @@ class UsageLimitTests(Base):
                       {"type": "assistant", "message": {"content": []}},
                       {"type": "result", "subtype": "error_during_execution", "is_error": True}):
                 h.write(json.dumps(e) + "\n")
-        self.assertIsNone(d.classify_session(path))  # recovered early; the end is an unrecognised error
+        self.assertEqual(d.classify_session(path), "rate_limit")  # recovered early, then ended on an error
 
     def test_a_killed_session_still_retrying_is_classified_from_its_retries(self):
         path = self.path("t.ndjson")
