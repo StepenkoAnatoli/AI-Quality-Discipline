@@ -52,9 +52,10 @@ class AnyLimitInTheSessionTests(Base):
             with self.subTest(limit=limit):
                 path = self.transcript(TURN, retry(limit), TURN, retry("overloaded"), ERROR_END)
                 self.assertEqual(d.classify_session(path), cause)
-        # Killed while still retrying overloads, after a recovered limit: a resource constraint too.
+        # Killed while still retrying overloads, after a recovered limit: A6.11 (the owner's decision of 2026-12-02,
+        # "No, timeouts stay scored"): a killed session keeps A6.9's rules, so its trailing retries decide: timeout.
         self.assertEqual(d.classify_session(self.transcript(TURN, retry("rate_limit"), TURN, retry("overloaded"))),
-                         "rate_limit")
+                         "timeout")
 
     def test_without_a_limit_the_outage_stands_and_a_clean_end_stays_clean(self):
         self.assertEqual(d.classify_session(self.transcript(TURN, retry("overloaded"), TURN, retry("overloaded"),

@@ -198,9 +198,13 @@ def classify_session(transcript):
       * a resource constraint decides over an outage: any usage-limit or rate-limit retry, or such a result text,
         makes the session a resource constraint, never an external_outage, whatever came last.
     A6.10 (the owner's decision of 2026-12-02, "Any limit in the session (Recommended)"): such a retry ANYWHERE in a
-    session that ended on an error or was killed decides, not only after its last turn: a limit the session
-    recovered from, followed later by a provider outage, makes it a resource constraint, never replaced. A session
-    that ended cleanly stays clean (None): a recovered limit never closes a block whose session finished."""
+    session that ended on an error decides, not only after its last turn: a limit the session recovered from,
+    followed later by a provider outage, makes it a resource constraint, never replaced. A session that ended cleanly
+    stays clean (None): a recovered limit never closes a block whose session finished.
+    A6.11 (the owner's decision of 2026-12-02, "No, timeouts stay scored (Recommended)"): a session the timeout
+    killed (no result event) keeps A6.9's rules: still retrying at the kill, it is an interruption (`timeout`), or a
+    resource constraint if those trailing retries are limits; otherwise a scored timeout (None), even after an earlier
+    recovered limit."""
     if not os.path.isfile(transcript):
         return None
     events, bad = cc_adapter.read_events(transcript, allow_truncated_tail=True)
@@ -211,7 +215,9 @@ def classify_session(transcript):
     retries = [(i, str(e.get("error"))) for i, e in enumerate(events)
                if e.get("type") == "system" and e.get("subtype") == "api_retry"]
     trailing = [err for i, err in retries if i > last_turn]
-    anywhere = [err for _, err in retries]  # A6.10: the whole session (the owner's decision of 2026-12-02)
+    # A6.10: the whole session of one that ended on an error; A6.11: only the trailing retries of a killed one (the
+    # owner's decisions of 2026-12-02).
+    anywhere = [err for _, err in retries] if result is not None else trailing
     text = result.get("result") if isinstance(result, dict) and isinstance(result.get("result"), str) else ""
     if result is not None and (result.get("is_error") is not True or cc_adapter.result_outcome(result) is not None):
         return None  # a clean end, a turn limit, or a result the CLI did not mark as an error
