@@ -94,7 +94,8 @@ class F1MillisecondsTests(Base):
         self.assertTrue(oe.eligible(good, self.b1, att))
         late = copy.deepcopy(good)
         late["incident"]["started_utc"] = "2026-11-27T10:34:02Z"
-        self.assertFalse(oe.eligible(late, self.b1, att))
+        with self.assertRaises(oe.EvidenceRefused):  # A6.11 (F4): it contradicts its own raw incident: refused
+            oe.eligible(late, self.b1, att)
 
 
 class F2BindingTests(Base):
@@ -514,7 +515,9 @@ class F9TypeTests(Base):
         for name, record in bad.items():
             with self.subTest(case=name):
                 # A6.10 (GPT round 4, 1.1): an unreadable raw incident is refused as unreadable, never a verdict.
-                expected = "outage evidence is unreadable" if name == "a duplicate key" else "not replacement-eligible"
+                # A6.11 (F4): a malformed record is refused too, never a not_eligible verdict.
+                expected = "outage evidence is unreadable" if name == "a duplicate key" else \
+                    "not replacement-eligible|outage evidence is refused"
                 with self.assertRaisesRegex(ValueError, expected):
                     self.replace(log, record)
         # The command line keeps its exit codes: 1 for a malformed record, never a traceback. A6.9 (G2): 1 for the
@@ -522,7 +525,8 @@ class F9TypeTests(Base):
         log_path, ev_path = self.path("cli-log"), self.path("cli-ev")
         td.write_log(log_path, self.sched, self.cut(self.b1, "external_outage"))
         twice = json.dumps(good)[:-1] + ', "block": ' + json.dumps(good["block"]) + "}"  # a repeated key
-        for record, code in ((bad["source=['cli']"], 1), (good, 1), (twice, 2)):
+        # A6.11 (F4): a malformed record is refused (exit 2); the good one is not eligible (1: unverified attestation).
+        for record, code in ((bad["source=['cli']"], 2), (good, 1), (twice, 2)):
             with open(ev_path, "w") as h:
                 h.write(record) if isinstance(record, str) else json.dump(record, h)
             proc = subprocess.run([sys.executable, os.path.join(HARNESS, "outage_evidence.py"), "verify",
@@ -536,7 +540,8 @@ class F10WeakTestTests(Base):
 
     def test_the_error_is_not_before_the_attempt(self):
         att = fx.attempt()  # 10:00 to 10:20; the incident runs 09:30 to 12:00
-        self.assertFalse(oe.eligible(fx.evidence(self.b1, error_at="2026-12-01T09:45:00Z"), self.b1, att))
+        with self.assertRaises(oe.EvidenceRefused):  # A6.11 (F4): an error before its own session: refused
+            oe.eligible(fx.evidence(self.b1, error_at="2026-12-01T09:45:00Z"), self.b1, att)
         self.assertTrue(oe.eligible(fx.evidence(self.b1, error_at="2026-12-01T10:00:00Z"), self.b1, att))
 
     def test_a_raw_time_without_a_time_zone_is_refused(self):
@@ -546,7 +551,8 @@ class F10WeakTestTests(Base):
                 raw = json.loads(fx.raw_incident())
                 raw["incident"][field] = raw["incident"][field].rstrip("Z")
                 rec = fx.evidence(self.b1, raw=json.dumps(raw))
-                self.assertFalse(oe.eligible(rec, self.b1, att))
+                with self.assertRaises(oe.EvidenceRefused):  # A6.11 (F4): a malformed raw time: refused
+                    oe.eligible(rec, self.b1, att)
 
     def test_the_help_names_the_a6_causes(self):
         for args in ([], ["classify"]):

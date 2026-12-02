@@ -136,9 +136,14 @@ class EvidenceTests(Base):
             "a rate limit": (good, dict(att, cause="rate_limit")),
             "an interruption": (good, dict(att, cause="operator_cancel")),
             "a STOP cut": (good, dict(att, state="stopped", cause="stop")),
-            "a rate-limit error type": (edit(good, ("run_error", "error_type"), "rate_limit_error"), att),
-            "HTTP 429": (edit(good, ("run_error", "http_status"), 429), att),
-            "a generic error": (edit(good, ("run_error", "error_type"), "error"), att),
+            # A6.11 (F4): a consistent record (its claim's terminal error is the same error) is not eligible; the
+            # same error edited into run_error alone contradicts the claim and is refused.
+            "a rate-limit error type": (fx.evidence(b, error_type="rate_limit_error"), att),
+            "HTTP 429": (fx.evidence(b, http_status=429), att),
+            "a generic error": (fx.evidence(b, error_type="error"), att),
+            "a rate-limit error type the claim does not show": (edit(good, ("run_error", "error_type"),
+                                                                     "rate_limit_error"), att),
+            "HTTP 429 the claim does not show": (edit(good, ("run_error", "http_status"), 429), att),
             "an unknown source": (edit(good, ("run_error", "source"), "runner"), att),
             "a CLI error without its run": (edit(good, ("run_id",), None), att),
             "a malformed run id": (edit(good, ("run_id",), "r-1"), att),
@@ -172,14 +177,21 @@ class EvidenceTests(Base):
             "not a record": ([], att),
             "no attempt": (good, None),
         }
+        # A6.11 (breaker 5, F4): an internally consistent record whose facts do not qualify is not eligible; a record
+        # that is malformed, unreadable or contradicts itself or a source it is bound to is refused (EvidenceRefused),
+        # never a verdict, so editing evidence never chooses `not_replaced`.
+        not_eligible = {"a usage limit", "a rate limit", "an interruption", "a STOP cut", "a rate-limit error type",
+                        "HTTP 429", "a generic error", "another provider", "an irrelevant component",
+                        "a window before the incident", "a window after the incident", "no attempt",
+                        "a replacement block"}
         for name, (record, attempt) in cases.items():
             with self.subTest(case=name):
                 block = b + "-R" if name == "a replacement block" else b
-                if name == "raw JSON that is not JSON":  # A6.10 (1.1): unreadable is refused, never just not eligible
-                    with self.assertRaises(oe.EvidenceUnreadable):
+                if name in not_eligible:
+                    self.assertFalse(oe.eligible(record, block, attempt))
+                else:
+                    with self.assertRaises(oe.EvidenceRefused):
                         oe.eligible(record, block, attempt)
-                    continue
-                self.assertFalse(oe.eligible(record, block, attempt))
 
     def test_the_command_line(self):
         b1 = self.order[0]
@@ -231,8 +243,8 @@ class EligibilityTests(Base):
                                                          run_id=cited["run_id"]), "outage-type"),
                          (fx.for_attempt(log, b1, run_id=self.blocks[self.order[1]][0]["run_id"]), "not block"),
                          (fx.evidence(b1, run_id=cited["run_id"]), "the window")):
-            with self.subTest(replace_block=why):
-                with self.assertRaisesRegex(ValueError, "not replacement-eligible"):
+            with self.subTest(replace_block=why):  # A6.11 (F4): a malformed record is refused outright
+                with self.assertRaisesRegex(ValueError, "not replacement-eligible|outage evidence is refused"):
                     schedule.replace_block_verified(copy.deepcopy(sched), b1, "x", log, bad)
         usage = schedule.parse_block_log(self.log(self.cut(b1, "usage_limit"), name="usage"))
         with self.assertRaisesRegex(ValueError, "not replacement-eligible"):
@@ -249,8 +261,9 @@ class EligibilityTests(Base):
             with self.subTest(final_states=ok):
                 if ok:
                     schedule.final_block_states(final, sched, evidence, fx.listing(final))
-                else:  # A6.9 (B3a): no record is refused as missing
-                    with self.assertRaisesRegex(schedule.BlockLogError, "not replacement-eligible|evidence missing"):
+                else:  # A6.9 (B3a): no record is refused as missing; A6.11 (F4): another block's run is refused
+                    with self.assertRaisesRegex(schedule.BlockLogError,
+                                                "not replacement-eligible|evidence missing|cites a run that is not"):
                         schedule.final_block_states(final, sched, evidence, fx.listing(final))
         # The resolver: no log, no evidence, or evidence citing another block's run, is refused; the cited run's own
         # record shows the provider error (A6.7).

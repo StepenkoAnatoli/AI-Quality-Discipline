@@ -339,7 +339,15 @@ class EvidenceError(ValueError):
     """The evidence does not make the block replacement-eligible."""
 
 
-class EvidenceUnreadable(EvidenceError):
+class EvidenceRefused(EvidenceError):
+    """A6.11 (breaker 5, F4; GPT round 4 on design choice 9): a record that is malformed, or contradicts itself or a
+    source it is bound to (the block log, its cited run's claim, its own raw incident, its dispatch's GitHub record,
+    the listing, its signed fetch), or whose attestation a verifier rejects. Never a verdict: every reader refuses it,
+    so editing evidence can never make a block `not_replaced not_eligible`. A plain EvidenceError stays the reason an
+    internally consistent record is not eligible (its facts do not qualify, or, in part A, no verifier exists)."""
+
+
+class EvidenceUnreadable(EvidenceRefused):
     """The evidence (or its raw incident JSON) cannot be read one way only: not JSON, a repeated key, an integer
     longer than MAX_INT_DIGITS digits, a non-finite number, or nesting deeper than the parser allows (A6.9, B6)."""
 
@@ -349,24 +357,24 @@ MAX_INT_DIGITS = 32  # far beyond any ID, status or count the record holds; a lo
 
 def _utc(value, what):
     if not isinstance(value, str) or not _UTC.fullmatch(value):
-        raise EvidenceError(f"{what} is not YYYY-MM-DDTHH:MM:SSZ")
+        raise EvidenceRefused(f"{what} is not YYYY-MM-DDTHH:MM:SSZ")
     try:
         return datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
     except ValueError:
-        raise EvidenceError(f"{what} is not a real instant") from None
+        raise EvidenceRefused(f"{what} is not a real instant") from None
 
 
 def _status_time(value, what):
     """A status-page timestamp (ISO 8601 with an offset or Z), as a UTC instant floored to the whole second: the
     pages give milliseconds (e.g. 2026-11-27T10:34:01.796Z), the evidence and the block log whole seconds."""
     if not isinstance(value, str):
-        raise EvidenceError(f"the status page's {what} is missing")
+        raise EvidenceRefused(f"the status page's {what} is missing")
     try:
         parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
-        raise EvidenceError(f"the status page's {what} is not an ISO 8601 time") from None
+        raise EvidenceRefused(f"the status page's {what} is not an ISO 8601 time") from None
     if parsed.tzinfo is None:
-        raise EvidenceError(f"the status page's {what} has no time zone")
+        raise EvidenceRefused(f"the status page's {what} has no time zone")
     try:
         return parsed.astimezone(datetime.timezone.utc).replace(microsecond=0)
     except (OverflowError, ValueError):
@@ -478,107 +486,139 @@ def check_readable(record):
 def verify(record, block, attempt):
     """None when `record` makes `block`, whose attempt the block log shows as `attempt` (schedule.block_attempt:
     {"state", "cause", "start_utc", "end_utc"}), replacement-eligible; raises EvidenceError otherwise, and
-    EvidenceUnreadable (a refusal, never a verdict) for a record whose raw incident JSON is unreadable (A6.10)."""
+    EvidenceUnreadable (a refusal, never a verdict) for a record whose raw incident JSON is unreadable (A6.10).
+    A6.11 (breaker 5, F4): a record that is malformed, or contradicts itself or a source it is bound to, raises
+    EvidenceRefused, whatever else is true of it. Only a record with no contradiction is found not eligible: every
+    consistency check runs before the first reason it is not eligible is raised (`ineligible`)."""
     check_readable(record)  # A6.10 (1.1): first, whatever else is wrong with the record
-    # The cause decides: in a block log only a `cancelled` or `not_started` entry takes external_outage.
+    # The cause decides: in a block log only a `cancelled` or `not_started` entry takes external_outage. (The log
+    # decides here, before the record is read: the record cannot choose it.)
     if not isinstance(attempt, dict) or attempt.get("cause") != ELIGIBLE_CAUSE:
         cause = attempt.get("cause") if isinstance(attempt, dict) else None
         raise EvidenceError(f"block {block} closed with {cause!r}: only a block cancelled or kept from starting by a "
                             "verified external_outage is replaceable")
     if not isinstance(record, dict) or sorted(record) != sorted(KEYS):
-        raise EvidenceError(f"the evidence keys are not {list(KEYS)}")
+        raise EvidenceRefused(f"the evidence keys are not {list(KEYS)}")
     if record["kind"] != KIND or not _int(record["schema_version"]) or record["schema_version"] != SCHEMA_VERSION:
-        raise EvidenceError(f"the evidence is not an outage evidence record of schema {SCHEMA_VERSION}")
-    if record["block"] != block or block.endswith("-R"):  # callers name the block, a string
-        raise EvidenceError(f"the evidence is not for block {block} (only an original block is replaced)")
+        raise EvidenceRefused(f"the evidence is not an outage evidence record of schema {SCHEMA_VERSION}")
+    if record["block"] != block:  # callers name the block, a string
+        raise EvidenceRefused(f"the evidence is not for block {block}")
+    if block.endswith("-R"):  # the schedule's fact, not the record's: a replacement block is never itself replaced
+        raise EvidenceError(f"block {block} is a replacement: only an original block is replaced")
+    ineligible = []  # A6.11 (F4): why a consistent record is not eligible, raised once no contradiction is found
     err, inc, win = record["run_error"], record["incident"], record["window"]
-    if inc is None:
-        # A6.9 (B3a): "no matching incident" is a record whose incident is null: not eligible. (A missing record is no
-        # verdict at all: schedule.check_replacement_verdicts refuses it.)
-        raise EvidenceError("the evidence names no matching status-page incident")
     for value, keys, what in ((err, ERROR_KEYS, "run_error"), (inc, INCIDENT_KEYS, "incident"),
                               (win, WINDOW_KEYS, "window")):
+        if value is None and what == "incident":
+            continue
         if not isinstance(value, dict) or sorted(value) != sorted(keys):
-            raise EvidenceError(f"the evidence's {what} keys are not {list(keys)}")
+            raise EvidenceRefused(f"the evidence's {what} keys are not {list(keys)}")
+    if inc is None:
+        # A6.9 (B3a): "no matching incident" is a record whose incident is null: not eligible. (A missing record is no
+        # verdict at all: schedule.check_replacement_verdicts refuses it.) It cites no fetch either.
+        ineligible.append("the evidence names no matching status-page incident")
+        if record["provenance"] is not None:
+            raise EvidenceRefused("the evidence names no incident, so it has no fetch of one (its provenance is not "
+                                  "null)")
     source = err["source"]
     if not isinstance(source, str) or source not in PROVIDER_FOR_SOURCE:
-        raise EvidenceError("the run's error has an unknown source")
+        raise EvidenceRefused("the run's error has an unknown source")
     run_id = record["run_id"]
     if attempt["state"] == "not_started":
         # A block that never started has no run, and the CLI never ran: only a GitHub outage can be its cause.
         if run_id is not None or source != "github":
-            raise EvidenceError(f"block {block} never started: its evidence has run_id null and a GitHub source")
+            raise EvidenceRefused(f"block {block} never started: its evidence has run_id null and a GitHub source")
     elif not (isinstance(run_id, str) and _RUN_ID.fullmatch(run_id)):
-        raise EvidenceError(f"block {block} started: its evidence names the run whose error it cites")
+        raise EvidenceRefused(f"block {block} started: its evidence names the run whose error it cites")
     cited = record["cited_run"]
     if run_id is None:
         if cited is not None:
-            raise EvidenceError(f"block {block}'s evidence names no run, so it claims nothing about one")
+            raise EvidenceRefused(f"block {block}'s evidence names no run, so it claims nothing about one")
     else:
         _claim_shape(cited)
     if attempt["state"] != "not_started" and record["dispatch"] is not None:
-        raise EvidenceError(f"block {block} started: the dispatch record belongs to a block that never started")
+        raise EvidenceRefused(f"block {block} started: the dispatch record belongs to a block that never started")
     status = err["http_status"]
-    if err["error_type"] not in OUTAGE_ERROR_TYPES[source] \
-            or (status is not None and not (_int(status) and status in OUTAGE_HTTP_STATUS)):
-        raise EvidenceError("the run's error is not an outage-type error (a rate or usage limit, a timeout, a generic "
-                            "or an unknown error is never an outage)")
+    if not _text(err["error_type"]) or not (status is None or _int(status)):
+        # A6.11 (F4): a field of the wrong type is a malformed record, refused; a well-formed error that is not an
+        # outage is a fact, not eligible.
+        raise EvidenceRefused("the run's error type is not a string, or its HTTP status not null or an integer")
+    if err["error_type"] not in OUTAGE_ERROR_TYPES[source] or (status is not None and status not in OUTAGE_HTTP_STATUS):
+        ineligible.append("the run's error is not an outage-type error (a rate or usage limit, a timeout, a generic "
+                          "or an unknown error is never an outage)")
     if err["request_id"] is not None and not _text(err["request_id"]):
-        raise EvidenceError("the run's request ID is not null or a non-blank string")
+        raise EvidenceRefused("the run's request ID is not null or a non-blank string")
     error_at = _utc(err["utc"], "the run's error time")
+    # A6.7 (finding 2a): the window is the block attempt the block log records, not one the evidence chooses.
+    if not (same(win["start_utc"], attempt.get("start_utc")) and same(win["end_utc"], attempt.get("end_utc"))):
+        raise EvidenceRefused(f"the window is not block {block}'s attempt in the block log "
+                              f"({attempt.get('start_utc')} to {attempt.get('end_utc')})")
+    begin, end = _utc(win["start_utc"], "the window's start"), _utc(win["end_utc"], "the window's end")
+    if not begin <= error_at <= end:
+        raise EvidenceRefused("the run's error is not inside the block attempt")
     if run_id is not None:
-        _cited_run_shows_the_error(cited, source, error_at, err)
+        _cited_run_shows_the_error(cited, source, error_at, err, ineligible)
     if attempt["state"] == "not_started":
         _dispatch_shows_the_error(record["dispatch"], block, err, error_at, attempt)
+    if inc is not None:
+        _incident_shows_the_error(record, inc, source, error_at, attempt, ineligible)
+    if ineligible:
+        raise EvidenceError(ineligible[0])
+
+
+def _incident_shows_the_error(record, inc, source, error_at, attempt, ineligible):
+    """The cited incident: its fields are its own raw JSON's (refused otherwise), fetched as its provenance shows and
+    attested (G2); its provider, component and interval decide whether it is the run's outage (not eligible
+    otherwise)."""
     provider = inc["provider"]
+    if not isinstance(provider, str) or provider not in STATUS_HOSTS:
+        raise EvidenceRefused("the incident's provider is not one the record knows")
     if provider != PROVIDER_FOR_SOURCE[source]:
-        raise EvidenceError("the incident's provider does not match the run's error source")
+        ineligible.append("the incident's provider does not match the run's error source")
+    if not _text(inc["component"]):
+        raise EvidenceRefused("the incident's component is not a non-blank string")
     if inc["component"] not in RELEVANT_COMPONENTS[provider]:
-        raise EvidenceError("the incident's component is not one the run depends on")
+        ineligible.append("the incident's component is not one the run depends on")
     if not isinstance(inc["raw_json"], str):
-        raise EvidenceError("the incident's raw JSON is not the fetched text")
+        raise EvidenceRefused("the incident's raw JSON is not the fetched text")
     raw = loads(inc["raw_json"], "the incident's raw JSON")
     incident = raw.get("incident") if isinstance(raw, dict) else None
     if not isinstance(incident, dict) or not _text(inc["incident_id"]) or incident.get("id") != inc["incident_id"]:
-        raise EvidenceError("the raw JSON is not the cited incident")
+        raise EvidenceRefused("the raw JSON is not the cited incident")
     components = incident.get("components")
     if not isinstance(components, list) or inc["component"] not in [c.get("name") for c in components
                                                                     if isinstance(c, dict)]:
-        raise EvidenceError("the raw incident does not list the cited component")
+        raise EvidenceRefused("the raw incident does not list the cited component")
     started = _status_time(incident.get("started_at"), "started_at")
     if _utc(inc["started_utc"], "the incident's start") != started:
-        raise EvidenceError("the cited start is not the raw incident's started_at (to the second)")
+        raise EvidenceRefused("the cited start is not the raw incident's started_at (to the second)")
     resolved = incident.get("resolved_at")
     resolved = None if resolved is None else _status_time(resolved, "resolved_at")
     cited_end = None if inc["resolved_utc"] is None else _utc(inc["resolved_utc"], "the incident's end")
     if cited_end != resolved:
-        raise EvidenceError("the cited end is not the raw incident's resolved_at (to the second)")
-    # A6.7 (finding 2a): the window is the block attempt the block log records, not one the evidence chooses.
-    if (win["start_utc"], win["end_utc"]) != (attempt.get("start_utc"), attempt.get("end_utc")):
-        raise EvidenceError(f"the window is not block {block}'s attempt in the block log "
-                            f"({attempt.get('start_utc')} to {attempt.get('end_utc')})")
-    begin, end = _utc(win["start_utc"], "the window's start"), _utc(win["end_utc"], "the window's end")
-    if not begin <= error_at <= end:
-        raise EvidenceError("the run's error is not inside the block attempt")
+        raise EvidenceRefused("the cited end is not the raw incident's resolved_at (to the second)")
     # A6.7 (finding 2b): the error itself falls inside the incident (which then overlaps the attempt).
     if error_at < started or (resolved is not None and error_at > resolved):
-        raise EvidenceError("the run's error is not inside the incident")
-    # A6.9 (G2): where the incident JSON came from, as a signed fetch shows it; then its attestation, unverified in
-    # part A, so no record is eligible before part B.
+        ineligible.append("the run's error is not inside the incident")
+    # A6.9 (G2): where the incident JSON came from, as a signed fetch shows it; then its attestation. A6.11 (F4): in
+    # part A no verifier exists, so the record is not eligible (UNVERIFIED_ATTESTATION); a verification that ran and
+    # failed refuses it (part B).
     _provenance_shows_the_fetch(record["provenance"], inc, provider, attempt)
     problem = attestation_problem(record["provenance"])
-    if problem:
-        raise EvidenceError(problem)
+    if problem == UNVERIFIED_ATTESTATION:
+        ineligible.append(problem)
+    elif problem:
+        raise EvidenceRefused(f"the attestation failed verification: {problem}")
 
 
 def _claim_shape(cited):
     if not isinstance(cited, dict) or sorted(cited) != sorted(CITED_RUN_KEYS):
-        raise EvidenceError(f"the evidence's cited_run claim keys are not {list(CITED_RUN_KEYS)}")
+        raise EvidenceRefused(f"the evidence's cited_run claim keys are not {list(CITED_RUN_KEYS)}")
     for key in ("run_status_sha256", "transcript_sha256"):
         if cited[key] is not None and not (isinstance(cited[key], str) and _SHA256.fullmatch(cited[key])):
-            raise EvidenceError(f"the cited run's {key} is not null or a SHA-256")
+            raise EvidenceRefused(f"the cited run's {key} is not null or a SHA-256")
     if cited["recorded_cause"] not in RECORDED_CAUSES or cited["session_end"] not in SESSION_ENDS:
-        raise EvidenceError("the cited run's recorded cause or session end is not one capture_facts gives")
+        raise EvidenceRefused("the cited run's recorded cause or session end is not one capture_facts gives")
     for key in ("session_started_utc", "session_ended_utc"):
         if cited[key] is not None:
             _utc(cited[key], f"the cited run's {key}")
@@ -588,51 +628,53 @@ def _claim_shape(cited):
                            or not (te["http_status"] is None or _int(te["http_status"]))
                            or not (te["request_id"] is None or _text(te["request_id"]))
                            or not (te["utc"] is None or (isinstance(te["utc"], str) and _UTC.fullmatch(te["utc"])))):
-        raise EvidenceError(f"the cited run's terminal_error is not null or an object of {list(TERMINAL_ERROR_KEYS)}")
+        raise EvidenceRefused(f"the cited run's terminal_error is not null or an object of {list(TERMINAL_ERROR_KEYS)}")
 
 
-def _cited_run_shows_the_error(cited, source, error_at, err):
+def _cited_run_shows_the_error(cited, source, error_at, err, ineligible):
     """A6.9 (B1, G4, B2): the cited run's own record and transcript show the error the evidence cites, by the claim
     the record carries (checked against the capture wherever it can be read: claim_problem). A run with no record is
-    a runner loss, and a GitHub source for a run that started cannot be shown yet: neither is eligible."""
+    a runner loss, and a GitHub source for a run that started cannot be shown yet: neither is eligible. A6.11 (F4): a
+    claim that contradicts the run's error (outside its session, or not its terminal error) is refused; the reasons
+    a consistent claim is not eligible go to `ineligible`."""
     if cited["recorded_cause"] == "no_record":
-        raise EvidenceError("its cited run has no record of its own (a runner loss): never replaced")
-    if source == "github":
+        ineligible.append("its cited run has no record of its own (a runner loss): never replaced")
+    elif source == "github":
         # A6.9 (B2): no field the harness records today shows a GitHub-caused failure of a run: run-status.json,
         # export-checks.json, driver-result.json and the transcript describe the session and the launcher, and a run
-        # GitHub cut leaves no record at all (a runner loss). Refused until part B adds such a field
+        # GitHub cut leaves no record at all (a runner loss). Not eligible until part B adds such a field
         # (GITHUB_RUN_FAILURE_FIELD) and its check here.
-        raise EvidenceError("a GitHub-sourced outage of a block that started is not eligible: no field the harness "
-                            f"records shows a GitHub-caused failure of its run (part B: {GITHUB_RUN_FAILURE_FIELD})")
-    if source == "cli":
+        ineligible.append("a GitHub-sourced outage of a block that started is not eligible: no field the harness "
+                          f"records shows a GitHub-caused failure of its run (part B: {GITHUB_RUN_FAILURE_FIELD})")
+    elif cited["recorded_cause"] != "provider_error":
         # The provider error run_status.py records when a session ends on one, and a transcript that ended on an
         # outage-type error: exactly when the block runner cancels with external_outage (stage1_dispatch.after_run).
-        if cited["recorded_cause"] != "provider_error":
-            raise EvidenceError(f"its cited run's own record shows {cited['recorded_cause']}, not the provider error "
-                                "a session that ended on an outage records")
-        if cited["session_end"] != "external_outage":
-            raise EvidenceError(f"its cited run's transcript shows {cited['session_end'] or 'no session-ending error'}"
-                                ", not a session that ended on an outage-type error")
-        if cited["run_status_sha256"] is None or cited["transcript_sha256"] is None:
-            raise EvidenceError("its cited run's claim names no run status or no transcript")
+        ineligible.append(f"its cited run's own record shows {cited['recorded_cause']}, not the provider error a "
+                          "session that ended on an outage records")
+    elif cited["session_end"] != "external_outage":
+        ineligible.append(f"its cited run's transcript shows {cited['session_end'] or 'no session-ending error'}, "
+                          "not a session that ended on an outage-type error")
+    elif cited["run_status_sha256"] is None or cited["transcript_sha256"] is None:
+        ineligible.append("its cited run's claim names no run status or no transcript")
+    if source != "cli":
+        return
     # The run's own session times, written on the runner (never the block log's, which the operator writes).
     if cited["session_started_utc"] is None or cited["session_ended_utc"] is None:
-        raise EvidenceError("its cited run's own record gives no session start and end to bind the error to")
-    if not _utc(cited["session_started_utc"], "session start") <= error_at <= \
+        ineligible.append("its cited run's own record gives no session start and end to bind the error to")
+    elif not _utc(cited["session_started_utc"], "session start") <= error_at <= \
             _utc(cited["session_ended_utc"], "session end"):
-        raise EvidenceError("the run's error is not inside its cited run's own session (the run's recorded times)")
-    if source == "cli":
-        # A6.10 (GPT round 4, 1.5): the run's error is the session's actual terminal error, as its capture shows it
-        # (the claim, checked against the capture wherever it can be read), never only a time inside the session.
-        te = cited["terminal_error"]
-        if te is None or te["error_type"] is None or te["http_status"] is None or te["utc"] is None:
-            raise EvidenceError("its cited run's capture does not establish the actual terminal error (its type, HTTP "
-                                "status and time), so the run's error cannot be bound to it (part B: the transcript's "
-                                f"terminal error event carries {sorted(TERMINAL_ERROR_FIELDS.values())})")
-        if not same([err["error_type"], err["http_status"], err["request_id"], err["utc"]],
-                    [te["error_type"], te["http_status"], te["request_id"], te["utc"]]):
-            raise EvidenceError("the run's error is not its cited run's actual terminal error (its type, HTTP status, "
-                                "request ID and time, as the capture shows them)")
+        raise EvidenceRefused("the run's error is not inside its cited run's own session (the run's recorded times)")
+    # A6.10 (GPT round 4, 1.5): the run's error is the session's actual terminal error, as its capture shows it
+    # (the claim, checked against the capture wherever it can be read), never only a time inside the session.
+    te = cited["terminal_error"]
+    if te is None or te["error_type"] is None or te["http_status"] is None or te["utc"] is None:
+        ineligible.append("its cited run's capture does not establish the actual terminal error (its type, HTTP "
+                          "status and time), so the run's error cannot be bound to it (part B: the transcript's "
+                          f"terminal error event carries {sorted(TERMINAL_ERROR_FIELDS.values())})")
+    elif not same([err["error_type"], err["http_status"], err["request_id"], err["utc"]],
+                  [te["error_type"], te["http_status"], te["request_id"], te["utc"]]):
+        raise EvidenceRefused("the run's error is not its cited run's actual terminal error (its type, HTTP status, "
+                              "request ID and time, as the capture shows them)")
 
 
 def _provenance_shows_the_fetch(provenance, inc, provider, attempt):
@@ -642,10 +684,10 @@ def _provenance_shows_the_fetch(provenance, inc, provider, attempt):
     the block's verdict entry (when the log has one); and the attestation reference names a bundle, the workflow run
     that produced it, and that workflow's path and commit."""
     if provenance is None:
-        raise EvidenceError("the evidence has no provenance: the incident JSON must come from a signed fetch by part "
+        raise EvidenceRefused("the evidence has no provenance: the incident JSON must come from a signed fetch by part "
                             "B's gated job (A6.9, G2); page.url inside the JSON proves nothing")
     if not isinstance(provenance, dict) or sorted(provenance) != sorted(PROVENANCE_KEYS):
-        raise EvidenceError(f"the evidence's provenance keys are not {list(PROVENANCE_KEYS)}")
+        raise EvidenceRefused(f"the evidence's provenance keys are not {list(PROVENANCE_KEYS)}")
     url = provenance["request_url"]
     try:
         parts = urllib.parse.urlsplit(url) if isinstance(url, str) else None
@@ -656,28 +698,28 @@ def _provenance_shows_the_fetch(provenance, inc, provider, attempt):
     if parts is None or parts.scheme != "https" or port is not None or parts.username or parts.password \
             or parts.query or parts.fragment or parts.hostname not in STATUS_HOSTS[provider] \
             or parts.netloc != parts.hostname:
-        raise EvidenceError("the fetch's request URL is not on an allowed official status host of the provider")
+        raise EvidenceRefused("the fetch's request URL is not on an allowed official status host of the provider")
     if not _INCIDENT_ID.fullmatch(incident_id) or parts.path != INCIDENT_API_PATH.format(incident_id):
-        raise EvidenceError("the fetch's request URL is not the official per-incident API URL of the cited incident")
+        raise EvidenceRefused("the fetch's request URL is not the official per-incident API URL of the cited incident")
     fetched = _utc(provenance["fetched_utc"], "the fetch time")
     if attempt.get("end_utc") is None or fetched < _utc(attempt["end_utc"], "the attempt's end"):
-        raise EvidenceError("the incident was fetched before the block attempt closed")
+        raise EvidenceRefused("the incident was fetched before the block attempt closed")
     if attempt.get("verdict_utc") is not None and fetched > _utc(attempt["verdict_utc"], "the verdict's time"):
-        raise EvidenceError("the incident was fetched after the block's replacement verdict was logged")
+        raise EvidenceRefused("the incident was fetched after the block's replacement verdict was logged")
     digest = provenance["response_sha256"]
     if not (isinstance(digest, str) and _SHA256.fullmatch(digest)) \
             or hashlib.sha256(inc["raw_json"].encode("utf-8")).hexdigest() != digest:
-        raise EvidenceError("the archived response's SHA-256 is not the SHA-256 of the raw JSON the record carries")
+        raise EvidenceRefused("the archived response's SHA-256 is not the SHA-256 of the raw JSON the record carries")
     att = provenance["attestation"]
     if not isinstance(att, dict) or sorted(att) != sorted(ATTESTATION_KEYS):
-        raise EvidenceError(f"the attestation reference keys are not {list(ATTESTATION_KEYS)}")
+        raise EvidenceRefused(f"the attestation reference keys are not {list(ATTESTATION_KEYS)}")
     if not (isinstance(att["bundle_sha256"], str) and _SHA256.fullmatch(att["bundle_sha256"])):
-        raise EvidenceError("the attestation bundle's digest is not a SHA-256")
+        raise EvidenceRefused("the attestation bundle's digest is not a SHA-256")
     if not (_int(att["workflow_run_id"]) and att["workflow_run_id"] > 0):
-        raise EvidenceError("the attestation's workflow run ID is not a positive integer")
+        raise EvidenceRefused("the attestation's workflow run ID is not a positive integer")
     if not (isinstance(att["workflow_path"], str) and _WORKFLOW_PATH.fullmatch(att["workflow_path"])) \
             or not (isinstance(att["workflow_commit"], str) and _HEX40.fullmatch(att["workflow_commit"])):
-        raise EvidenceError("the attestation does not name a workflow path and a 40-hex commit")
+        raise EvidenceRefused("the attestation does not name a workflow path and a 40-hex commit")
 
 
 # ------------------------------------------------------------------ where part B's attestation check plugs in
@@ -699,7 +741,10 @@ UNVERIFIED_ATTESTATION = ("the incident's attestation is unverified: part B veri
 
 def attestation_problem(provenance):
     """Why the attestation of a fetch (a provenance section that passed _provenance_shows_the_fetch) does not make
-    the archived incident JSON the official one, or None when it does. Part A: always unverified."""
+    the archived incident JSON the official one, or None when it does. A6.11 (breaker 5, F4): UNVERIFIED_ATTESTATION
+    when no verifier exists (part A: the record is not eligible); any other reason is a verification that ran and
+    failed (part B: the record is refused, never a verdict). Part A: always UNVERIFIED_ATTESTATION. Part B's
+    attestation covers the whole evidence record, not only the raw incident JSON."""
     verifier = _ATTESTATION_VERIFIER
     if verifier is None:
         return UNVERIFIED_ATTESTATION
@@ -712,23 +757,23 @@ def _dispatch_shows_the_error(dispatch, block, err, error_at, attempt):
     at a time inside the dispatch's own interval (GitHub's times, never the block log's, which the operator writes),
     after the block became due."""
     if not isinstance(dispatch, dict) or sorted(dispatch) != sorted(DISPATCH_KEYS):
-        raise EvidenceError(f"block {block} never started: its evidence needs the dispatch's own GitHub record "
+        raise EvidenceRefused(f"block {block} never started: its evidence needs the dispatch's own GitHub record "
                             f"({list(DISPATCH_KEYS)})")
     if dispatch["environment"] != STAGE1_ENV_PREFIX + block:
-        raise EvidenceError(f"the dispatch record is not block {block}'s environment")
+        raise EvidenceRefused(f"the dispatch record is not block {block}'s environment")
     for key in ("deployment_id", "workflow_run_id"):
         if not (_int(dispatch[key]) and dispatch[key] > 0):
-            raise EvidenceError(f"the dispatch record's {key} is not a positive integer")
+            raise EvidenceRefused(f"the dispatch record's {key} is not a positive integer")
     if not (_int(dispatch["run_attempt"]) and dispatch["run_attempt"] == 1):
-        raise EvidenceError("the dispatch record is not the workflow run's first attempt (run_attempt 1)")
+        raise EvidenceRefused("the dispatch record is not the workflow run's first attempt (run_attempt 1)")
     if dispatch["failure_type"] != err["error_type"] or dispatch["failure_utc"] != err["utc"]:
-        raise EvidenceError("the cited error is not the dispatch record's own failure (its type and time)")
+        raise EvidenceRefused("the cited error is not the dispatch record's own failure (its type and time)")
     created = _utc(dispatch["created_utc"], "the dispatch's creation")
     completed = _utc(dispatch["completed_utc"], "the dispatch's completion")
     if not created <= error_at <= completed:
-        raise EvidenceError("the error is not inside the dispatch's own interval (GitHub's times)")
+        raise EvidenceRefused("the error is not inside the dispatch's own interval (GitHub's times)")
     if created < _utc(attempt.get("start_utc"), "the attempt's start"):
-        raise EvidenceError("the dispatch was created before its block became due in the block log")
+        raise EvidenceRefused("the dispatch was created before its block became due in the block log")
 
 
 def eligible(record, block, attempt):
@@ -736,7 +781,7 @@ def eligible(record, block, attempt):
     an unreadable record raises EvidenceUnreadable, as it does from verify; it is never just False."""
     try:
         verify(record, block, attempt)
-    except EvidenceUnreadable:
+    except EvidenceRefused:  # A6.11: unreadable, malformed or contradicting: refused, never just False
         raise
     except EvidenceError:
         return False
@@ -764,6 +809,9 @@ def main(argv=None):
         verify(record, args.block, schedule.block_attempt(log, args.block))
     except EvidenceUnreadable as exc:  # the raw incident JSON (B6): unreadable, exit 2, never a traceback
         print(f"outage evidence: unreadable: {exc}")
+        return 2
+    except EvidenceRefused as exc:  # A6.11 (F4): malformed or contradicting: refused (exit 2), never NOT ELIGIBLE
+        print(f"outage evidence: refused: {exc}")
         return 2
     except EvidenceError as exc:
         print(f"outage evidence: NOT ELIGIBLE: {exc}")

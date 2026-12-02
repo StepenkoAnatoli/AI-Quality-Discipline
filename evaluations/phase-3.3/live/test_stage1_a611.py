@@ -21,6 +21,7 @@ import stage1_dispatch as d  # noqa: E402
 import stage1_inputs as si  # noqa: E402
 import stage1_record as s1  # noqa: E402
 import test_stage1_a610 as a610  # noqa: E402  (its fixtures; its tests are not re-run from here)
+import test_stage1_a69 as a69  # noqa: E402  (its fixtures, likewise)
 import test_stage1_dispatch as td  # noqa: E402
 import test_stage1_schedule as ts  # noqa: E402
 
@@ -483,6 +484,131 @@ class AttemptsFromTheStoresTests(a610.Base):
             record = json.load(h)
         self.assertEqual(record["blocks"][b], "resolved")
         self.assertEqual(record["summary"]["infrastructure_invalid_attempts"], 0)
+
+
+class RefusedNeverAVerdictTests(a69.OutageStage):
+    """F4: any readable edit of a field nothing bound turned an eligible block's computed verdict into `not_replaced
+    not_eligible`, which every reader accepted, so the operator chose (against owner decision 5). A6.11: a record that
+    contradicts itself or a source it is bound to is refused by every reader (EvidenceRefused), whatever else is true
+    of it; only a consistent record whose facts do not qualify is not eligible. With the test-only attestation hook
+    (a6_fixtures), which accepts the honest records as part B's verifier would."""
+
+    def refused_everywhere(self, log, sched, records, why):
+        with self.assertRaisesRegex(schedule.BlockLogError, f"outage evidence is refused: .*{why}.*never a "
+                                                            "not_eligible verdict"):
+            schedule.final_block_states(log, sched, records, fx.listing(log))
+
+    def verify_cli(self, record, block):
+        log_path = self.path(f"log-cli-{len(os.listdir(self.tmp))}")
+        with open(log_path, "wb") as h:
+            h.write(self.log_bytes)
+        proc = cli(oe.__file__, "verify", "--evidence", self.dump(f"ev-cli-{len(os.listdir(self.tmp))}.json", record),
+                   "--block-log", log_path, "--block", block)
+        return proc.returncode, proc.stdout
+
+    def test_the_breakers_dispatch_edits_are_refused(self):
+        b = self.order[0]
+        log = self.log(td.skipped(b, replaced=False) + [s for x in self.order[1:] for s in td.ran(x)])
+        record = fx.for_attempt(log, b)  # an eligible record of a block a GitHub outage kept from starting
+        self.assertIsNone(schedule.eligibility_problem(log, {b: record}, b, self.sched))
+        with self.assertRaisesRegex(schedule.BlockLogError, "the verdict is computed, never chosen"):
+            schedule.final_block_states(log, self.sched, {b: record}, fx.listing(log))
+        # Outside the tests no verifier exists (part A): the same honest record is not eligible, exit 1.
+        self.assertEqual(self.verify_cli(record, b)[0], 1)
+        for key, value, why in (("run_attempt", 2, "first attempt"), ("workflow_run_id", 0, "workflow_run_id"),
+                                ("completed_utc", "2026-01-01T00:00:00Z", "dispatch's own interval")):
+            edited = copy.deepcopy(record)
+            edited["dispatch"][key] = value
+            with self.subTest(dispatch=key):
+                with self.assertRaisesRegex(oe.EvidenceRefused, why):
+                    oe.verify(edited, b, schedule.block_attempt(log, b))
+                self.refused_everywhere(log, self.sched, {b: edited}, why)
+                code, out = self.verify_cli(edited, b)
+                self.assertEqual(code, 2, out)
+                self.assertIn("outage evidence: refused:", out)
+
+    def test_a_cli_records_error_that_is_not_its_claims_is_refused_by_every_reader(self):
+        verdict = ("not_replaced", self.order[0], "not_eligible", None)
+        for field, value in (("request_id", "req_another"), ("error_type", "api_error"), ("http_status", 503),
+                             ("utc", None)):
+            with self.subTest(run_error=field):
+                sched, log, store, scores, ev, head = self.stage(verdict)
+                b = self.b
+                self.assertIsNone(schedule.eligibility_problem(log, ev, b, sched))  # honest: replaced, not this
+                if value is None:  # a second later, still inside the session and the attempt
+                    att = schedule.block_attempt(log, b)
+                    value = att["start_utc"][:-3] + "01Z"
+                ev[b]["run_error"][field] = value
+                answers = self.readers(sched, log, store, scores, ev, head)
+                self.assertEqual([k for k, v in answers.items() if v is None], [], answers)
+                for name in ("final_block_states", "resolver", "analyze", "gate"):
+                    self.assertIn("not its cited run's actual terminal error", answers[name], name)
+
+    def test_a_contradiction_is_refused_even_beside_a_fact_that_does_not_qualify(self):
+        b = self.order[0]
+        log = self.log(td.skipped(b, replaced=False) + [s for x in self.order[1:] for s in td.ran(x)])
+        att = schedule.block_attempt(log, b)
+        record = fx.for_attempt(log, b)
+        # A consistent record whose error is not an outage-type error (its dispatch failed the same way): not
+        # eligible, so `not_replaced not_eligible` is accepted.
+        generic = copy.deepcopy(record)
+        generic["run_error"]["error_type"] = generic["dispatch"]["failure_type"] = "startup_failure"
+        self.assertRegex(schedule.eligibility_problem(log, {b: generic}, b, self.sched), "not an outage-type error")
+        schedule.final_block_states(log, self.sched, {b: generic}, fx.listing(log))
+        # The same record with a contradiction too: refused, whichever check comes first.
+        both = copy.deepcopy(generic)
+        both["dispatch"]["run_attempt"] = 2
+        self.refused_everywhere(log, self.sched, {b: both}, "first attempt")
+        # A null incident is a fact (no matching incident): not eligible. Beside a contradiction, or with a fetch
+        # it cannot have, refused.
+        null = fx.no_incident(log, b)
+        self.assertRegex(schedule.eligibility_problem(log, {b: null}, b, self.sched), "no matching status-page")
+        schedule.final_block_states(log, self.sched, {b: null}, fx.listing(log))
+        for name, edit, why in (("a dispatch retried", ("dispatch", "run_attempt", 2), "first attempt"),
+                                ("a fetch of no incident", ("provenance", None, record["provenance"]),
+                                 "no fetch of one")):
+            bad = copy.deepcopy(null)
+            if edit[1] is None:
+                bad[edit[0]] = edit[2]
+            else:
+                bad[edit[0]][edit[1]] = edit[2]
+            with self.subTest(null_incident=name):
+                with self.assertRaises(oe.EvidenceRefused):
+                    oe.verify(bad, b, att)
+                self.refused_everywhere(log, self.sched, {b: bad}, why)
+        # An irrelevant component the raw incident does not list: refused, never "not one the run depends on".
+        other = copy.deepcopy(record)
+        other["incident"]["component"] = "Pages"
+        with self.assertRaisesRegex(oe.EvidenceRefused, "does not list the cited component"):
+            oe.verify(other, b, att)
+
+    def test_a_record_citing_another_blocks_run_is_refused(self):
+        sched, log, store, scores, ev, head = self.stage(("not_replaced", self.order[0], "not_eligible", None))
+        b = self.b
+        ev[b]["run_id"] = self.blocks[self.order[1]][0]["run_id"]  # its claim is then compared with no capture
+        ev[b]["cited_run"]["recorded_cause"] = "run_invalid"  # and it would be not eligible
+        self.refused_everywhere(log, sched, ev, "cites a run that is not block")
+        answers = self.readers(sched, log, store, scores, ev, head)
+        self.assertEqual([k for k, v in answers.items() if v is None], [], answers)
+
+    def test_no_verifier_is_not_eligible_and_a_failed_verification_is_refused(self):
+        b = self.order[0]
+        log = self.log(td.skipped(b, replaced=False) + [s for x in self.order[1:] for s in td.ran(x)])
+        att, record = schedule.block_attempt(log, b), fx.for_attempt(log, b)
+        hook = oe._ATTESTATION_VERIFIER
+        self.addCleanup(setattr, oe, "_ATTESTATION_VERIFIER", hook)
+        oe._ATTESTATION_VERIFIER = None  # part A: no verifier exists
+        self.assertEqual(oe.attestation_problem(record["provenance"]), oe.UNVERIFIED_ATTESTATION)
+        with self.assertRaises(oe.EvidenceError) as caught:
+            oe.verify(record, b, att)
+        self.assertNotIsInstance(caught.exception, oe.EvidenceRefused)
+        schedule.final_block_states(log, self.sched, {b: record}, fx.listing(log))  # not_replaced not_eligible
+        oe._ATTESTATION_VERIFIER = lambda provenance: "the bundle's signature does not verify"  # part B, failing
+        with self.assertRaisesRegex(oe.EvidenceRefused, "the attestation failed verification: the bundle's"):
+            oe.verify(record, b, att)
+        self.refused_everywhere(log, self.sched, {b: record}, "failed verification")
+        oe._ATTESTATION_VERIFIER = lambda provenance: None  # part B, passing
+        oe.verify(record, b, att)
 
 
 if __name__ == "__main__":

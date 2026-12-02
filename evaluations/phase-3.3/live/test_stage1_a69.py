@@ -1021,7 +1021,10 @@ class B5DeploymentListingTests(Base):
             with self.subTest(changed=key):
                 bad = copy.deepcopy(record)
                 bad["dispatch"][key] = value
-                with self.assertRaisesRegex(schedule.BlockLogError, "not its deployment in the listing"):
+                # A6.11 (F4): the record's own dispatch check (verify) may refuse it first, as created before the
+                # block became due; either way a refusal, never a verdict.
+                with self.assertRaisesRegex(schedule.BlockLogError,
+                                            "not its deployment in the listing|before its block became due"):
                     schedule.final_block_states(log, self.sched, {first: bad}, listing)
 
 
