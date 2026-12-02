@@ -177,7 +177,7 @@ def _dispatch_info(results, store, path, final_log=None, final_schedule=None):
     runs = sealed.get("runs") if isinstance(sealed, dict) else None
     if not isinstance(runs, list) or not all(isinstance(r, dict) for r in runs):
         raise ContractError(f"{store}: the sealed schedule has no runs")
-    if results["stop_file"] != os.path.exists(os.path.join(store, "sealed", "STOP")):
+    if not outage_evidence.same(results["stop_file"], os.path.exists(os.path.join(store, "sealed", "STOP"))):
         # A6.10 (GPT round 4, 1.4): the record says what the store holds, as results_record.build reads it.
         raise ContractError(f"{path}: stop_file is not what the store holds (STORE/sealed/STOP)")
     dispatch = {"schedule_sha256": results["schedule_sha256"], "bundle_sha256": results["bundle_sha256"],
@@ -249,10 +249,11 @@ def build(dispatches, scores_dir, final_log=None, final_schedule=None):
             stage1_record.check_timeout(run_id, res)
             cap = os.path.join(store, "captures", run_id)
             rebuilt = capture_record(cap, run, packed.get(run_id))
-            if rebuilt != res:
+            if not outage_evidence.same(rebuilt, res):  # A6.11 (F1): type-strict, never ==, where 1 == True
                 # A6.10 (GPT round 4, 1.4): every store kind, unconditionally: an entry that says `recorded: false`
                 # beside a recorded capture (or differs in any other field) would move a run out of the counts.
-                differ = sorted(k for k in set(rebuilt) | set(res) if rebuilt.get(k, "?") != res.get(k, "?"))
+                differ = sorted(k for k in set(rebuilt) | set(res) if not outage_evidence.same(rebuilt.get(k, "?"),
+                                                                                                 res.get(k, "?")))
                 raise ContractError(f"{run_id}: the results entry is not what its capture gives, as results_record.py "
                                     f"reads it ({', '.join(differ[:5])} differ): a results entry never contradicts its "
                                     "capture")

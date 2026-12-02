@@ -327,7 +327,8 @@ def claim_problem(record, facts):
     claim = record.get("cited_run") if isinstance(record, dict) else None
     if not isinstance(claim, dict):
         return None
-    differ = [k for k in CITED_RUN_KEYS if claim.get(k, "?") != facts.get(k)] + sorted(set(claim) - set(CITED_RUN_KEYS))
+    differ = [k for k in CITED_RUN_KEYS if not same(claim.get(k, "?"), facts.get(k))] \
+        + sorted(set(claim) - set(CITED_RUN_KEYS))
     if differ:
         return (f"the outage evidence's claim about its cited run {record.get('run_id')} does not match the run's "
                 f"capture ({', '.join(differ)} differ)")
@@ -419,6 +420,17 @@ def load(path, what="the outage evidence"):
     """loads() of a file's bytes. OSError (no such file) propagates."""
     with open(path, "rb") as handle:
         return loads(handle.read(), what)
+
+
+def same(a, b):
+    """A6.11 (breaker 5, F1): type-strict equality, for every value rebuilt from a source or recorded that is compared
+    with one supplied: the canonical JSON of both (sorted keys), so 1 is never True, 0 never False and 529.0 never
+    529, as Python's == would have them (a results entry `"recorded": 1` read as recorded by ==, and as not recorded
+    by the resolver's `is True`). Values that are not JSON are never the same."""
+    try:
+        return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+    except (TypeError, ValueError):
+        return False
 
 
 def _int(value):
@@ -594,8 +606,8 @@ def _cited_run_shows_the_error(cited, source, error_at, err):
             raise EvidenceError("its cited run's capture does not establish the actual terminal error (its type, HTTP "
                                 "status and time), so the run's error cannot be bound to it (part B: the transcript's "
                                 f"terminal error event carries {sorted(TERMINAL_ERROR_FIELDS.values())})")
-        if (err["error_type"], err["http_status"], err["request_id"], err["utc"]) != \
-                (te["error_type"], te["http_status"], te["request_id"], te["utc"]):
+        if not same([err["error_type"], err["http_status"], err["request_id"], err["utc"]],
+                    [te["error_type"], te["http_status"], te["request_id"], te["utc"]]):
             raise EvidenceError("the run's error is not its cited run's actual terminal error (its type, HTTP status, "
                                 "request ID and time, as the capture shows them)")
 

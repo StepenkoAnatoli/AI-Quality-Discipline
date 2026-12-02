@@ -1220,7 +1220,7 @@ def check_deployment_history(log, schedule, deployments, evidence=None, current=
             created = outage_evidence._status_time(dep.get("created_at"), "deployment created_at")
         except outage_evidence.EvidenceError:
             created = None
-        if dispatch.get("deployment_id") != dep.get("id") or created is None \
+        if not outage_evidence.same(dispatch.get("deployment_id"), dep.get("id")) or created is None \
                 or dispatch.get("created_utc") != created.strftime("%Y-%m-%dT%H:%M:%SZ"):
             raise BlockLogError(f"block {block}'s outage evidence names a dispatch that is not its deployment in the "
                                 "listing (its ID and created_at, GitHub's own time)")

@@ -740,7 +740,7 @@ def _check_capture_records(attempts):
         if not isinstance(entry, dict) or "capture_record" not in entry:
             raise ContractError(f"{run_id}: the attempt has no capture_record (stage1_inputs.py rebuilds the results "
                                 "entry from the run's capture, A6.10)")
-        if entry["capture_record"] != entry.get("results"):
+        if not outage_evidence.same(entry["capture_record"], entry.get("results")):  # A6.11 (F1): type-strict
             raise ContractError(f"{run_id}: the results entry is not what its capture gives (capture_record): a "
                                 "results entry never contradicts its capture (A6.10)")
 
