@@ -1,8 +1,11 @@
 """Regression tests for A6.10 (STAGE1-RECORD.md section 12): the fixes from GPT's review of a0915fc (round 4,
 findings 1.1 to 1.6) and the owner's decision of 2026-12-02, one class per finding. Offline: no model, no network;
 the status-page incidents are synthetic (a6_fixtures.py)."""
+import copy
 import json
 import os
+import shutil
+import subprocess
 import sys
 import unittest
 
@@ -10,8 +13,14 @@ LIVE = os.path.dirname(os.path.abspath(__file__))
 HARNESS = os.path.abspath(os.path.join(LIVE, "..", "..", "phase-3.2", "harness"))
 sys.path.insert(0, LIVE)
 sys.path.insert(0, HARNESS)
+import a6_fixtures as fx  # noqa: E402
+import analyze  # noqa: E402
+import outage_evidence as oe  # noqa: E402
+import schedule  # noqa: E402
 import stage1_dispatch as d  # noqa: E402
+import stage1_record as s1  # noqa: E402
 import test_stage1_a69 as a69  # noqa: E402  (its fixtures; its tests are not re-run from here)
+import test_stage1_dispatch as td  # noqa: E402
 
 
 class Base(a69.Base):
@@ -50,6 +59,173 @@ class AnyLimitInTheSessionTests(Base):
                                                             ERROR_END)), "external_outage")
         clean = {"type": "result", "subtype": "success", "is_error": False, "result": "done"}
         self.assertIsNone(d.classify_session(self.transcript(TURN, retry("rate_limit"), TURN, clean)))
+
+
+# A6.10 (1.1): each kind of text the one reader refuses (outage_evidence.loads).
+UNREADABLE = {
+    "a repeated key": '{"incident": {"id": "one", "id": "two"}}',
+    "malformed JSON": '{"incident": {"id": "one"',
+    "an over-long integer": '{"incident": {"id": "one", "n": 1' + "0" * 40 + "}}",
+    "NaN": '{"incident": {"id": "one", "n": NaN}}',
+    "nesting too deep": "[" * 100000 + "]" * 100000,
+}
+
+
+def cli(*args):
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    return subprocess.run([sys.executable, *args], capture_output=True, text=True, env=env)
+
+
+class UnreadableEvidenceRefusesTests(td.PerBlockStoreBase):
+    """1.1 (GPT round 4): EvidenceUnreadable is an EvidenceError, and eligibility_problem returned it as an ordinary
+    reason, so `not_replaced not_eligible` was accepted for a corrupted embedded incident. Now the verifier reads the
+    raw incident first, and every reader refuses an unreadable one; none computes a verdict from it. The calibration
+    block here is logged not_started by an external outage, with its verdict `not_replaced not_eligible` (GPT's test
+    gap 1: a logged negative verdict)."""
+
+    def bad(self, raw):
+        record = fx.for_attempt(self.log, self.calib)
+        record["incident"]["raw_json"] = raw
+        return dict(self.evidence, **{self.calib: record})
+
+    def readers(self, ev):
+        """{reader: its answer}: the refusal's text, or None when it accepts the stage."""
+        listing = fx.listing(self.log)
+        out = {}
+
+        def ask(name, fn):
+            try:
+                result = fn()
+                out[name] = "; ".join(result) or None if isinstance(result, list) else None
+            except (ValueError, analyze.AnalysisError) as exc:  # EvidenceUnreadable is a ValueError: named here
+                out[name] = ("EvidenceUnreadable: " if isinstance(exc, oe.EvidenceUnreadable) else "") + str(exc)
+        ask("eligibility_problem", lambda: schedule.eligibility_problem(self.log, ev, self.calib, self.sched) and None)
+        ask("check_replacement_verdicts", lambda: schedule.check_replacement_verdicts(self.log, ev, self.sched))
+        ask("final_block_states", lambda: schedule.final_block_states(self.log, self.sched, ev, listing) and None)
+        ask("block-events", lambda: d.block_events(self.log, self.sched, ev, listing) and None)
+        ask("replace-block", lambda: schedule.replace_block_verified(copy.deepcopy(self.sched), self.calib, "x",
+                                                                    self.log, ev[self.calib]))
+        approval = td.filled(d.build_approval(self.sched, td.pins(), td.fake_delivery()))
+        opened = self.log_bytes.split(b"\n", 1)[0] + b"\n"
+        ask("gate", lambda: d.check_dispatch(self.order_last, approval, self.sched, opened, self.log_bytes, listing,
+                                             outage_evidence=ev))
+        roots = [s.root for s in self.stores.values()]
+        ask("merge", lambda: d.merge(schedule.schedule_bytes(self.sched), self.log_bytes, roots,
+                                     self.path(f"m-{len(os.listdir(self.tmp))}"), ev, deployments=listing))
+        ask("resolver", lambda: s1.resolve(self.sched, self.attempts(), d.block_events(self.log, self.sched,
+                                                                                       self.evidence, listing),
+                                           outage_evidence_by_block=ev, block_log=self.log, deployments=listing))
+        ask("analyze", lambda: analyze.resolve_slots(self.sched, os.path.join(self.merged(), "captures"), self.scores,
+                                                     self.log, ev, listing))
+        return out
+
+    def merged(self):
+        """The analysis store, merged with the honest evidence."""
+        path = self.path("merged")
+        if not os.path.isdir(path):
+            d.merge(schedule.schedule_bytes(self.sched), self.log_bytes, [s.root for s in self.stores.values()],
+                    path, self.evidence, deployments=fx.listing(self.log))
+        return path
+
+    @property
+    def order_last(self):
+        return list(ts_blocks(self.sched))[-1]
+
+    def test_every_reader_refuses_an_unreadable_embedded_incident(self):
+        honest = self.readers(self.evidence)
+        self.assertEqual({k: v for k, v in honest.items() if k not in ("gate", "replace-block")},
+                         {k: None for k in honest if k not in ("gate", "replace-block")})
+        for kind, raw in UNREADABLE.items():
+            answers = self.readers(self.bad(raw))
+            for reader, answer in answers.items():
+                with self.subTest(kind=kind, reader=reader):
+                    self.assertRegex(answer or "", "unreadable")
+        with self.assertRaises(oe.EvidenceUnreadable):  # the verifier, before any other check
+            oe.verify(self.bad(UNREADABLE["a repeated key"])[self.calib], self.calib,
+                      schedule.block_attempt(self.log, self.calib))
+
+    def files(self, text):
+        """The command lines' inputs, with the outage evidence file's text as given."""
+        paths = {"ev": self.path(f"ev-{len(os.listdir(self.tmp))}.json")}
+        with open(paths["ev"], "w") as h:
+            h.write(text)
+        for name, data in (("log", self.log_bytes), ("sched", schedule.schedule_bytes(self.sched))):
+            paths[name] = self.path(f"{name}.bin")
+            with open(paths[name], "wb") as h:
+                h.write(data)
+        for name, value in (("deps", fx.listing(self.log)), ("attempts", self.attempts()),
+                            ("blocks", d.block_events(self.log, self.sched, self.evidence, fx.listing(self.log)))):
+            paths[name] = self.path(f"{name}.json")
+            with open(paths[name], "w") as h:
+                json.dump(value, h)
+        return paths
+
+    def command_lines(self, p):
+        """{command: (exit code, its output)} on the inputs `p`; nothing is written by a refused command."""
+        out_dir = self.path(f"out-{len(os.listdir(self.tmp))}")
+        os.makedirs(out_dir)
+        sched_copy = os.path.join(out_dir, "schedule.json")
+        shutil.copy(p["sched"], sched_copy)
+        runs = {
+            "verify": (os.path.join(HARNESS, "outage_evidence.py"), "verify", "--evidence", p["single"],
+                       "--block-log", p["log"], "--block", self.calib),
+            "replace-block": (os.path.join(HARNESS, "schedule.py"), "replace-block", "--schedule", sched_copy,
+                              "--block", self.calib, "--reason", "x", "--block-log", p["log"], "--outage-evidence",
+                              p["single"]),
+            "block-events": (os.path.join(LIVE, "stage1_dispatch.py"), "block-events", "--log", p["log"],
+                             "--schedule", p["sched"], "--out", os.path.join(out_dir, "events.json"),
+                             "--deployments", p["deps"], "--outage-evidence", p["ev"]),
+            "merge": (os.path.join(LIVE, "stage1_dispatch.py"), "merge", "--schedule", p["sched"], "--log", p["log"],
+                      "--out", os.path.join(out_dir, "merged"), "--deployments", p["deps"], "--outage-evidence",
+                      p["ev"], *[x for s in self.stores.values() for x in ("--store", s.root)]),
+            "stage1_record.py": (os.path.join(LIVE, "stage1_record.py"), "--schedule", p["sched"], "--attempts",
+                                 p["attempts"], "--blocks", p["blocks"], "--block-log", p["log"], "--deployments",
+                                 p["deps"], "--outage-evidence", p["ev"], "--out", os.path.join(out_dir, "rec.json")),
+            "analyze.py": (os.path.join(HARNESS, "analyze.py"), "--schedule", p["sched"], "--captures",
+                           os.path.join(self.merged(), "captures"), "--scores", self.scores, "--allow-incomplete",
+                           "--block-log", p["log"], "--deployments", p["deps"], "--outage-evidence", p["ev"],
+                           "--out", os.path.join(out_dir, "report.json")),
+        }
+        answers = {name: cli(*args) for name, args in runs.items()}
+        with open(sched_copy, "rb") as h:
+            self.assertEqual(h.read(), schedule.schedule_bytes(self.sched))  # replace-block appended nothing
+        self.assertEqual(os.listdir(out_dir), ["schedule.json"])
+        return {name: (proc.returncode, proc.stdout + proc.stderr) for name, proc in answers.items()}
+
+    def test_every_command_line_refuses_unreadable_evidence(self):
+        record = fx.for_attempt(self.log, self.calib)
+        good = json.dumps(dict(self.evidence, **{self.calib: record}))
+        file_level = {  # the evidence file itself
+            "a repeated key": good[:-1] + ", " + json.dumps(self.calib) + ": " + json.dumps(record) + "}",
+            "malformed JSON": good[:-2],
+            "an over-long integer": good[:-1] + ', "n": 1' + "0" * 40 + "}",
+            "NaN": good[:-1] + ', "n": NaN}',
+            "nesting too deep": "[" * 100000 + "]" * 100000,
+        }
+        embedded = {kind: json.dumps(self.bad(raw)) for kind, raw in UNREADABLE.items()}
+        refused = {"verify": 2, "replace-block": 1, "block-events": 1, "merge": 1, "stage1_record.py": 2,
+                   "analyze.py": 3}
+        for where, texts in (("the evidence file", file_level), ("the embedded incident", embedded)):
+            for kind, text in texts.items():
+                p = self.files(text)
+                try:
+                    single = json.dumps(json.loads(text)[self.calib])  # the record alone, for verify and replace-block
+                except (ValueError, RecursionError):
+                    single = text
+                p["single"] = self.path(f"single-{len(os.listdir(self.tmp))}.json")
+                with open(p["single"], "w") as h:
+                    h.write(single if where == "the embedded incident" else text)
+                for name, (code, output) in self.command_lines(p).items():
+                    with self.subTest(where=where, kind=kind, command=name):
+                        self.assertEqual(code, refused[name], output[-300:])
+                        self.assertRegex(output, "unreadable")
+
+
+def ts_blocks(sched):
+    out = {}
+    for r in sorted(sched["runs"], key=lambda r: r["order"]):
+        out.setdefault(r["block"], []).append(r)
+    return out
 
 
 if __name__ == "__main__":

@@ -357,16 +357,16 @@ def loads(data, what="the outage evidence"):
         try:
             data = bytes(data).decode("utf-8")
         except UnicodeDecodeError:
-            raise EvidenceUnreadable(f"{what} is not UTF-8") from None
+            raise EvidenceUnreadable(f"{what} is unreadable: not UTF-8") from None
     if not isinstance(data, str):
-        raise EvidenceUnreadable(f"{what} is not text")
+        raise EvidenceUnreadable(f"{what} is unreadable: not text")
     try:
         return json.loads(data, object_pairs_hook=_no_duplicates, parse_int=_parse_int, parse_float=_parse_float,
                           parse_constant=_no_constant)
     except EvidenceUnreadable as exc:
-        raise EvidenceUnreadable(f"{what}: {exc}") from None
+        raise EvidenceUnreadable(f"{what} is unreadable: {exc}") from None
     except (ValueError, RecursionError):
-        raise EvidenceUnreadable(f"{what} is not JSON (or nests too deeply to read)") from None
+        raise EvidenceUnreadable(f"{what} is unreadable: not JSON (or nested too deeply to read)") from None
 
 
 def load(path, what="the outage evidence"):
@@ -383,9 +383,22 @@ def _text(value):
     return isinstance(value, str) and value.strip() != ""
 
 
+def check_readable(record):
+    """A6.10 (GPT round 4, 1.1): raise EvidenceUnreadable when the record's raw incident JSON cannot be read one way
+    only (loads: a repeated key, malformed JSON, an integer of more than MAX_INT_DIGITS digits, NaN or Infinity,
+    nesting too deep). verify runs it before any other check, so an unreadable incident is never one more reason a
+    block is not eligible: every reader refuses it (schedule.eligibility_problem lets it through as a refusal)."""
+    inc = record.get("incident") if isinstance(record, dict) else None
+    raw = inc.get("raw_json") if isinstance(inc, dict) else None
+    if isinstance(raw, str):
+        loads(raw, "the incident's raw JSON")
+
+
 def verify(record, block, attempt):
     """None when `record` makes `block`, whose attempt the block log shows as `attempt` (schedule.block_attempt:
-    {"state", "cause", "start_utc", "end_utc"}), replacement-eligible; raises EvidenceError otherwise."""
+    {"state", "cause", "start_utc", "end_utc"}), replacement-eligible; raises EvidenceError otherwise, and
+    EvidenceUnreadable (a refusal, never a verdict) for a record whose raw incident JSON is unreadable (A6.10)."""
+    check_readable(record)  # A6.10 (1.1): first, whatever else is wrong with the record
     # The cause decides: in a block log only a `cancelled` or `not_started` entry takes external_outage.
     if not isinstance(attempt, dict) or attempt.get("cause") != ELIGIBLE_CAUSE:
         cause = attempt.get("cause") if isinstance(attempt, dict) else None

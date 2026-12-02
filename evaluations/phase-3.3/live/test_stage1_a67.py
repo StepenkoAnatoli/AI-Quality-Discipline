@@ -511,7 +511,9 @@ class F9TypeTests(Base):
         bad["a duplicate key"] = dup
         for name, record in bad.items():
             with self.subTest(case=name):
-                with self.assertRaisesRegex(ValueError, "not replacement-eligible"):
+                # A6.10 (GPT round 4, 1.1): an unreadable raw incident is refused as unreadable, never a verdict.
+                expected = "outage evidence is unreadable" if name == "a duplicate key" else "not replacement-eligible"
+                with self.assertRaisesRegex(ValueError, expected):
                     self.replace(log, record)
         # The command line keeps its exit codes: 1 for a malformed record, never a traceback. A6.9 (G2): 1 for the
         # good record too, since the command line never reaches the test-only attestation hook (part A).

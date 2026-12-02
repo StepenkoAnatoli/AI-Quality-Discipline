@@ -595,7 +595,10 @@ def replace_block_verified(schedule, block, reason, log, evidence):
     state, _ = log["state"].get(block, (None, None))
     if state not in ("cancelled", "not_started"):
         raise ValueError(f"block {block} is {state or 'not closed'} in the block log: not replaceable")
-    problem = eligibility_problem(log, {block: evidence}, block, schedule)
+    try:
+        problem = eligibility_problem(log, {block: evidence}, block, schedule)
+    except outage_evidence.EvidenceUnreadable as exc:  # A6.10 (1.1): refused, never a verdict
+        raise ValueError(f"block {block}'s outage evidence is unreadable: {exc}") from None
     if problem:
         raise ValueError(f"block {block} is not replacement-eligible: {problem}")
     return add_block_replacement(schedule, block, reason)
@@ -1110,9 +1113,14 @@ def cited_run_of(record, block, schedule):
 def eligibility_problem(log, evidence, block, schedule=None):
     """None when `block` is replacement-eligible: closed by an external outage in the log, its outage evidence record
     (evidence: {block: record}) verifying against its attempt there, and its cited run one of the block's (when the
-    schedule is given). Otherwise the reason. No record (no matching incident) is never eligible."""
+    schedule is given). Otherwise the reason. No record (no matching incident) is never eligible. A6.10 (GPT round 4,
+    1.1): an unreadable record (outage_evidence.EvidenceUnreadable, a subclass of EvidenceError) is never a reason: it
+    propagates, and every caller refuses it (check_replacement_verdicts, replace_block_verified), so corrupting the
+    evidence can never make a verdict not_eligible."""
     try:
         outage_evidence.verify(evidence.get(block), block, block_attempt(log, block))
+    except outage_evidence.EvidenceUnreadable:
+        raise
     except outage_evidence.EvidenceError as exc:
         return str(exc)
     return evidence_run_problem(evidence[block], block, schedule) if schedule is not None else None
@@ -1138,7 +1146,12 @@ def check_replacement_verdicts(log, evidence, schedule=None):
             raise BlockLogError(f"block {block} was closed by an external outage, but its outage evidence record is "
                                 "missing (evidence missing): its verdict is computed from the record, never from its "
                                 "absence")
-        problem = eligibility_problem(log, evidence, block, schedule)
+        try:
+            problem = eligibility_problem(log, evidence, block, schedule)
+        except outage_evidence.EvidenceUnreadable as exc:
+            # A6.10 (GPT round 4, 1.1): unreadable evidence refuses the log; it never makes a computed not_eligible.
+            raise BlockLogError(f"block {block}'s outage evidence is unreadable: {exc} (refused, never a "
+                                "not_eligible verdict)") from None
         if problem is None:
             expected = ("replaced", None) if replaced < MAX_REPLACEMENTS else ("not_replaced", "cap_reached")
         else:
