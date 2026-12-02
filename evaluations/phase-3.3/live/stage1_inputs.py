@@ -247,6 +247,13 @@ def build(dispatches, scores_dir, final_log=None, final_schedule=None):
                                         f"run must be recorded under {stage1_record.SCOPE_OUTCOME_MODE} (H2)")
                 check_against_store(run_id, res, store)
             stage1_record.check_timeout(run_id, res)
+            record = results_record._load(os.path.join(store, "captures", run_id, "run-record.json"))
+            if res.get("recorded") is True and record is not None:
+                # A6.11 (breaker 5, F7): the one run-record check analyze.py applies too (identity, timeout); a record
+                # present but unreadable was refused just above (check_timeout: its absence is not proven).
+                problem = run_status.scheduled_run_record_problem(run, record)
+                if problem:
+                    raise ContractError(f"{run_id}: {problem}")
             cap = os.path.join(store, "captures", run_id)
             rebuilt = capture_record(cap, run, packed.get(run_id))
             if not outage_evidence.same(rebuilt, res):  # A6.11 (F1): type-strict, never ==, where 1 == True

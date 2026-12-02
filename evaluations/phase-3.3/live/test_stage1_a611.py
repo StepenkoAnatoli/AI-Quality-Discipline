@@ -202,5 +202,31 @@ class TruncatedRecordTests(a610.Base):
         self.assertEqual(rec["blocks"][a], "infrastructure_invalid")
 
 
+class OneRunRecordCheckTests(a610.Base):
+    """F7: run-record.json was checked two ways: analyze.py compared the timeout with != 2700 (2700.0 passed) and
+    checked the run's identity fields; the Stage 1 record required the integer and never checked identity. Both now
+    apply run_status.scheduled_run_record_problem: the identity fields (type-strict) and exactly the integer 2700."""
+
+    def test_both_readers_refuse_what_either_refused(self):
+        for name, change, text in (("timeout_seconds 2700.0", {"timeout_seconds": 2700.0}, "pre-registered 2700"),
+                                   ("timeout_seconds true", {"timeout_seconds": True}, "pre-registered 2700"),
+                                   ("another model", {"model": "anthropic/other-model#high"}, "model .* differs"),
+                                   ("another task", {"task": "H9"}, "task .* differs")):
+            with self.subTest(case=name):
+                log, store, scores = a610.ResultsEntryIsItsCaptureTests.whole_stage(self)
+                run = self.blocks[self.paired[0]][0]
+                path = os.path.join(store.cap(run), "run-record.json")
+                with open(path) as h:
+                    record = json.load(h)
+                record.update(change)
+                with open(path, "w") as h:
+                    json.dump(record, h)
+                with self.assertRaisesRegex(analyze.AnalysisError, text):
+                    analyze.resolve_slots(self.sched, os.path.join(store.root, "captures"), scores, log, {},
+                                          fx.listing(log))
+                with self.assertRaisesRegex(s1.ContractError, text):
+                    si.build([(store.results(), store.root)], scores)
+
+
 if __name__ == "__main__":
     unittest.main()

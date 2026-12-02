@@ -109,6 +109,30 @@ def expected_home_listing(group, interface="opencode"):
     return sorted(listing)
 
 
+PRE_REGISTERED_TIMEOUT = 2700  # seconds: the pre-registered run timeout; a dry run's shorter one is never evidence
+
+
+def pre_registered_timeout(value):
+    """A6.11 (breaker 5, F7): exactly the integer 2700, never a boolean or a float (2700.0)."""
+    return type(value) is int and value == PRE_REGISTERED_TIMEOUT
+
+
+def scheduled_run_record_problem(run, record, timeout=True):
+    """A6.11 (breaker 5, F7): the one check of a run's run-record.json against its scheduled run, which analyze.py and
+    the Stage 1 record (stage1_inputs.py; stage1_record.check_timeout for the timeout) apply alike: the record is a
+    JSON object, its run_id, task, group and model are the schedule's (type-strict), and (with `timeout`) its
+    timeout_seconds is exactly the pre-registered integer. None when it holds, else the reason."""
+    if not isinstance(record, dict):
+        return "run-record.json is not a JSON object"
+    for key in ("run_id", "task", "group", "model"):
+        if type(record.get(key)) is not type(run.get(key)) or record.get(key) != run.get(key):
+            return f"run-record.json {key} {record.get(key)!r} differs from the schedule's {run.get(key)!r}"
+    if timeout and not pre_registered_timeout(record.get("timeout_seconds")):
+        return (f"run-record.json timeout {record.get('timeout_seconds')!r} s is not the pre-registered "
+                f"{PRE_REGISTERED_TIMEOUT} s (dry-run records are never evidence)")
+    return None
+
+
 def check_run_record(record, group, export_model_ref, interface="opencode"):
     """Reasons the run record is incomplete or contradicts the run (empty when sound)."""
     if record is None:

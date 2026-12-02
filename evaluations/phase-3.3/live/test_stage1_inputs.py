@@ -106,8 +106,10 @@ class Store:
         write(os.path.join(cap, "export-checks.json"),
               {"group": group, "invoked": group == "treatment", "skill_text_loaded": group == "treatment",
                "tool_counts": {"Edit": 2}})
-        write(os.path.join(cap, "run-record.json"), {"run_id": run["run_id"], "timeout_seconds": 2700,
-                                                     **over.pop("record", {})})
+        # The launcher's run record names its run, task, group and model (A6.11, F7: checked as analyze.py does).
+        write(os.path.join(cap, "run-record.json"), {"run_id": run["run_id"], "task": run.get("task"),
+                                                     "group": run.get("group"), "model": run.get("model"),
+                                                     "timeout_seconds": 2700, **over.pop("record", {})})
         for name in rr.PLACEHOLDERS:
             write(os.path.join(cap, "project-final", name), "")
         write(os.path.join(cap, "driver", "transcript.ndjson"), transcript(group))

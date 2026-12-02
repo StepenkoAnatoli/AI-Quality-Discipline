@@ -129,6 +129,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "phase-3.2", "harness"))
 import outage_evidence  # noqa: E402  (A6: replacement eligibility, stdlib only)
+import run_status  # noqa: E402  (A6.11: the one pre-registered timeout check)
 import schedule as schedule_py  # noqa: E402  (A6.7: the block log, which binds the block events and the evidence)
 
 SCHEMA = "aqd-phase-3.3-stage1-record-v2"
@@ -193,7 +194,7 @@ def check_timeout(run_id, results):
     if not isinstance(results, dict) or results.get("recorded") is not True:
         return
     timeout = results.get("timeout_seconds")
-    if timeout == TIMEOUT_SECONDS and isinstance(timeout, int) and not isinstance(timeout, bool):
+    if run_status.pre_registered_timeout(timeout):  # A6.11 (F7): the check analyze.py shares
         return
     reasons = results.get("invalid_reasons")
     stopped_early = results.get("valid") is False and isinstance(reasons, list) and \

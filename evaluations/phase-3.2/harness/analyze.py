@@ -325,9 +325,11 @@ def check_run_records(records):
         where = f"{run['run_id']}: run-record.json"
         if run.get("task") in ("SMOKE", "PROBE-CC"):
             raise AnalysisError(f"{where} task {run.get('task')} is a harness check and never evidence")
-        for key in ("run_id", "task", "group", "model"):
-            if record.get(key) != run.get(key):
-                raise AnalysisError(f"{where} {key} {record.get(key)!r} differs from the schedule's {run.get(key)!r}")
+        # A6.11 (breaker 5, F7): the one run-record check the Stage 1 record applies too (identity, type-strict; the
+        # timeout below, for a native record).
+        problem = run_status.scheduled_run_record_problem(run, record, timeout=False)
+        if problem:
+            raise AnalysisError(f"{run['run_id']}: {problem}")
         skill = record.get("skill") or {}
         if (run["group"] == "treatment") != (skill.get("installed") is True and bool(skill.get("sha256"))):
             raise AnalysisError(f"{where} skill fields do not match the {run['group']} condition")
@@ -348,9 +350,9 @@ def check_run_records(records):
             keys[("all runs", "")] = keys[("all runs", "")] + ("claude_cli_sha256", "max_turns")
             if not isinstance(record.get("claude_cli_sha256"), str):
                 raise AnalysisError(f"{where} lacks claude_cli_sha256")
-            if record.get("timeout_seconds") != 2700:
-                raise AnalysisError(f"{where} timeout {record.get('timeout_seconds')!r} s is not the pre-registered "
-                                    "2700 s (dry-run records are never evidence)")
+            problem = run_status.scheduled_run_record_problem(run, record)  # A6.11 (F7): exactly the integer 2700
+            if problem:
+                raise AnalysisError(f"{run['run_id']}: {problem}")
         if run["group"] == "treatment":
             values = shared.setdefault(("treatment skill", ""), {})
             if values.setdefault("sha256", skill["sha256"]) != skill["sha256"]:
@@ -551,6 +553,13 @@ def resolve_slots(schedule, captures, scores_dir, block_log=None, outage_evidenc
             if not os.path.exists(status_path) or (stage1 and not _stage1_has_record(status_path)):
                 continue  # A6.11 (F5): a Stage 1 record that cannot be read is no record, as the resolver reads it
             status, (mode, scope) = _read_status(status_path, run["run_id"])
+            record_path = os.path.join(captures, run["run_id"], "run-record.json")
+            if stage1 and os.path.lexists(record_path):
+                # A6.11 (breaker 5, F7): every recorded Stage 1 run's run-record.json, valid or not, as the Stage 1
+                # record checks it (stage1_inputs.py), with the one shared check.
+                problem = run_status.scheduled_run_record_problem(run, _load(record_path))
+                if problem:
+                    raise AnalysisError(f"{run['run_id']}: {problem}")
             modes.setdefault(mode, run["run_id"])
             if len(modes) > 1:
                 raise AnalysisError(f"{run['run_id']}: run-status.json validity modes {sorted(map(str, modes))} are "
