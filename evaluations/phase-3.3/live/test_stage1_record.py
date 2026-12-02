@@ -114,7 +114,7 @@ class Stage1RecordTests(unittest.TestCase):
             ev = {b: a6_fixtures.github_evidence(b, run_id=cited, window=(att["start_utc"], att["end_utc"]),
                                                  error_at=att["start_utc"])}
 
-        def resolve(attempts=None, events=None, evidence=ev, block_log=log):
+        def resolve(attempts=None, events=None, evidence=ev, block_log=log, capture=True):
             entries = {r["run_id"]: ok(True) for r in sched["runs"] if r["run_id"] != lost}
             entries[cited] = cited_record if cited_record is not None else invalid(PROVIDER)
             entries.update(attempts or {})
@@ -123,7 +123,8 @@ class Stage1RecordTests(unittest.TestCase):
                 for k in ("run_id", "task", "group"):
                     entry["results"].setdefault(k, by_id[run_id][k])
                 stamp_v2(entry)
-            a6_fixtures.with_capture_facts(entries, ev)  # A6.9: a capture that agrees with the record's claim
+            if capture:  # A6.9: a capture that agrees with the record's claim
+                a6_fixtures.with_capture_facts(entries, ev)
             return s1.resolve(sched, entries, log_events if events is None else events,
                               outage_evidence_by_block=evidence, block_log=block_log, deployments=None if block_log is None else a6_fixtures.listing(block_log))
         log_events = stage1_dispatch.block_events(log, sched, ev, a6_fixtures.listing(log)) if evidence else None

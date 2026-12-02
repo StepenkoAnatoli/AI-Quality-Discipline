@@ -2,6 +2,7 @@
 B8) and the external review of the same head (G2 to G8), one class per finding. Offline: no model, no network; the
 status-page incidents are synthetic (a6_fixtures.py)."""
 import copy
+import hashlib
 import json
 import os
 import re
@@ -908,6 +909,167 @@ class G8ContractTests(unittest.TestCase):
         self.assertEqual(r["contract"], "STAGE1-RECORD.md v6")
         for gone in ("infrastructure_invalid_rate", "infrastructure_rate_denominator"):
             self.assertNotIn(gone, r["summary"])
+
+
+class ClaimRuleTests(Base):
+    """B1 (added after the broken-on-purpose pass): each rule of the cited-run claim, reached on its own, and the
+    capture facts the claim is compared with."""
+
+    def test_each_rule_of_the_claim(self):
+        b, att = self.order[0], fx.attempt()
+        good = fx.evidence(b)
+        oe.verify(good, b, att)
+        cases = {
+            "the session did not end on an outage": ({"session_end": "rate_limit"}, "transcript shows rate_limit"),
+            "the record is a run_invalid": ({"recorded_cause": "run_invalid"}, "own record shows run_invalid"),
+            "no run status digest": ({"run_status_sha256": None}, "names no run status or no transcript"),
+            "no transcript digest": ({"transcript_sha256": None}, "names no run status or no transcript"),
+            "no session start": ({"session_started_utc": None}, "no session start and end"),
+            "no session end": ({"session_ended_utc": None}, "no session start and end"),
+            "an error before the session": ({"session_started_utc": "2026-12-01T10:05:01Z"},  # the error: 10:05
+                                            "not inside its cited run's own session"),
+            "an error after the session": ({"session_ended_utc": "2026-12-01T10:04:59Z",
+                                            "session_started_utc": "2026-12-01T09:00:00Z"},
+                                           "not inside its cited run's own session"),
+            "a digest that is not hex": ({"run_status_sha256": "x"}, "not null or a SHA-256"),
+            "an unknown recorded cause": ({"recorded_cause": "mystery"}, "not one capture_facts gives"),
+            "an extra key": ({"note": "x"}, "claim keys"),
+        }
+        for name, (change, why) in cases.items():
+            with self.subTest(case=name):
+                record = copy.deepcopy(good)
+                record["cited_run"].update(change)
+                with self.assertRaisesRegex(oe.EvidenceError, why):
+                    oe.verify(record, b, att)
+        with self.assertRaisesRegex(oe.EvidenceError, "claim keys"):
+            oe.verify(dict(good, cited_run=None), b, att)
+
+    def test_the_capture_facts(self):
+        cap = self.path("cap")
+        os.makedirs(os.path.join(cap, "driver"))
+        self.assertEqual(oe.capture_facts(cap), {"run_status_sha256": None, "transcript_sha256": None,
+                                                 "recorded_cause": "no_record", "session_end": None,
+                                                 "session_started_utc": None, "session_ended_utc": None})
+        status = dict({"valid": False, "invalid_reasons": [fx.PROVIDER_REASON]},
+                      **fx.session(("2026-12-01T10:00:00Z", "2026-12-01T10:20:00Z")))
+        with open(os.path.join(cap, "run-status.json"), "w") as h:
+            json.dump(status, h)
+        for transcript, end in ((fx.OUTAGE_TRANSCRIPT, "external_outage"), (fx.USAGE_TRANSCRIPT, "usage_limit"),
+                                (B1OneEligibilityTests.KILLED, "timeout"),
+                                ('{"type": "result", "subtype": "success", "is_error": false}\n', None)):
+            with self.subTest(session_end=end):
+                fx.ended_on(cap, transcript)
+                facts = oe.capture_facts(cap)
+                self.assertEqual(facts["session_end"], end)
+                self.assertEqual(facts["transcript_sha256"], hashlib.sha256(transcript.encode()).hexdigest())
+        with open(os.path.join(cap, "run-status.json"), "rb") as h:
+            self.assertEqual(facts["run_status_sha256"], hashlib.sha256(h.read()).hexdigest())
+        self.assertEqual((facts["recorded_cause"], facts["session_started_utc"], facts["session_ended_utc"]),
+                         ("provider_error", "2026-12-01T10:00:00Z", "2026-12-01T10:20:00Z"))
+        for body, cause in (({"valid": True, "invalid_reasons": []}, "not_infrastructure"),
+                            ({"valid": False, "invalid_reasons": ["api_checks exit 1"]}, "run_invalid"),
+                            ({"valid": False, "invalid_reasons": ["launcher stopped at step 'x'"]}, "launcher_stopped"),
+                            ({"valid": "no"}, "malformed")):
+            with self.subTest(recorded_cause=cause):
+                with open(os.path.join(cap, "run-status.json"), "w") as h:
+                    json.dump(body, h)
+                self.assertEqual(oe.capture_facts(cap)["recorded_cause"], cause)
+
+    def test_the_resolver_refuses_a_cited_run_without_capture_facts(self):
+        resolve, b, _ = tr.Stage1RecordTests.replaced_stage(self)
+        resolve()  # the cited run's capture facts agree with the claim (a6_fixtures.with_capture_facts)
+        with self.assertRaisesRegex(s1.ContractError, "has no capture facts"):
+            resolve(capture=False)
+
+
+class ClaimMergeTests(td.PerBlockStoreBase):
+    """B1 at merge (added after the broken-on-purpose pass): a claim that differs from the capture only in a digest
+    (the closing and the verdict agree) is refused there."""
+
+    def test_merge_refuses_a_claim_that_is_not_the_capture(self):
+        ev = copy.deepcopy(self.evidence)
+        ev[self.paired]["cited_run"]["run_status_sha256"] = "c3" * 32
+        roots = [s.root for s in self.stores.values()]
+        listing = fx.listing(self.log)
+        with self.assertRaisesRegex(d.DispatchError, "does not match the run's capture"):
+            d.merge(schedule.schedule_bytes(self.sched), self.log_bytes, roots, self.path("m"), ev,
+                    deployments=listing)
+        d.merge(schedule.schedule_bytes(self.sched), self.log_bytes, roots, self.path("m2"), self.evidence,
+                deployments=listing)
+
+
+class DispatchRecordRuleTests(Base):
+    """B2 (added after the broken-on-purpose pass): the dispatch record's remaining rules, each on its own."""
+
+    def test_the_dispatch_record_rules(self):
+        b = self.order[0]
+        skipped = fx.attempt("not_started")
+        good = fx.github_evidence(b)
+        oe.verify(good, b, skipped)
+        early = copy.deepcopy(good)
+        early["dispatch"]["created_utc"] = "2026-12-01T09:59:59Z"  # before the block became due
+        with self.assertRaisesRegex(oe.EvidenceError, "before its block became due"):
+            oe.verify(early, b, skipped)
+        cli = fx.evidence(b, dispatch=fx.dispatch_record(b))  # a block that started has no dispatch record
+        with self.assertRaisesRegex(oe.EvidenceError, "belongs to a block that never started"):
+            oe.verify(cli, b, fx.attempt())
+
+    def test_an_integer_longer_than_32_digits_is_unreadable(self):
+        with self.assertRaisesRegex(oe.EvidenceUnreadable, "more than 32 digits"):
+            oe.loads('{"n": ' + "9" * 33 + "}")
+        self.assertEqual(oe.loads('{"n": ' + "9" * 32 + "}"), {"n": int("9" * 32)})
+
+
+class ClosingRuleTests(Base):
+    """B3 (b) (added after the broken-on-purpose pass): the order rule and the launcher's own stops, each on its own."""
+
+    def store(self, name):
+        scores = self.path("scores-" + name)
+        os.makedirs(scores)
+        return ts.Stage1Store(self.tmp, name, self.sched, scores)
+
+    def test_no_run_has_a_capture_after_the_closing_run(self):
+        p = self.paired[0]
+        store = self.store("order")
+        fx.ended_on(store.cap(self.blocks[p][0]), fx.USAGE_TRANSCRIPT)  # the first run hit the limit...
+        log = self.log([("started", p, None, None), ("stop", None, "usage_limit", None),
+                        ("cancelled", p, "usage_limit", None)])
+        capture = lambda rid: os.path.join(store.root, "captures", rid)  # noqa: E731
+        self.assertRegex(d.closing_problem(log, self.sched, p, capture), "a run has a capture after")  # ...the second ran
+        shutil.rmtree(store.cap(self.blocks[p][1]))
+        self.assertIsNone(d.closing_problem(log, self.sched, p, capture))
+
+    def test_a_launcher_stop_is_a_stop_cut_whatever_the_session_shows(self):
+        b = self.paired[0]
+        store = self.store("launcher")
+        first = self.blocks[b][0]
+        shutil.rmtree(store.cap(self.blocks[b][1]))
+        fx.ended_on(store.cap(first), fx.USAGE_TRANSCRIPT)
+        log = self.log([("started", b, None, None), ("stop", None, "isolation_failure", None),
+                        ("stopped", b, "stop", None)])
+        capture = lambda rid: os.path.join(store.root, "captures", rid)  # noqa: E731
+        # Exit 21 after the session: the token scan failed and the launcher rewrote the record at its step.
+        store.native(first, status={"valid": False, "invalid_reasons": ["launcher stopped at step 'token-leak'"]})
+        fx.ended_on(store.cap(first), fx.USAGE_TRANSCRIPT)
+        self.assertEqual(d.capture_decision(store.cap(first), first), "launcher")
+        self.assertIsNone(d.closing_problem(log, self.sched, b, capture))
+        store.native(first)  # the launcher reached its end: the usage limit decides, never a STOP cut
+        fx.ended_on(store.cap(first), fx.USAGE_TRANSCRIPT)
+        self.assertRegex(d.closing_problem(log, self.sched, b, capture), "ended on usage_limit")
+
+
+class ListingMergeTests(td.PerBlockStoreBase):
+    """B5 at merge (added after the broken-on-purpose pass): merge reads the listing as every reader does."""
+
+    def test_merge_needs_a_listing_that_agrees_with_the_log(self):
+        roots = [s.root for s in self.stores.values()]
+        final = schedule.schedule_bytes(self.sched)
+        with self.assertRaisesRegex(d.DispatchError, "deployment listing is required"):
+            d.merge(final, self.log_bytes, roots, self.path("m0"), self.evidence)
+        extra = fx.listing(self.log, [fx.deployment("aqd-stage1-" + self.calib + "-R", 999)])
+        with self.assertRaisesRegex(d.DispatchError, "never started"):
+            d.merge(final, self.log_bytes, roots, self.path("m1"), self.evidence, deployments=extra)
+        d.merge(final, self.log_bytes, roots, self.path("m2"), self.evidence, deployments=fx.listing(self.log))
 
 
 if __name__ == "__main__":
