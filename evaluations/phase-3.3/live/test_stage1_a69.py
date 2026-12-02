@@ -372,14 +372,16 @@ class OutageStage(Base):
         store.native(cited, status=dict({"valid": not reasons, "invalid_reasons": list(reasons), "timed_out": True},
                                         **fx.session((att["start_utc"], att["end_utc"]))))
         path = os.path.join(store.cap(cited), "driver", "transcript.ndjson")
+        if transcript == fx.OUTAGE_TRANSCRIPT:  # A6.10 (1.5): its terminal error at the time the record cites
+            transcript = fx.outage_transcript(att["start_utc"])
         if transcript is None:
             os.remove(path)
         else:
             with open(path, "w") as h:
                 h.write(transcript)
         ev = fx.for_attempt(log, b, run_id=cited["run_id"], capture=store.cap(cited))
-        if claim is not None:
-            ev["cited_run"].update(claim)
+        if claim is not None:  # a dict, or (A6.10) a function of the block attempt
+            ev["cited_run"].update(claim(att) if callable(claim) else claim)
         self.b, self.cited, self.lost = b, cited, lost
         return sched, log, store, scores, ({b: ev} if verdict else {}), head
 
@@ -448,7 +450,8 @@ class B1OneEligibilityTests(OutageStage):
         with self.assertRaisesRegex(ValueError, "not replacement-eligible: its cited run's own record"):
             schedule.replace_block_verified(copy.deepcopy(self.sched), self.b, "x", log, ev[self.b])
         # A claim that the clean run ended on the provider error is refused wherever the capture is read.
-        false = {"recorded_cause": "provider_error", "session_end": "external_outage"}
+        false = lambda att: {"recorded_cause": "provider_error", "session_end": "external_outage",  # noqa: E731
+                             "terminal_error": fx.terminal(att["start_utc"])}  # A6.10 (1.5): all it would need
         answers = self.readers(*self.stage(("replaced", self.order[0], None, "x"), clean, (), claim=false))
         self.assertIsNone(answers["gate"])  # the gate cannot see the capture: it decides from the claim
         for name in ("resolver", "analyze"):  # analyze.py also recomputes the closing (B3b) from the clean capture
@@ -461,9 +464,10 @@ class B1OneEligibilityTests(OutageStage):
         clean = '{"type": "result", "subtype": "success", "is_error": false, "result": "done"}\n'
         for name, transcript in (("missing", None), ("clean", clean)):
             with self.subTest(transcript=name):
-                sched, log, store, scores, ev, head = self.stage(("replaced", self.order[0], None, "x"), transcript,
-                                                                 claim={"session_end": "external_outage",
-                                                                        "transcript_sha256": "b2" * 32})
+                sched, log, store, scores, ev, head = self.stage(
+                    ("replaced", self.order[0], None, "x"), transcript,
+                    claim=lambda att: {"session_end": "external_outage", "transcript_sha256": "b2" * 32,
+                                       "terminal_error": fx.terminal(att["start_utc"])})
                 with self.assertRaisesRegex(analyze.AnalysisError, "does not match the run's capture|no capture of "
                                                                    "its runs shows"):
                     analyze.resolve_slots(sched, os.path.join(store.root, "captures"), scores, log, ev, fx.listing(log))
@@ -1085,7 +1089,8 @@ class ClaimRuleTests(Base):
         os.makedirs(os.path.join(cap, "driver"))
         self.assertEqual(oe.capture_facts(cap), {"run_status_sha256": None, "transcript_sha256": None,
                                                  "recorded_cause": "no_record", "session_end": None,
-                                                 "session_started_utc": None, "session_ended_utc": None})
+                                                 "session_started_utc": None, "session_ended_utc": None,
+                                                 "terminal_error": None})
         status = dict({"valid": False, "invalid_reasons": [fx.PROVIDER_REASON]},
                       **fx.session(("2026-12-01T10:00:00Z", "2026-12-01T10:20:00Z")))
         with open(os.path.join(cap, "run-status.json"), "w") as h:

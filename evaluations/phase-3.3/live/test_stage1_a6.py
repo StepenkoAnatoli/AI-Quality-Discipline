@@ -117,7 +117,9 @@ class EvidenceTests(Base):
         self.assertTrue(oe.eligible(fx.evidence(b), b, att))
         self.assertTrue(oe.eligible(fx.github_evidence(b), b, skipped))
         self.assertTrue(oe.eligible(fx.evidence(b, resolved=None), b, att))  # an ongoing incident
-        self.assertTrue(oe.eligible(fx.evidence(b, http_status=None), b, att))
+        # A6.10 (GPT round 4, 1.5): the run's error is its cited run's actual terminal error, whose HTTP status the
+        # capture must establish; a record without one (and so a capture without one) is no longer eligible.
+        self.assertFalse(oe.eligible(fx.evidence(b, http_status=None), b, att))
 
         def edit(record, path, value):
             r = copy.deepcopy(record)

@@ -492,6 +492,64 @@ class DeploymentHistoryTests(Base):
                                               current=second)
 
 
+class TerminalErrorTests(Base):
+    """1.5 (GPT round 4): the claim had the run's digests, its session end and its session times, not its actual
+    error, so a run error at any time inside the session and the incident was accepted. Now the capture's facts carry
+    the session's actual terminal error (type, HTTP status, request ID, time: outage_evidence.terminal_error), and the
+    run's error must be exactly it; a capture that does not establish it makes the outage not eligible."""
+
+    SESSION = ("2026-12-01T10:00:00Z", "2026-12-01T10:16:00Z")
+
+    def capture(self, transcript):
+        cap = self.path(f"cap-{len(os.listdir(self.tmp))}")
+        os.makedirs(os.path.join(cap, "driver"))
+        with open(os.path.join(cap, "run-status.json"), "w") as h:
+            json.dump(dict({"valid": False, "invalid_reasons": [fx.PROVIDER_REASON]}, **fx.session(self.SESSION)), h)
+        fx.ended_on(cap, transcript)
+        return cap
+
+    def record(self, cap, error_at, **kw):
+        """Evidence for block B01 citing `error_at`, its claim the capture's own facts (as part B's job builds it)."""
+        return fx.evidence(self.order[0], error_at=error_at, window=("2026-12-01T10:00:00Z", "2026-12-01T10:20:00Z"),
+                           cited=oe.capture_facts(cap), **kw)
+
+    def test_gpts_example_a_time_inside_the_session_is_not_the_actual_error(self):
+        # The session 10:00-10:16; the incident resolved at 10:05; the actual terminal overload at 10:15.
+        cap = self.capture(fx.outage_transcript("2026-12-01T10:15:00Z"))
+        self.assertEqual(oe.capture_facts(cap)["terminal_error"], fx.terminal("2026-12-01T10:15:00Z"))
+        attempt = fx.attempt(start="2026-12-01T10:00:00Z", end="2026-12-01T10:20:00Z")
+        resolved = "2026-12-01T10:05:00Z"
+        with self.assertRaisesRegex(oe.EvidenceError, "not its cited run's actual terminal error"):
+            oe.verify(self.record(cap, "2026-12-01T10:04:00Z", resolved=resolved), self.order[0], attempt)
+        with self.assertRaises(oe.EvidenceError):  # the actual error is after the incident: not eligible either
+            oe.verify(self.record(cap, "2026-12-01T10:15:00Z", resolved=resolved), self.order[0], attempt)
+        # A claim that the error was at 10:04 passes the record alone, but is not the capture: every reader that
+        # reads the capture refuses it (claim_problem).
+        forged = self.record(cap, "2026-12-01T10:04:00Z", resolved=resolved)
+        forged["cited_run"]["terminal_error"] = fx.terminal("2026-12-01T10:04:00Z")
+        oe.verify(forged, self.order[0], attempt)  # the fixtures' test-only attestation hook is set here
+        self.assertRegex(oe.claim_problem(forged, oe.capture_facts(cap)), "terminal_error")
+
+    def test_a_capture_that_does_not_establish_the_error_is_never_eligible(self):
+        attempt = fx.attempt(start="2026-12-01T10:00:00Z", end="2026-12-01T10:20:00Z")
+        for name, transcript in (("no time", fx.outage_transcript()),
+                                 ("no HTTP status", fx.outage_transcript("2026-12-01T10:05:00Z", status=None)),
+                                 ("no type", fx.outage_transcript("2026-12-01T10:05:00Z", error_type=None))):
+            with self.subTest(case=name):
+                cap = self.capture(transcript)
+                with self.assertRaisesRegex(oe.EvidenceError, "does not establish the actual terminal error"):
+                    oe.verify(self.record(cap, "2026-12-01T10:05:00Z"), self.order[0], attempt)
+        cap = self.capture(fx.outage_transcript("2026-12-01T10:05:00Z"))
+        oe.verify(self.record(cap, "2026-12-01T10:05:00Z"), self.order[0], attempt)  # established and equal
+        for name, change in (("type", {"error_type": "api_error"}), ("status", {"http_status": 503}),
+                             ("request ID", {"request_id": "req_other"})):
+            with self.subTest(differs=name):
+                record = self.record(cap, "2026-12-01T10:05:00Z")
+                record["run_error"].update(change)
+                with self.assertRaisesRegex(oe.EvidenceError, "not its cited run's actual terminal error"):
+                    oe.verify(record, self.order[0], attempt)
+
+
 def ts_blocks(sched):
     out = {}
     for r in sorted(sched["runs"], key=lambda r: r["order"]):

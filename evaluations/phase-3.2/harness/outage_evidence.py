@@ -105,7 +105,15 @@ DISPATCH_KEYS = ("environment", "deployment_id", "workflow_run_id", "run_attempt
 STAGE1_ENV_PREFIX = "aqd-stage1-"  # check_single_use.STAGE1_PREFIX, task_pack.ENV_PREFIX (a test pins the equality)
 # A6.9 (B1): what the evidence claims about its cited run, exactly as capture_facts computes it from the run's capture.
 CITED_RUN_KEYS = ("run_status_sha256", "transcript_sha256", "recorded_cause", "session_end", "session_started_utc",
-                  "session_ended_utc")
+                  "session_ended_utc", "terminal_error")
+# A6.10 (GPT round 4, 1.5): the session's actual terminal error, as its transcript gives it (terminal_error): the keys,
+# and the field of the terminal error event each is read from. NOT VERIFIED against the pinned CLI, whose api_retry
+# and result events, as the harness knows them, carry none of these: part B checks these names against the CLI, or
+# has the driver record them (above all the time each event arrived: TERMINAL_ERROR_FIELDS["utc"]). Until the capture
+# establishes the type, the HTTP status and the time, no CLI-sourced outage is eligible.
+TERMINAL_ERROR_KEYS = ("error_type", "http_status", "request_id", "utc")
+TERMINAL_ERROR_FIELDS = {"error_type": "error_type", "http_status": "error_status", "request_id": "request_id",
+                         "utc": "timestamp"}
 RECORDED_CAUSES = ("no_record", "malformed", "provider_error", "launcher_stopped", "run_invalid",
                    "not_infrastructure")
 SESSION_ENDS = (None, "usage_limit", "rate_limit", "external_outage", "timeout", "unknown_error")
@@ -247,6 +255,31 @@ def _regular_bytes(path):
         return handle.read()
 
 
+def terminal_error(transcript):
+    """A6.10 (GPT round 4, 1.5): the actual terminal error of a session, from its transcript, or None when it did not
+    end on an error (or the transcript is missing or malformed): the last api_retry after the last turn (the error the
+    CLI gave up on), else a result the CLI marked as an error. Its type, HTTP status, request ID and time, each read
+    from the event's own field (TERMINAL_ERROR_FIELDS) and None when the event does not give it in the expected form."""
+    if not os.path.isfile(transcript):
+        return None
+    events, bad = cc_adapter.read_events(transcript, allow_truncated_tail=True)
+    if bad:
+        return None
+    last_turn = max((i for i, e in enumerate(events) if e.get("type") == "assistant"), default=-1)
+    retries = [e for i, e in enumerate(events)
+               if i > last_turn and e.get("type") == "system" and e.get("subtype") == "api_retry"]
+    result = next((e for e in reversed(events) if e.get("type") == "result"), None)
+    event = retries[-1] if retries else (result if isinstance(result, dict) and result.get("is_error") is True
+                                         else None)
+    if not isinstance(event, dict):
+        return None
+    value = {key: event.get(field) for key, field in TERMINAL_ERROR_FIELDS.items()}
+    return {"error_type": value["error_type"] if _text(value["error_type"]) else None,
+            "http_status": value["http_status"] if _int(value["http_status"]) else None,
+            "request_id": value["request_id"] if _text(value["request_id"]) else None,
+            "utc": value["utc"] if isinstance(value["utc"], str) and _UTC.fullmatch(value["utc"]) else None}
+
+
 def capture_facts(capture):
     """The cited-run facts of one run's capture directory (CAPTURE = STORE/captures/<run_id>): the SHA-256 of its
     run-status.json and of driver/transcript.ndjson (null when absent), what its record shows (recorded_cause), how
@@ -271,7 +304,9 @@ def capture_facts(capture):
             "transcript_sha256": hashlib.sha256(transcript_raw).hexdigest() if transcript_raw is not None else None,
             "recorded_cause": recorded_cause(status),
             "session_end": classify_session(transcript) if transcript_raw is not None else None,
-            "session_started_utc": when("session_started_utc"), "session_ended_utc": when("session_ended_utc")}
+            "session_started_utc": when("session_started_utc"), "session_ended_utc": when("session_ended_utc"),
+            # A6.10 (1.5): the session's actual terminal error, which the run's error must be.
+            "terminal_error": terminal_error(transcript) if transcript_raw is not None else None}
 
 
 def claim_problem(record, facts):
@@ -446,7 +481,7 @@ def verify(record, block, attempt):
         raise EvidenceError("the run's request ID is not null or a non-blank string")
     error_at = _utc(err["utc"], "the run's error time")
     if run_id is not None:
-        _cited_run_shows_the_error(cited, source, error_at)
+        _cited_run_shows_the_error(cited, source, error_at, err)
     if attempt["state"] == "not_started":
         _dispatch_shows_the_error(record["dispatch"], block, err, error_at, attempt)
     provider = inc["provider"]
@@ -501,9 +536,16 @@ def _claim_shape(cited):
     for key in ("session_started_utc", "session_ended_utc"):
         if cited[key] is not None:
             _utc(cited[key], f"the cited run's {key}")
+    te = cited["terminal_error"]
+    if te is not None and (not isinstance(te, dict) or sorted(te) != sorted(TERMINAL_ERROR_KEYS)
+                           or not (te["error_type"] is None or _text(te["error_type"]))
+                           or not (te["http_status"] is None or _int(te["http_status"]))
+                           or not (te["request_id"] is None or _text(te["request_id"]))
+                           or not (te["utc"] is None or (isinstance(te["utc"], str) and _UTC.fullmatch(te["utc"])))):
+        raise EvidenceError(f"the cited run's terminal_error is not null or an object of {list(TERMINAL_ERROR_KEYS)}")
 
 
-def _cited_run_shows_the_error(cited, source, error_at):
+def _cited_run_shows_the_error(cited, source, error_at, err):
     """A6.9 (B1, G4, B2): the cited run's own record and transcript show the error the evidence cites, by the claim
     the record carries (checked against the capture wherever it can be read: claim_problem). A run with no record is
     a runner loss, and a GitHub source for a run that started cannot be shown yet: neither is eligible."""
@@ -533,6 +575,18 @@ def _cited_run_shows_the_error(cited, source, error_at):
     if not _utc(cited["session_started_utc"], "session start") <= error_at <= \
             _utc(cited["session_ended_utc"], "session end"):
         raise EvidenceError("the run's error is not inside its cited run's own session (the run's recorded times)")
+    if source == "cli":
+        # A6.10 (GPT round 4, 1.5): the run's error is the session's actual terminal error, as its capture shows it
+        # (the claim, checked against the capture wherever it can be read), never only a time inside the session.
+        te = cited["terminal_error"]
+        if te is None or te["error_type"] is None or te["http_status"] is None or te["utc"] is None:
+            raise EvidenceError("its cited run's capture does not establish the actual terminal error (its type, HTTP "
+                                "status and time), so the run's error cannot be bound to it (part B: the transcript's "
+                                f"terminal error event carries {sorted(TERMINAL_ERROR_FIELDS.values())})")
+        if (err["error_type"], err["http_status"], err["request_id"], err["utc"]) != \
+                (te["error_type"], te["http_status"], te["request_id"], te["utc"]):
+            raise EvidenceError("the run's error is not its cited run's actual terminal error (its type, HTTP status, "
+                                "request ID and time, as the capture shows them)")
 
 
 def _provenance_shows_the_fetch(provenance, inc, provider, attempt):

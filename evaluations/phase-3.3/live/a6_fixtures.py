@@ -32,11 +32,23 @@ INCIDENT_START = "2026-12-01T09:30:00Z"
 INCIDENT_END = "2026-12-01T12:00:00Z"
 ERROR_AT = "2026-12-01T10:05:00Z"
 START_MS, END_MS = ".796", ".312"  # non-zero milliseconds, as status pages give them
-# A transcript whose session ended on an outage-type error (an overload after its retries), as the CLI writes it.
-OUTAGE_TRANSCRIPT = "".join(json.dumps(e) + "\n" for e in (
-    {"type": "system", "subtype": "init"}, {"type": "assistant", "message": {"content": []}},
-    {"type": "system", "subtype": "api_retry", "error": "overloaded"},
-    {"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "API Error: 529 Overloaded"}))
+
+
+def outage_transcript(utc=None, error_type="overloaded_error", status=529, request_id="req_synthetic_1"):
+    """A transcript whose session ended on an outage-type error (an overload after its retries), as the CLI writes
+    it. A6.10 (1.5): its terminal retry gives the error's type, HTTP status and request ID, and (with `utc`) its time,
+    in the fields outage_evidence.TERMINAL_ERROR_FIELDS names (part B's: the CLI's own, or the driver's)."""
+    retry = {"type": "system", "subtype": "api_retry", "error": "overloaded", "error_type": error_type,
+             "error_status": status, "request_id": request_id}
+    if utc is not None:
+        retry["timestamp"] = utc
+    return "".join(json.dumps(e) + "\n" for e in (
+        {"type": "system", "subtype": "init"}, {"type": "assistant", "message": {"content": []}}, retry,
+        {"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "API Error: 529 Overloaded"}))
+
+
+# Without a time: the capture does not establish when the error happened, so no CLI outage it shows is eligible.
+OUTAGE_TRANSCRIPT = outage_transcript()
 # A6.9 (B3b): a transcript whose session ended on a usage limit, so the block runner's decision recomputed from the
 # capture is `cancelled usage_limit`.
 USAGE_TRANSCRIPT = "".join(json.dumps(e) + "\n" for e in (
@@ -61,12 +73,19 @@ def raw_incident(incident_id="inc-test-0001", component="Claude API (api.anthrop
 WINDOW = ("2026-12-01T10:00:00Z", "2026-12-01T10:20:00Z")
 
 
+def terminal(utc=ERROR_AT, error_type="overloaded_error", http_status=529, request_id="req_synthetic_1"):
+    """A6.10 (1.5): a session's actual terminal error, as capture_facts gives it."""
+    return {"error_type": error_type, "http_status": http_status, "request_id": request_id, "utc": utc}
+
+
 def claim(window=WINDOW, **over):
     """A6.9 (B1): an evidence record's claim about its cited run (outage_evidence.capture_facts), for a run whose
-    record shows the provider error and whose session, spanning `window`, ended on an outage-type error. The digests
-    are synthetic: a test that checks a claim against a real capture builds it with for_attempt(capture=...)."""
+    record shows the provider error and whose session, spanning `window`, ended on an outage-type error (A6.10: at
+    ERROR_AT, unless `terminal_error` is given). The digests are synthetic: a test that checks a claim against a real
+    capture builds it with for_attempt(capture=...)."""
     out = {"run_status_sha256": "a1" * 32, "transcript_sha256": "b2" * 32, "recorded_cause": "provider_error",
-           "session_end": "external_outage", "session_started_utc": window[0], "session_ended_utc": window[1]}
+           "session_end": "external_outage", "session_started_utc": window[0], "session_ended_utc": window[1],
+           "terminal_error": terminal()}
     out.update(over)
     return out
 
@@ -156,7 +175,8 @@ def evidence(block, run_id="r-0123456789", error_type="overloaded_error", http_s
                          "started_utc": started, "resolved_utc": resolved,
                          "raw_json": raw},
             "window": {"start_utc": window[0], "end_utc": window[1]},
-            "cited_run": None if run_id is None else (cited if cited is not None else claim(window)),
+            "cited_run": None if run_id is None else (cited if cited is not None else claim(
+                window, terminal_error=terminal(error_at, error_type, http_status))),
             "dispatch": dispatch,
             # fetched when the attempt closed (the window's end), before its verdict
             "provenance": provenance(provider, incident_id, raw, window[1])}
@@ -214,7 +234,7 @@ def outage_capture(store, run, log, block):
     store.native(run, status=dict({"valid": False, "invalid_reasons": [PROVIDER_REASON]},
                                   **session((att["start_utc"], att["end_utc"]))))
     with open(os.path.join(store.cap(run), "driver", "transcript.ndjson"), "w") as h:
-        h.write(OUTAGE_TRANSCRIPT)
+        h.write(outage_transcript(att["start_utc"]))  # A6.10 (1.5): the terminal error at the error the record cites
     return for_attempt(log, block, run_id=run["run_id"], capture=store.cap(run))
 
 

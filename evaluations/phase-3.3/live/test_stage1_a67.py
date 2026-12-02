@@ -164,7 +164,7 @@ class F2BindingTests(Base):
         os.makedirs(scores)
         store = ts.Stage1Store(self.tmp, "st", sched, scores, skip={r["run_id"] for r in self.blocks[self.b1][1:]})
         captures, cap = os.path.join(store.root, "captures"), store.cap(first)
-        fx.ended_on(cap, fx.OUTAGE_TRANSCRIPT)
+        fx.ended_on(cap, fx.outage_transcript(att["start_utc"]))  # A6.10 (1.5): the terminal error at the cited time
         status = os.path.join(cap, "run-status.json")
         times = fx.session((att["start_utc"], att["end_utc"]))
         refused = "its cited run|no capture of its runs shows|does not match the run's capture"
@@ -237,6 +237,8 @@ class F2TranscriptTests(td.PerBlockStoreBase):
         roots = [s.root for s in self.stores.values()]
         cited = self.evidence[self.paired]["run_id"]
         path = os.path.join(self.stores[self.paired].root, "captures", cited, "driver", "transcript.ndjson")
+        with open(path) as h:
+            original = h.read()  # the outage transcript the record's claim describes
         error = {"type": "result", "subtype": "error_during_execution", "is_error": True}
         for name, events in (
                 ("a clean end", [{"type": "result", "subtype": "success", "is_error": False, "result": "done"}]),
@@ -255,7 +257,7 @@ class F2TranscriptTests(td.PerBlockStoreBase):
                                                              "runs shows|so the runner cancels the block"):
                     d.merge(final, self.log_bytes, roots, self.path(f"m-{name}"), self.evidence, deployments=fx.listing(schedule.parse_block_log(self.log_bytes)))
         with open(path, "w") as h:
-            h.write(fx.OUTAGE_TRANSCRIPT)
+            h.write(original)
         with self.assertRaisesRegex(d.DispatchError, "evidence missing"):  # A6.9 (B3a)
             d.merge(final, self.log_bytes, roots, self.path("m-none"), deployments=fx.listing(schedule.parse_block_log(self.log_bytes)))  # a replacement needs its evidence
         self.assertEqual(d.merge(final, self.log_bytes, roots, self.path("m-ok"), self.evidence, deployments=fx.listing(schedule.parse_block_log(self.log_bytes)))["blocks"],
