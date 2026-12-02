@@ -445,5 +445,45 @@ class RunnerClosingMatrixTests(a610.Base):
         self.assertGreater(relabels, 20)
 
 
+class AttemptsFromTheStoresTests(a610.Base):
+    """F3: the resolver trusted attempts.json: editing a run's `results` and `capture_record` alike (its runner
+    decisions and capture facts too) set an honest block aside while analyze.py counted it. stage1_record.py now builds
+    a Stage 1 record's attempts from the stores itself (stage1_inputs.build) and refuses an attempts file."""
+
+    def test_an_edited_attempts_file_is_never_read_and_the_stores_decide(self):
+        log, store, scores = a610.ResultsEntryIsItsCaptureTests.whole_stage(self)
+        b = self.paired[0]
+        run = self.blocks[b][0]["run_id"]
+        attempts = si.build([(store.results(), store.root)], scores)
+        for key in ("results", "capture_record"):  # the breaker's edit: both alike, as stage1_inputs.py writes them
+            attempts[run][key] = {k: attempts[run][key][k] for k in ("run_id", "task", "group")}
+            attempts[run][key].update(recorded=False, missing_files=["run-status.json"], placeholders_not_empty=[],
+                                      placeholder_findings=[])
+        edited = self.dump("attempts.json", attempts)
+        paths = {"sched": self.dump("sched.json", json.dumps(self.sched, indent=2) + "\n"),
+                 "blocks": self.dump("blocks.json", d.block_events(log, self.sched, {}, fx.listing(log))),
+                 "deps": self.dump("deps.json", fx.listing(log)), "ev": self.dump("ev.json", {})}
+        log_path = self.path("final.jsonl")
+        with open(log_path, "wb") as h:
+            h.write(self.log_bytes)
+        common = ["--schedule", paths["sched"], "--blocks", paths["blocks"], "--block-log", log_path,
+                  "--deployments", paths["deps"], "--outage-evidence", paths["ev"]]
+        out = self.path("rec.json")
+        proc = cli("-I", s1.__file__, *common, "--attempts", edited, "--out", out)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("never from an attempts file", proc.stderr)
+        self.assertFalse(os.path.exists(out))
+        proc = cli("-I", s1.__file__, *common, "--dispatch", store.results(), store.root, "--out", out)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("needs its stores", proc.stderr)  # --scores too
+        proc = cli("-I", s1.__file__, *common, "--dispatch", store.results(), store.root, "--scores", scores,
+                   "--out", out)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with open(out, encoding="utf-8") as h:
+            record = json.load(h)
+        self.assertEqual(record["blocks"][b], "resolved")
+        self.assertEqual(record["summary"]["infrastructure_invalid_attempts"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

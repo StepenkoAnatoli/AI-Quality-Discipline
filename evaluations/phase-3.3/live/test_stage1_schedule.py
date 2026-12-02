@@ -841,8 +841,13 @@ class Stage1EndToEndTests(unittest.TestCase):
         events = os.path.join(self.tmp, "blocks.json")
         base.write(events, self.events)
         out = os.path.join(self.tmp, "record.json")
-        cmd = [sys.executable, "-I", s1.__file__, "--schedule", self.store.schedule_path, "--attempts", attempts,
-               "--blocks", events, "--out", out]
+        # A6.11 (F3): a Stage 1 record is built from its stores; an attempts file is refused.
+        proc = subprocess.run([sys.executable, "-I", s1.__file__, "--schedule", self.store.schedule_path,
+                               "--attempts", attempts, "--blocks", events, "--out", out], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("never from an attempts file", proc.stderr)
+        cmd = [sys.executable, "-I", s1.__file__, "--schedule", self.store.schedule_path, "--dispatch",
+               self.store.results(), self.store.root, "--scores", self.scores, "--blocks", events, "--out", out]
         proc = subprocess.run(cmd, capture_output=True, text=True)
         self.assertEqual(proc.returncode, 2)  # A6.7: a Stage 1 schedule is resolved with its block log
         self.assertIn("--block-log", proc.stderr)

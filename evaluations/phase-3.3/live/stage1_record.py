@@ -971,7 +971,12 @@ def stop_rule_bounds(slots, successes, missing):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--schedule", required=True)
-    p.add_argument("--attempts", required=True)
+    p.add_argument("--attempts", help="the attempts (stage1_inputs.py) of a schedule other than Stage 1; never for a "
+                                      "Stage 1 schedule, whose attempts are built here from its stores (A6.11)")
+    p.add_argument("--dispatch", nargs=2, action="append", metavar=("RESULTS_JSON", "STORE"),
+                   help="A6.11: for a Stage 1 schedule, each dispatch's results record and decrypted store, from "
+                        "which the attempts are built here (stage1_inputs.build), so no attempts file is trusted")
+    p.add_argument("--scores", help="A6.11: the scores directory, with --dispatch")
     p.add_argument("--blocks", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--sandbox-reviews", help="recorded reviews of sandbox failures, keyed by run_id (decision 7)")
@@ -995,6 +1000,26 @@ def main(argv=None):
         log = None if args.block_log is None else schedule_py.load_block_log(args.block_log)
         if args.block_log is not None and log is None:
             raise ContractError("no block log at --block-log")
+        if isinstance(loaded[0], dict) and loaded[0].get("kind") == schedule_py.STAGE1_KIND:
+            # A6.11 (breaker 5, F3): a Stage 1 record is built from its stores, here, never from an attempts file:
+            # editing a file's results, capture_record, runner_decisions and capture alike would move a run out of
+            # the counts while analyze.py, reading the captures, counts it.
+            if args.attempts is not None:
+                raise ContractError("a Stage 1 record is built from its stores (--dispatch RESULTS STORE, --scores), "
+                                    "never from an attempts file (A6.11)")
+            if not args.dispatch or args.scores is None:
+                raise ContractError("a Stage 1 record needs its stores: --dispatch RESULTS STORE for each dispatch, "
+                                    "and --scores (A6.11)")
+            if log is not None:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # also under python3 -I
+                import stage1_inputs  # here: stage1_inputs.py imports this module
+                with open(args.block_log, "rb") as h:
+                    loaded[1] = stage1_inputs.build([tuple(x) for x in args.dispatch], args.scores, h.read(),
+                                                    loaded[0])
+            else:
+                loaded[1] = {}  # resolve refuses a Stage 1 schedule without its block log
+        elif args.attempts is None:
+            raise ContractError("--attempts is required for a schedule other than Stage 1")
         deployments = None
         if args.deployments is not None:
             with open(args.deployments, encoding="utf-8") as h:

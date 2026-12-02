@@ -891,8 +891,10 @@ class WholeStageClosingTests(OutageStage):
         blocks = self.dump(f"blocks-{len(os.listdir(self.tmp))}.json", d.block_events(log, sched, ev, fx.listing(log)))
         deps = self.dump(f"deps-{len(os.listdir(self.tmp))}.json", fx.listing(log))
         evidence = self.dump(f"ev-{len(os.listdir(self.tmp))}.json", ev)
-        proc = self.cli("-I", s1.__file__, "--schedule", sched_path, "--attempts", attempts, "--blocks", blocks,
-                        "--block-log", log_path, "--deployments", deps, "--outage-evidence", evidence, "--out", out)
+        # A6.11 (F3): stage1_record.py builds the attempts from the store itself, never from an attempts file.
+        proc = self.cli("-I", s1.__file__, "--schedule", sched_path, "--dispatch", store.results(), store.root,
+                        "--scores", scores, "--blocks", blocks, "--block-log", log_path, "--deployments", deps,
+                        "--outage-evidence", evidence, "--out", out)
         self.assertEqual(os.path.exists(out), proc.returncode == 0)
         return proc
 
