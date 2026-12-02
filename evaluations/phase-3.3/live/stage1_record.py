@@ -707,9 +707,9 @@ def closing_check(block_log, schedule, block, options_of):
     cause other than one only a capture shows) and the run has no capture, or a capture without the runner's record
     whose decisions include continuing or a missing record (the capture cannot tell why it stopped). When every run
     was captured and continued, the log `completes` the block; an interruption logged after them is accepted, its
-    cause not established, only when the last run has no record. (An earlier run's record changes nothing here: a run
-    that continued reads the same with or without one, and a block closed at a run with a later capture is
-    refused.)"""
+    cause not established, only when the last run has no record (the rule above, at the last run: its capture then
+    cannot tell). (An earlier run's record changes nothing here: a run that continued reads the same with or without
+    one, and a block closed at a run with a later capture is refused.)"""
     state, cause = block_log["state"].get(block, (None, None))
     if state not in ("completed", "cancelled", "stopped"):
         return None, True
@@ -737,8 +737,6 @@ def closing_check(block_log, schedule, block, options_of):
         if c == len(runs):
             if state == "completed":
                 return None, True
-            if interruption and runs and not options[-1]["recorded"]:
-                return None, False
             break
         if all(o is None for o in options[c + 1:]):
             if exact(options[c]):
