@@ -1,5 +1,8 @@
 import unittest
-from skill_pairs import score
+if __package__:
+    from .skill_pairs import score
+else:
+    from skill_pairs import score
 
 
 class Paired(unittest.TestCase):
